@@ -1,0 +1,477 @@
+{
+  "schema": 1,
+  "tile": {
+    "w": 128,
+    "h": 64
+  },
+  "sprites": {
+    "tile_floor_a": {
+      "file": "tile_floor_a.png",
+      "frame_w": 128,
+      "frame_h": 64,
+      "frames": 1,
+      "fps": 1,
+      "loop": true,
+      "anchor": [
+        64,
+        32
+      ]
+    },
+    "tile_floor_b": {
+      "file": "tile_floor_b.png",
+      "frame_w": 128,
+      "frame_h": 64,
+      "frames": 1,
+      "fps": 1,
+      "loop": true,
+      "anchor": [
+        64,
+        32
+      ]
+    },
+    "tile_floor_glow": {
+      "file": "tile_floor_glow.png",
+      "frame_w": 128,
+      "frame_h": 64,
+      "frames": 8,
+      "fps": 6,
+      "loop": true,
+      "anchor": [
+        64,
+        32
+      ]
+    },
+    "desk": {
+      "file": "desk.png",
+      "frame_w": 224,
+      "frame_h": 176,
+      "frames": 1,
+      "fps": 1,
+      "loop": true,
+      "anchor": [
+        112,
+        120
+      ]
+    },
+    "desk_screen_on": {
+      "file": "desk_screen_on.png",
+      "frame_w": 224,
+      "frame_h": 176,
+      "frames": 8,
+      "fps": 8,
+      "loop": true,
+      "anchor": [
+        112,
+        120
+      ]
+    },
+    "nexus_core": {
+      "file": "nexus_core.png",
+      "frame_w": 320,
+      "frame_h": 352,
+      "frames": 8,
+      "fps": 6,
+      "loop": true,
+      "anchor": [
+        160,
+        272
+      ]
+    },
+    "pylon": {
+      "file": "pylon.png",
+      "frame_w": 96,
+      "frame_h": 176,
+      "frames": 8,
+      "fps": 6,
+      "loop": true,
+      "anchor": [
+        48,
+        144
+      ]
+    },
+    "plant": {
+      "file": "plant.png",
+      "frame_w": 96,
+      "frame_h": 128,
+      "frames": 6,
+      "fps": 5,
+      "loop": true,
+      "anchor": [
+        48,
+        100
+      ]
+    },
+    "wall_segment": {
+      "file": "wall_segment.png",
+      "frame_w": 160,
+      "frame_h": 160,
+      "frames": 1,
+      "fps": 1,
+      "loop": true,
+      "anchor": [
+        80,
+        128
+      ]
+    },
+    "agent_designer_idle": {
+      "file": "agent_designer_idle.png",
+      "frame_w": 128,
+      "frame_h": 192,
+      "frames": 8,
+      "fps": 6,
+      "loop": true,
+      "anchor": [
+        64,
+        168
+      ]
+    },
+    "agent_designer_work": {
+      "file": "agent_designer_work.png",
+      "frame_w": 128,
+      "frame_h": 192,
+      "frames": 8,
+      "fps": 10,
+      "loop": true,
+      "anchor": [
+        64,
+        168
+      ]
+    },
+    "agent_designer_talk": {
+      "file": "agent_designer_talk.png",
+      "frame_w": 128,
+      "frame_h": 192,
+      "frames": 8,
+      "fps": 8,
+      "loop": true,
+      "anchor": [
+        64,
+        168
+      ]
+    },
+    "agent_designer_done": {
+      "file": "agent_designer_done.png",
+      "frame_w": 128,
+      "frame_h": 192,
+      "frames": 8,
+      "fps": 10,
+      "loop": false,
+      "anchor": [
+        64,
+        168
+      ]
+    },
+    "agent_designer_error": {
+      "file": "agent_designer_error.png",
+      "frame_w": 128,
+      "frame_h": 192,
+      "frames": 6,
+      "fps": 6,
+      "loop": true,
+      "anchor": [
+        64,
+        168
+      ]
+    },
+    "agent_tester_idle": {
+      "file": "agent_tester_idle.png",
+      "frame_w": 128,
+      "frame_h": 192,
+      "frames": 8,
+      "fps": 6,
+      "loop": true,
+      "anchor": [
+        64,
+        168
+      ]
+    },
+    "agent_tester_work": {
+      "file": "agent_tester_work.png",
+      "frame_w": 128,
+      "frame_h": 192,
+      "frames": 8,
+      "fps": 10,
+      "loop": true,
+      "anchor": [
+        64,
+        168
+      ]
+    },
+    "agent_tester_talk": {
+      "file": "agent_tester_talk.png",
+      "frame_w": 128,
+      "frame_h": 192,
+      "frames": 8,
+      "fps": 8,
+      "loop": true,
+      "anchor": [
+        64,
+        168
+      ]
+    },
+    "agent_tester_done": {
+      "file": "agent_tester_done.png",
+      "frame_w": 128,
+      "frame_h": 192,
+      "frames": 8,
+      "fps": 10,
+      "loop": false,
+      "anchor": [
+        64,
+        168
+      ]
+    },
+    "agent_tester_error": {
+      "file": "agent_tester_error.png",
+      "frame_w": 128,
+      "frame_h": 192,
+      "frames": 6,
+      "fps": 6,
+      "loop": true,
+      "anchor": [
+        64,
+        168
+      ]
+    },
+    "agent_implementer_idle": {
+      "file": "agent_implementer_idle.png",
+      "frame_w": 128,
+      "frame_h": 192,
+      "frames": 8,
+      "fps": 6,
+      "loop": true,
+      "anchor": [
+        64,
+        168
+      ]
+    },
+    "agent_implementer_work": {
+      "file": "agent_implementer_work.png",
+      "frame_w": 128,
+      "frame_h": 192,
+      "frames": 8,
+      "fps": 10,
+      "loop": true,
+      "anchor": [
+        64,
+        168
+      ]
+    },
+    "agent_implementer_talk": {
+      "file": "agent_implementer_talk.png",
+      "frame_w": 128,
+      "frame_h": 192,
+      "frames": 8,
+      "fps": 8,
+      "loop": true,
+      "anchor": [
+        64,
+        168
+      ]
+    },
+    "agent_implementer_done": {
+      "file": "agent_implementer_done.png",
+      "frame_w": 128,
+      "frame_h": 192,
+      "frames": 8,
+      "fps": 10,
+      "loop": false,
+      "anchor": [
+        64,
+        168
+      ]
+    },
+    "agent_implementer_error": {
+      "file": "agent_implementer_error.png",
+      "frame_w": 128,
+      "frame_h": 192,
+      "frames": 6,
+      "fps": 6,
+      "loop": true,
+      "anchor": [
+        64,
+        168
+      ]
+    },
+    "agent_reviewer_idle": {
+      "file": "agent_reviewer_idle.png",
+      "frame_w": 128,
+      "frame_h": 192,
+      "frames": 8,
+      "fps": 6,
+      "loop": true,
+      "anchor": [
+        64,
+        168
+      ]
+    },
+    "agent_reviewer_work": {
+      "file": "agent_reviewer_work.png",
+      "frame_w": 128,
+      "frame_h": 192,
+      "frames": 8,
+      "fps": 10,
+      "loop": true,
+      "anchor": [
+        64,
+        168
+      ]
+    },
+    "agent_reviewer_talk": {
+      "file": "agent_reviewer_talk.png",
+      "frame_w": 128,
+      "frame_h": 192,
+      "frames": 8,
+      "fps": 8,
+      "loop": true,
+      "anchor": [
+        64,
+        168
+      ]
+    },
+    "agent_reviewer_done": {
+      "file": "agent_reviewer_done.png",
+      "frame_w": 128,
+      "frame_h": 192,
+      "frames": 8,
+      "fps": 10,
+      "loop": false,
+      "anchor": [
+        64,
+        168
+      ]
+    },
+    "agent_reviewer_error": {
+      "file": "agent_reviewer_error.png",
+      "frame_w": 128,
+      "frame_h": 192,
+      "frames": 6,
+      "fps": 6,
+      "loop": true,
+      "anchor": [
+        64,
+        168
+      ]
+    },
+    "agent_artist_idle": {
+      "file": "agent_artist_idle.png",
+      "frame_w": 128,
+      "frame_h": 192,
+      "frames": 8,
+      "fps": 6,
+      "loop": true,
+      "anchor": [
+        64,
+        168
+      ]
+    },
+    "agent_artist_work": {
+      "file": "agent_artist_work.png",
+      "frame_w": 128,
+      "frame_h": 192,
+      "frames": 8,
+      "fps": 10,
+      "loop": true,
+      "anchor": [
+        64,
+        168
+      ]
+    },
+    "agent_artist_talk": {
+      "file": "agent_artist_talk.png",
+      "frame_w": 128,
+      "frame_h": 192,
+      "frames": 8,
+      "fps": 8,
+      "loop": true,
+      "anchor": [
+        64,
+        168
+      ]
+    },
+    "agent_artist_done": {
+      "file": "agent_artist_done.png",
+      "frame_w": 128,
+      "frame_h": 192,
+      "frames": 8,
+      "fps": 10,
+      "loop": false,
+      "anchor": [
+        64,
+        168
+      ]
+    },
+    "agent_artist_error": {
+      "file": "agent_artist_error.png",
+      "frame_w": 128,
+      "frame_h": 192,
+      "frames": 6,
+      "fps": 6,
+      "loop": true,
+      "anchor": [
+        64,
+        168
+      ]
+    },
+    "agent_lead_idle": {
+      "file": "agent_lead_idle.png",
+      "frame_w": 128,
+      "frame_h": 192,
+      "frames": 8,
+      "fps": 6,
+      "loop": true,
+      "anchor": [
+        64,
+        168
+      ]
+    },
+    "agent_lead_work": {
+      "file": "agent_lead_work.png",
+      "frame_w": 128,
+      "frame_h": 192,
+      "frames": 8,
+      "fps": 10,
+      "loop": true,
+      "anchor": [
+        64,
+        168
+      ]
+    },
+    "agent_lead_talk": {
+      "file": "agent_lead_talk.png",
+      "frame_w": 128,
+      "frame_h": 192,
+      "frames": 8,
+      "fps": 8,
+      "loop": true,
+      "anchor": [
+        64,
+        168
+      ]
+    },
+    "agent_lead_done": {
+      "file": "agent_lead_done.png",
+      "frame_w": 128,
+      "frame_h": 192,
+      "frames": 8,
+      "fps": 10,
+      "loop": false,
+      "anchor": [
+        64,
+        168
+      ]
+    },
+    "agent_lead_error": {
+      "file": "agent_lead_error.png",
+      "frame_w": 128,
+      "frame_h": 192,
+      "frames": 6,
+      "fps": 6,
+      "loop": true,
+      "anchor": [
+        64,
+        168
+      ]
+    }
+  }
+}

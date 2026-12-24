@@ -1,0 +1,195 @@
+#include <app/agent_windows.h>
+
+#include <algorithm>
+#include <array>
+#include <cstdio>
+#include <tuple>
+
+namespace nexus::app {
+namespace {
+
+struct Brand {
+  std::string_view id, label;
+  ProviderMark mark;
+  std::uint32_t colour;
+};
+
+constexpr std::array brands{
+    Brand{"claude", "Claude", ProviderMark::claude, 0xF08A5D},
+    Brand{"codex", "Codex", ProviderMark::codex, 0xE8E8E8},
+    Brand{"deepseek", "DeepSeek", ProviderMark::deepseek, 0x4D7CFE},
+};
+constexpr std::array<std::uint32_t, 3> other_colours{0x7BD88F, 0xFF9EC4, 0xB0B8C8};
+
+const Brand* brand_for(std::string_view id) {
+  const auto found = std::ranges::find(brands, id, &Brand::id);
+  return found == brands.end() ? nullptr : &*found;
+}
+
+std::string tokens_text(const TokenTotals& totals) {
+  if (!totals.input_tokens && !totals.output_tokens) {
+    return totals.awaiting ? "Updates on completion" : "Unavailable";
+  }
+  const auto count = [](const std::optional<std::int64_t>& value) {
+    return value ? std::to_string(*value) : "\xE2\x80\x94";
+  };
+  return count(totals.input_tokens) + " in, " + count(totals.output_tokens) + " out" +
+         ((totals.input_partial || totals.output_partial) ? " (Partial)" : "") +
+         (totals.awaiting ? " · Updates on completion" : "");
+}
+
+}
+
+ProviderIdentity provider_identity(const Config& config, std::string_view id) {
+  if (id.empty()) {
+    return {ProviderMark::unassigned, other_colours.back(), "Unassigned", "Provider not assigned yet", {}};
+  }
+  const Brand* brand = brand_for(id);
+  ProviderIdentity identity;
+  identity.mark = brand ? brand->mark : ProviderMark::other;
+  identity.colour = brand ? brand->colour : other_colours.back();
+  identity.label = brand ? brand->label : id;
+
+  std::size_t other_index = 0;
+  for (const ProviderConfig& provider : config.providers) {
+    if (provider.id == id) {
+      if (!brand) identity.colour = other_colours[other_index % other_colours.size()];
+      if (!provider.label.empty()) identity.label = provider.label;
+      identity.model = provider.model;
+      break;
+    }
+    if (!brand_for(provider.id)) ++other_index;
+  }
+
+  identity.accessible_name = "Provider: " + identity.label;
+  if (!brand) identity.accessible_name += " (other provider)";
+  else if (identity.label != brand->label) identity.accessible_name += " (" + std::string(brand->label) + ")";
+  return identity;
+}
+
+std::vector<OutputEntry> output_feed(const RunState& run, std::string_view agent_id) {
+  std::vector<OutputEntry> feed;
+  for (std::size_t i = 0; i < run.agents.size(); ++i) {
+    const AgentState& agent = run.agents[i];
+    if (!agent_id.empty() && agent.id != agent_id) continue;
+    for (std::size_t j = 0; j < agent.transcript.size(); ++j) {
+      feed.push_back({i, j, &agent, &agent.transcript[j]});
+    }
+  }
+  std::ranges::sort(feed, {}, [](const OutputEntry& row) {
+    return std::tuple(row.entry->seq, row.entry->time_ms, row.agent_index, row.entry_index);
+  });
+  return feed;
+}
+
+std::string provider_work_text(const RunState& run, std::string_view provider) {
+  if (!run.live || run.viewing_history || provider.empty()) return {};
+  return std::ranges::any_of(run.agents, [provider](const AgentState& agent) {
+    return agent.provider == provider && agent.turn_active;
+  }) ? "Working" : "";
+}
+
+std::string usage_reset_text(const UsageWindow& window, std::int64_t now_ms) {
+  if (!window.resets_ms) return "Reset unavailable";
+  if (*window.resets_ms <= now_ms) return "Awaiting reset update";
+  const auto remaining = static_cast<std::uint64_t>(*window.resets_ms) -
+                         static_cast<std::uint64_t>(now_ms);
+  const auto seconds = remaining / 1000 + (remaining % 1000 != 0);
+  char text[64];
+  std::snprintf(text, sizeof text, "Resets in %lluh %02um %02us",
+                static_cast<unsigned long long>(seconds / 3600),
+                static_cast<unsigned>(seconds / 60 % 60), static_cast<unsigned>(seconds % 60));
+  return text;
+}
+
+std::string agent_tokens_text(const AgentState& agent) {
+  return tokens_text(token_totals(agent));
+}
+
+std::string provider_tokens_text(const RunState& run, std::string_view provider) {
+  return tokens_text(token_totals(run, provider));
+}
+
+bool select_activity_view(std::string_view agent, const RunState& run, std::string& selected) {
+  if (agent.empty() || !run.agent(agent)) return false;
+  selected = agent;
+  return true;
+}
+
+std::string_view steering_state_text(SteeringState state) {
+  switch (state) {
+    case SteeringState::queued: return "Queued";
+    case SteeringState::delivered: return "Delivered";
+    case SteeringState::acknowledged: return "Acknowledged";
+    case SteeringState::dropped: return "Dropped";
+    case SteeringState::uncertain: return "Delivery uncertain";
+    case SteeringState::unacknowledged: return "Unacknowledged";
+  }
+  return {};
+}
+
+const SteeringEntry* steering_for_entry(const RunState& run, std::string_view agent,
+                                        const TranscriptEntry& entry) {
+  if (agent != "lead" || entry.kind != EntryKind::notice || entry.ref.empty()) return nullptr;
+  const auto steering = std::ranges::find(run.steering, entry.ref, &SteeringEntry::id);
+  return steering == run.steering.end() ? nullptr : &*steering;
+}
+
+std::string output_empty_text(const RunState& run, std::string_view agent_id) {
+  if (!agent_id.empty()) {
+    const AgentState* agent = run.agent(agent_id);
+    if (!agent) return "This agent is no longer in the run.";
+    if (!agent->transcript.empty()) return {};
+    return agent->status == TaskStatus::pending ? "Waiting for its turn." : "No output from this agent yet.";
+  }
+  if (std::ranges::any_of(run.agents, [](const AgentState& agent) { return !agent.transcript.empty(); })) {
+    return {};
+  }
+  if (run.status == RunStatus::idle) return "Start a run to see its output.";
+  if (run.status == RunStatus::planning) return "Waiting for the lead's output.";
+  return "No output yet.";
+}
+
+SubagentsView running_subagents(const RunState& run, std::int64_t now_ms) {
+  SubagentsView view;
+  for (std::size_t i = 0; i < run.agents.size(); ++i) {
+    const AgentState& agent = run.agents[i];
+    if (agent.id == "lead") continue;
+    switch (agent.status) {
+      case TaskStatus::pending:
+      case TaskStatus::running:
+      case TaskStatus::waiting:
+        view.active.push_back({i, &agent, now_ms > agent.status_since_ms ? now_ms - agent.status_since_ms : 0});
+        ++view.counts.active;
+        break;
+      case TaskStatus::done: ++view.counts.done; break;
+      case TaskStatus::failed: ++view.counts.failed; break;
+      case TaskStatus::cancelled: ++view.counts.cancelled; break;
+      case TaskStatus::skipped: ++view.counts.skipped; break;
+    }
+  }
+  if (view.active.empty()) {
+    if (run.status == RunStatus::idle) view.empty_text = "Start a run to see its subagents.";
+    else if (run.status == RunStatus::planning) view.empty_text = "Waiting for the lead to plan.";
+    else view.empty_text = "No active subagents.";
+  }
+  return view;
+}
+
+std::string subagent_detail(const AgentState& agent) {
+  if (agent.status == TaskStatus::pending) return "Queued";
+  std::string_view detail;
+  const char* fallback = "";
+  if (agent.status == TaskStatus::running) {
+    detail = agent.activity;
+    fallback = "Starting";
+  } else if (agent.status == TaskStatus::waiting) {
+    detail = agent.summary;
+    fallback = "Waiting for a reply";
+  }
+  const std::size_t start = detail.find_first_not_of(" \t\r\n");
+  if (start == std::string_view::npos) return fallback;
+  detail.remove_prefix(start);
+  return std::string(detail.substr(0, detail.find_first_of("\r\n")));
+}
+}

@@ -1,0 +1,11 @@
+{"type":"thread.started","thread_id":"00000000-0000-4000-8000-000000000040"}
+{"type":"turn.started"}
+{"type":"item.completed","item":{"id":"item_0","type":"agent_message","text":"I’ll create the file and verify its contents with the requested command.\n","phase":"commentary"}}
+{"type":"item.started","item":{"id":"item_1","type":"tool_call","tool":"exec"}}
+{"type":"item.started","item":{"id":"item_2","type":"file_change","changes":[{"path":"C:\\work\\demo\\a.txt","kind":"add"}],"status":"in_progress"}}
+{"type":"item.completed","item":{"id":"item_2","type":"file_change","changes":[{"path":"C:\\work\\demo\\a.txt","kind":"add"}],"status":"completed"}}
+{"type":"item.started","item":{"id":"item_3","type":"command_execution","command":"\"C:\\\\Program Files\\\\PowerShell\\\\7\\\\pwsh.exe\" -Command 'type a.txt'","aggregated_output":"","exit_code":null,"status":"in_progress"}}
+{"type":"item.completed","item":{"id":"item_3","type":"command_execution","command":"\"C:\\\\Program Files\\\\PowerShell\\\\7\\\\pwsh.exe\" -Command 'type a.txt'","aggregated_output":"one\r\n","exit_code":0,"status":"completed"}}
+{"type":"item.completed","item":{"id":"item_1","type":"tool_call","tool":"exec"}}
+{"type":"item.completed","item":{"id":"item_4","type":"agent_message","text":"{\"status\":\"done\",\"summary\":\"Created a.txt containing one.\",\"report\":\"Ran `type a.txt` successfully. Output was `one`.\",\"files_changed\":[\"a.txt\"],\"messages\":[{\"to\":\"lead\",\"kind\":\"info\",\"body\":\"hello\"}],\"verdict\":\"none\",\"findings\":[]}","phase":"final_answer"}}
+{"type":"turn.completed","usage":{"input_tokens":31106,"cached_input_tokens":15486,"cache_write_input_tokens":0,"output_tokens":138,"reasoning_output_tokens":0}}

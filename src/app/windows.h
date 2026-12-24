@@ -1,0 +1,31 @@
+#pragma once
+#include <cstdint>
+#include <string>
+#include <string_view>
+
+namespace nexus {
+struct Config;
+struct RunState;
+
+namespace app {
+
+class AgentWindows {
+ public:
+  static constexpr const char* activity_window = "Activity###Output";
+  void menu();
+  void open_activity(const RunState&, std::string_view agent = {}, bool focus = true);
+  void draw(const RunState&, const Config&, std::int64_t now_ms, std::string& selected);
+
+ private:
+  void sync_run(const RunState&);
+  void output(const RunState&, const Config&);
+  void subagents(const RunState&, const Config&, std::int64_t now_ms, std::string& selected);
+
+  bool output_open_ = false, subagents_open_ = false;
+  bool focus_output_ = false, focus_subagents_ = false;
+  bool follow_ = true, reset_scroll_ = true;
+  std::int64_t started_ms_ = 0;
+  std::string filter_;
+};
+}
+}

@@ -1,0 +1,552 @@
+// Done checks S1 to S3 of docs/design/nexus.md. Expected values come from
+// nexus/config.h and the text below it in section 4. S4 to S8 need a Session.
+// The host is always made up here: no real registry, environment or profile.
+#include <doctest/doctest.h>
+
+#include <share.h>
+
+#include <atomic>
+#include <cstdio>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
+#include <nlohmann/json.hpp>
+#include <optional>
+#include <random>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include <nexus/cli_runner.h>
+#include <nexus/config.h>
+
+using namespace nexus;
+using nlohmann::json;
+namespace fs = std::filesystem;
+
+namespace {
+
+const std::string kKeyText = "enter the name of an environment variable, not a key";
+
+// A made-up machine with an empty "local app data" folder of its own.
+struct Machine {
+  fs::path root;
+  HostEnv host;
+
+  Machine() {
+    static std::atomic<int> next{0};
+    static const unsigned run = std::random_device{}();
+    root = fs::temp_directory_path() /
+           ("nexus_test_config_" + std::to_string(run) + "_" + std::to_string(++next));
+    fs::create_directories(root / "local");
+    host.home = root / "home";
+    host.local_app_data = root / "local";
+    host.registry = [](EnvScope, std::string_view) { return std::optional<std::string>(); };
+  }
+  ~Machine() {
+    std::error_code ignored;
+    fs::remove_all(root, ignored);
+  }
+  Machine(const Machine&) = delete;
+  Machine& operator=(const Machine&) = delete;
+
+  // Section 4: <local_app_data>/Nexus/config.json
+  fs::path folder() const { return root / "local" / "Nexus"; }
+  fs::path file() const { return folder() / "config.json"; }
+  fs::path bad_file() const { return folder() / "config.json.bad"; }
+
+  void write(const std::string& text) const {
+    fs::create_directories(folder());
+    std::ofstream(file(), std::ios::binary) << text;
+  }
+};
+
+std::string read(const fs::path& path) {
+  std::ifstream in(path, std::ios::binary);
+  return {std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
+}
+
+std::string show(const std::vector<ProviderConfig>& providers) {
+  std::string out;
+  for (const auto& p : providers) {
+    out += "\n" + p.id + "|" + p.label + "|" + (p.kind == CliKind::codex ? "codex" : "claude") +
+           "|" + (p.enabled ? "on" : "off") + "|exe=" + p.exe + "|model=" + p.model +
+           "|effort=" + p.effort + "|key=" + p.api_key_env + "|url=" + p.base_url;
+  }
+  return out;
+}
+
+std::string show(const Config& c) {
+  std::string out = "lead=" + c.lead + " last_workspace=" + c.last_workspace +
+                    " allow_shell=" + (c.allow_shell ? "yes" : "no") + " limits=";
+  for (const int limit : {c.limits.max_parallel, c.limits.max_tasks, c.limits.max_reviews,
+                          c.limits.max_questions, c.limits.idle_minutes, c.limits.turn_minutes}) {
+    out += std::to_string(limit) + ",";
+  }
+  return out + show(c.providers);
+}
+
+const std::string kClaudeRow = "\nclaude|Claude|claude|on|exe=|model=|effort=|key=|url=";
+const std::string kCodexRow = "\ncodex|Codex|codex|on|exe=|model=|effort=|key=|url=";
+const std::string kDeepSeekRow =
+    "\ndeepseek|DeepSeek|claude|on|exe=|model=deepseek-flash|effort=|key=DEEPSEEK_API_KEY"
+    "|url=https://api.deepseek.com/anthropic";
+const std::string kDefaults =
+    "lead=claude last_workspace= allow_shell=no limits=4,8,3,3,15,60," + kClaudeRow + kCodexRow +
+    kDeepSeekRow;
+
+Config load_clean(const Machine& machine) {
+  std::string error;
+  const Config config = load_config(machine.host, error);
+  CHECK(error == "");
+  return config;
+}
+
+void save_clean(const Machine& machine, const Config& config) {
+  std::string error;
+  CHECK(save_config(machine.host, config, error));
+  CHECK(error == "");
+}
+
+// The providers read from a file whose "providers" key holds this text.
+std::string loaded_providers(const std::string& providers) {
+  Machine machine;
+  machine.write(R"({"schema":1,"lead":"codex","providers":)" + providers + "}");
+  const Config config = load_clean(machine);
+  CHECK(config.lead == "codex");  // the file was read, these are not just the defaults
+  return show(config.providers);
+}
+
+// The default settings with one other key variable for DeepSeek.
+Config with_key_env(const std::string& name) {
+  Config config = Config::defaults();
+  REQUIRE(config.providers.size() == 3);
+  config.providers[2].api_key_env = name;
+  return config;
+}
+
+int files_holding(const fs::path& folder, const std::string& text) {
+  int found = 0;
+  for (const auto& entry : fs::recursive_directory_iterator(folder)) {
+    if (entry.is_regular_file() && read(entry.path()).find(text) != std::string::npos) ++found;
+  }
+  return found;
+}
+
+}  // namespace
+
+// ---- Paths ----------------------------------------------------------------------
+
+TEST_CASE("S1 UTF-8 becomes a path and back") {
+  const fs::path path = path_from_utf8("C:/rad/\xC4\x8D\xC5\xA1/\xF0\x9F\x99\x82.txt");
+  CHECK((path == fs::path(L"C:/rad/\x010D\x0161/\xD83D\xDE42.txt")));
+  CHECK(path_to_utf8(fs::path(L"\x010D\x0161")) == "\xC4\x8D\xC5\xA1");
+}
+
+TEST_CASE("S1 the data folder is Nexus under the local app data") {
+  Machine machine;
+  CHECK((data_dir(machine.host) == machine.folder()));
+}
+
+// ---- S1 -------------------------------------------------------------------------
+
+TEST_CASE("S1 the default settings") { CHECK(show(Config::defaults()) == kDefaults); }
+
+TEST_CASE("S1 no file gives the defaults without an error") {
+  Machine machine;
+  CHECK(show(load_clean(machine)) == kDefaults);
+}
+
+TEST_CASE("S1 a broken file gives the defaults and an error, and is kept by the first save") {
+  Machine machine;
+  const std::string broken = "{\"schema\":1,\"lead\":\"codex\",";
+  machine.write(broken);
+
+  std::string error;
+  Config config = load_config(machine.host, error);
+  CHECK(show(config) == kDefaults);
+  const std::string start = "Settings could not be read: ";
+  CHECK(error.substr(0, start.size()) == start);
+  CHECK(error.size() > start.size());
+  CHECK(read(machine.file()) == broken);
+
+  config.lead = "codex";
+  save_clean(machine, config);
+  CHECK(read(machine.bad_file()) == broken);
+  CHECK(load_clean(machine).lead == "codex");
+
+  config.lead = "deepseek";
+  save_clean(machine, config);
+  CHECK(read(machine.bad_file()) == broken);
+  CHECK(load_clean(machine).lead == "deepseek");
+}
+
+TEST_CASE("S1 saved settings load equal, all fields changed") {
+  Machine machine;
+  Config config;
+  config.lead = "two";
+  config.last_workspace = "C:/rad/\xC4\x8D\xC5\xA1";
+  config.allow_shell = true;
+  config.limits = Limits{1, 16, 5, 0, 120, 480};
+  ProviderConfig one;
+  one.id = "one";
+  one.label = "Prvi \xC5\xA1";
+  one.enabled = false;
+  one.exe = "C:/tools/claude.exe";
+  one.model = "m-1";
+  one.effort = "high";
+  one.api_key_env = "_Key_1";
+  one.base_url = "https://example.invalid/x";
+  ProviderConfig two;
+  two.id = "two";
+  two.label = "Two";
+  two.kind = CliKind::codex;
+  config.providers = {one, two};
+
+  save_clean(machine, config);
+  CHECK(show(load_clean(machine)) ==
+        "lead=two last_workspace=C:/rad/\xC4\x8D\xC5\xA1 allow_shell=yes limits=1,16,5,0,120,480,"
+        "\none|Prvi \xC5\xA1|claude|off|exe=C:/tools/claude.exe|model=m-1|effort=high|key=_Key_1"
+        "|url=https://example.invalid/x"
+        "\ntwo|Two|codex|on|exe=|model=|effort=|key=|url=");
+}
+
+TEST_CASE("S1 a value emptied by the user stays empty after saving") {
+  // Missing keys of a known id come from the table, so an empty one must be written.
+  Machine machine;
+  Config config = Config::defaults();
+  REQUIRE(config.providers.size() == 3);
+  config.providers[2].model = "";
+  save_clean(machine, config);
+  const Config loaded = load_clean(machine);
+  REQUIRE(loaded.providers.size() == 3);
+  CHECK(loaded.providers[2].model == "");
+  CHECK(loaded.providers[2].api_key_env == "DEEPSEEK_API_KEY");
+}
+
+TEST_CASE("S1 the file has the documented form, and no temporary file stays") {
+  Machine machine;
+  save_clean(machine, Config::defaults());
+  const json doc = json::parse(read(machine.file()), nullptr, false);
+  REQUIRE(doc.is_object());
+  CHECK(doc.value("schema", 0) == 1);
+  CHECK(doc.value("lead", "") == "claude");
+  CHECK(doc.value("last_workspace", "none") == "");
+  CHECK(doc.value("allow_shell", json()) == json(false));
+  CHECK(doc.value("limits", json()) == json{{"max_parallel", 4},
+                                            {"max_tasks", 8},
+                                            {"max_reviews", 3},
+                                            {"max_questions", 3},
+                                            {"idle_minutes", 15},
+                                            {"turn_minutes", 60}});
+  REQUIRE(doc.value("providers", json()).size() == 3);
+  CHECK(doc["providers"][1].value("kind", "") == "codex");
+  CHECK(doc["providers"][2] == json{{"id", "deepseek"},
+                                    {"label", "DeepSeek"},
+                                    {"kind", "claude"},
+                                    {"enabled", true},
+                                    {"exe", ""},
+                                    {"model", "deepseek-flash"},
+                                    {"effort", ""},
+                                    {"api_key_env", "DEEPSEEK_API_KEY"},
+                                    {"base_url", "https://api.deepseek.com/anthropic"}});
+
+  std::string names;
+  for (const auto& entry : fs::directory_iterator(machine.folder())) {
+    names += "<" + entry.path().filename().string() + ">";
+  }
+  CHECK(names == "<config.json>");
+}
+
+TEST_CASE("S1 missing keys take the defaults") {
+  Machine machine;
+  machine.write(R"({"schema":1,"lead":"codex","limits":{"max_tasks":5}})");
+  CHECK(show(load_clean(machine)) ==
+        "lead=codex last_workspace= allow_shell=no limits=4,5,3,3,15,60," + kClaudeRow +
+            kCodexRow + kDeepSeekRow);
+}
+
+TEST_CASE("S1 settings that cannot be written are reported") {
+  Machine machine;
+  std::ofstream(machine.root / "a_file") << "x";
+  machine.host.local_app_data = machine.root / "a_file";  // no folder can be made in a file
+  std::string error;
+  CHECK_FALSE(save_config(machine.host, Config::defaults(), error));
+  CHECK(error != "");
+}
+
+// ---- S1a: provider entries --------------------------------------------------------
+
+TEST_CASE("S1a a known id takes missing keys from the table") {
+  CHECK(loaded_providers(R"([{"id":"deepseek"}])") == kDeepSeekRow);
+  CHECK(loaded_providers(R"([{"id":"codex","model":"m-3"}])") ==
+        "\ncodex|Codex|codex|on|exe=|model=m-3|effort=|key=|url=");
+}
+
+TEST_CASE("S1a without the key there are all three, with an empty list none") {
+  Machine machine;
+  machine.write(R"({"schema":1,"lead":"codex"})");
+  const Config config = load_clean(machine);
+  CHECK(config.lead == "codex");
+  CHECK(show(config.providers) == kClaudeRow + kCodexRow + kDeepSeekRow);
+  CHECK(loaded_providers("[]") == "");
+}
+
+TEST_CASE("S1a an unknown id takes the defaults of the struct, and is unavailable") {
+  Machine machine;
+  machine.write(R"({"schema":1,"providers":[{"id":"other"}]})");
+  const Config config = load_clean(machine);
+  CHECK(show(config.providers) == "\nother||claude|on|exe=|model=|effort=|key=|url=");
+
+  const auto found = discover_providers(config, machine.host);
+  REQUIRE(found.size() == 1);
+  CHECK(found[0].id == "other");
+  CHECK_FALSE(found[0].available);
+  CHECK(found[0].reason == "No service address: set base_url in config.json");
+}
+
+TEST_CASE("S1a an entry without id, or with an id seen before, is ignored") {
+  CHECK(loaded_providers(R"([{"label":"Nameless","kind":"codex"},{"id":"codex"},
+                             {"id":"codex","label":"Again","enabled":false},{"id":"claude"}])") ==
+        kCodexRow + kClaudeRow);
+}
+
+// ---- S1b: files with wrong values -------------------------------------------------
+
+TEST_CASE("S1b an enabled that is not true or false means disabled, a wrong allow_shell no") {
+  Machine machine;
+  machine.write(
+      R"({"schema":1,"providers":[{"id":"codex","enabled":"no"}],"allow_shell":"yes"})");
+  const Config config = load_clean(machine);
+  CHECK(show(config.providers) == "\ncodex|Codex|codex|off|exe=|model=|effort=|key=|url=");
+  CHECK_FALSE(config.allow_shell);
+  for (const std::string value : {"\"true\"", "1", "null", "[]"}) {
+    CAPTURE(value);
+    CHECK(loaded_providers(R"([{"id":"codex","enabled":)" + value + "}]") ==
+          "\ncodex|Codex|codex|off|exe=|model=|effort=|key=|url=");
+  }
+}
+
+TEST_CASE("S1b other values of the wrong type count as missing") {
+  Machine machine;
+  machine.write(R"({"schema":1,"lead":7,"last_workspace":[],"limits":{"max_parallel":"x",
+    "max_tasks":5},"providers":[3,{"id":"deepseek","label":1,"kind":2,"exe":3,"model":false,
+    "effort":{},"api_key_env":4,"base_url":null}]})");
+  CHECK(show(load_clean(machine)) ==
+        "lead=claude last_workspace= allow_shell=no limits=4,5,3,3,15,60," + kDeepSeekRow);
+}
+
+TEST_CASE("S1b a file that cannot be used: the exact error, never a part of the file") {
+  struct Case {
+    std::string text, error;
+  };
+  const std::string invalid = "Settings could not be read: not valid JSON";
+  const std::vector<Case> cases = {
+      {"[]", invalid},
+      {R"({"x": "sk-abc-123)", invalid},
+      {R"(sk-abc-123)", invalid},
+      {R"(["sk-abc-123"])", invalid},
+      {R"({"schema":2})", "Settings could not be read: unsupported schema"},
+      {R"({"schema":"sk-abc-123"})", "Settings could not be read: unsupported schema"},
+  };
+  for (const Case& c : cases) {
+    CAPTURE(c.text);
+    Machine machine;
+    machine.write(c.text);
+    std::string error;
+    const Config config = load_config(machine.host, error);
+    CHECK(error == c.error);
+    CHECK(error.find("sk-abc") == std::string::npos);
+    CHECK(show(config) == kDefaults);
+    save_clean(machine, config);
+    CHECK(read(machine.bad_file()) == c.text);
+    CHECK(show(load_clean(machine)) == kDefaults);
+  }
+}
+
+TEST_CASE("S1c a folder in place of the file: defaults, the exact error, and it stays") {
+  for (const bool empty : {false, true}) {
+    CAPTURE(empty);
+    Machine machine;
+    fs::create_directories(machine.file());
+    if (!empty) std::ofstream(machine.file() / "inside.txt") << "x";
+
+    std::string error;
+    const Config config = load_config(machine.host, error);
+    CHECK(error == "Settings could not be read: the file cannot be opened");
+    CHECK(show(config) == kDefaults);
+
+    error.clear();
+    CHECK_FALSE(save_config(machine.host, config, error));
+    CHECK(error != "");
+    CHECK_FALSE(fs::exists(machine.bad_file()));
+    CHECK(fs::is_directory(machine.file()));
+    CHECK(fs::exists(machine.file() / "inside.txt") == !empty);
+  }
+}
+
+TEST_CASE("S1e a readable file locked against replacement stays intact") {
+  for (const std::string text : {R"({"schema":1,"lead":"codex"})", "{"}) {
+    CAPTURE(text);
+    Machine machine;
+    machine.write(text);
+    std::FILE* lock = _wfsopen(machine.file().c_str(), L"rb", _SH_DENYWR);
+    REQUIRE(lock != nullptr);
+    CHECK(read(machine.file()) == text);
+
+    std::string error;
+    const bool saved = save_config(machine.host, Config::defaults(), error);
+    std::fclose(lock);
+    CHECK_FALSE(saved);
+    CHECK_FALSE(error.empty());
+    CHECK(read(machine.file()) == text);
+    for (const auto& entry : fs::directory_iterator(machine.folder())) {
+      CHECK(entry.path().extension() != ".tmp");
+    }
+  }
+}
+
+TEST_CASE("S1f a broken file survives a failed backup") {
+  Machine machine;
+  machine.write("{");
+  fs::create_directory(machine.bad_file());
+  std::ofstream(machine.bad_file() / "keep.txt") << "backup folder";
+
+  std::string error;
+  CHECK_FALSE(save_config(machine.host, Config::defaults(), error));
+  CHECK_FALSE(error.empty());
+  CHECK(read(machine.file()) == "{");
+  CHECK(read(machine.bad_file() / "keep.txt") == "backup folder");
+  for (const auto& entry : fs::directory_iterator(machine.folder())) {
+    CHECK(entry.path().extension() != ".tmp");
+  }
+}
+
+// ---- S2 -------------------------------------------------------------------------
+
+TEST_CASE("S2 a key in place of a variable name is not saved") {
+  Machine machine;
+  save_clean(machine, Config::defaults());
+  const std::string before = read(machine.file());
+
+  std::string error;
+  CHECK_FALSE(save_config(machine.host, with_key_env("sk-abc-123"), error));
+  CHECK(error == "DeepSeek: " + kKeyText);  // so the value is not in it
+  CHECK(files_holding(machine.root, "sk-abc-123") == 0);
+  CHECK(read(machine.file()) == before);
+}
+
+TEST_CASE("S2 which names are allowed") {
+  for (const std::string name : {"", "A", "_", "_x9", "deepseek_API_key2"}) {
+    CAPTURE(name);
+    Machine machine;
+    save_clean(machine, with_key_env(name));
+  }
+  for (const std::string name : {"9A", "A B", "A-B", "A.B", " A", "A\n", "\xC4\x8D"}) {
+    CAPTURE(name);
+    Machine machine;
+    std::string error;
+    CHECK_FALSE(save_config(machine.host, with_key_env(name), error));
+    CHECK(error == "DeepSeek: " + kKeyText);
+  }
+}
+
+TEST_CASE("S2 a key found in the file is blanked, with the same error") {
+  Machine machine;
+  machine.write(R"({"schema":1,"lead":"codex","providers":[
+    {"id":"claude"},
+    {"id":"deepseek","label":"My DeepSeek","model":"m-2","api_key_env":"sk-abc-123"}]})");
+  std::string error;
+  const Config config = load_config(machine.host, error);
+  CHECK(error == "My DeepSeek: " + kKeyText);
+  CHECK(config.lead == "codex");
+  REQUIRE(config.providers.size() == 2);
+  CHECK(config.providers[1].api_key_env == "");
+  CHECK(config.providers[1].model == "m-2");
+
+  save_clean(machine, config);
+  CHECK(files_holding(machine.root, "sk-abc-123") == 0);
+}
+
+TEST_CASE("S2 several keys in the file are all blanked, the first is reported") {
+  Machine machine;
+  machine.write(R"({"schema":1,"providers":[
+    {"id":"one","label":"One","api_key_env":"sk-abc-123"},
+    {"id":"two","label":"Two","api_key_env":"sk-def-456"}]})");
+  std::string error;
+  const Config config = load_config(machine.host, error);
+  CHECK(error == "One: " + kKeyText);
+  CHECK(show(config.providers) == "\none|One|claude|on|exe=|model=|effort=|key=|url="
+                                  "\ntwo|Two|claude|on|exe=|model=|effort=|key=|url=");
+}
+
+// ---- S3 -------------------------------------------------------------------------
+
+TEST_CASE("S3a JSON numbers clamp before truncating, and a string uses the default") {
+  struct Case {
+    std::string value;
+    int expected;
+  };
+  for (const Case& test : std::vector<Case>{{"8.0", 8}, {"2.9", 2}, {"1e10", 8},
+                                            {"99999999999999999999999", 8}, {"-1e10", 1},
+                                            {"\"3\"", 4}}) {
+    CAPTURE(test.value);
+    Machine machine;
+    machine.write(R"({"schema":1,"limits":{"max_parallel":)" + test.value + "}}");
+    CHECK(load_clean(machine).limits.max_parallel == test.expected);
+  }
+}
+
+TEST_CASE("S3 numbers out of range are clamped") {
+  struct Case {
+    const char* key;
+    int Limits::*field;
+    int low, high;
+  };
+  const std::vector<Case> cases = {
+      {"max_parallel", &Limits::max_parallel, 1, 8},
+      {"max_tasks", &Limits::max_tasks, 1, 16},
+      {"max_reviews", &Limits::max_reviews, 1, 5},
+      {"max_questions", &Limits::max_questions, 0, 5},
+      {"idle_minutes", &Limits::idle_minutes, 1, 120},
+      {"turn_minutes", &Limits::turn_minutes, 1, 480},
+  };
+  const auto loaded = [](const std::string& key, long long value) {
+    Machine machine;
+    machine.write(R"({"schema":1,"limits":{")" + key + "\":" + std::to_string(value) + "}}");
+    return load_clean(machine).limits;
+  };
+  CHECK(loaded("max_parallel", 99).max_parallel == 8);
+  for (const Case& c : cases) {
+    CAPTURE(c.key);
+    CHECK(loaded(c.key, c.low - 1).*c.field == c.low);
+    CHECK(loaded(c.key, c.low).*c.field == c.low);
+    CHECK(loaded(c.key, c.high).*c.field == c.high);
+    CHECK(loaded(c.key, c.high + 1).*c.field == c.high);
+    CHECK(loaded(c.key, 5'000'000'000).*c.field == c.high);  // more than an int holds
+  }
+}
+
+TEST_CASE("S3 saving clamps like loading") {
+  const auto saved = [](const Limits& limits) {
+    Machine machine;
+    Config config = Config::defaults();
+    config.limits = limits;
+    save_clean(machine, config);
+    const json doc = json::parse(read(machine.file()), nullptr, false);
+    REQUIRE(doc.is_object());
+    return doc.value("limits", json());
+  };
+  CHECK(saved(Limits{99, 99, 99, 99, 999, 999}) == json{{"max_parallel", 8},
+                                                       {"max_tasks", 16},
+                                                       {"max_reviews", 5},
+                                                       {"max_questions", 5},
+                                                       {"idle_minutes", 120},
+                                                       {"turn_minutes", 480}});
+  CHECK(saved(Limits{0, 0, 0, -1, 0, 0}) == json{{"max_parallel", 1},
+                                                 {"max_tasks", 1},
+                                                 {"max_reviews", 1},
+                                                 {"max_questions", 0},
+                                                 {"idle_minutes", 1},
+                                                 {"turn_minutes", 1}});
+}

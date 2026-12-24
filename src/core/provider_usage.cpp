@@ -1,0 +1,274 @@
+#include <nexus/cli_runner.h>
+
+#include "text_util.h"
+
+#include <algorithm>
+#include <cmath>
+#include <limits>
+
+#include <nlohmann/json.hpp>
+
+#define NOMINMAX
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <winhttp.h>
+#pragma comment(lib, "winhttp.lib")
+
+namespace nexus {
+namespace {
+using nlohmann::json;
+constexpr std::string_view balance_url = "https://api.deepseek.com/user/balance";
+constexpr std::size_t balance_limit = 64 * 1024;
+constexpr int weekly_minutes = 10080;
+
+const json& field(const json& obj, std::string_view key) {
+  static const json absent;
+  if (!obj.is_object()) return absent;
+  const auto found = obj.find(key);
+  return found == obj.end() ? absent : *found;
+}
+
+std::string_view text(const json& value) {
+  if (const auto* string = value.get_ptr<const std::string*>()) return *string;
+  return {};
+}
+
+std::optional<std::int64_t> positive_integer(const json& value, std::int64_t max) {
+  if (!value.is_number_integer()) return {};
+  if (value.is_number_unsigned() && value.get<std::uint64_t>() > static_cast<std::uint64_t>(max))
+    return {};
+  const auto number = value.get<std::int64_t>();
+  if (number <= 0 || number > max) return {};
+  return number;
+}
+
+UsageWindow window(std::string id, std::string label, const json& bucket,
+                   bool fraction, std::int64_t now) {
+  UsageWindow out;
+  out.id = std::move(id);
+  out.label = std::move(label);
+  const double max = fraction ? 1.0 : 100.0;
+  const auto& percent = field(bucket, fraction ? "utilization" : "usedPercent");
+  if (percent.is_number()) {
+    const auto value = percent.get<double>();
+    if (std::isfinite(value) && value >= 0 && value <= max)
+      out.used_percent = fraction ? value * 100 : value;
+  }
+  // Restrict reset times to timestamps representable through year 9999.
+  if (const auto reset = positive_integer(field(bucket, "resetsAt"), 253402300799))
+    out.resets_ms = *reset * 1000;
+  out.observed_ms = now;
+  if (out.used_percent || out.resets_ms)
+    out.state = out.resets_ms && *out.resets_ms <= now ? MeterState::stale : MeterState::fresh;
+  return out;
+}
+
+std::string duration_label(std::int64_t minutes) {
+  if (minutes == weekly_minutes) return "Weekly limit";
+  if (minutes % 1440 == 0) return std::to_string(minutes / 1440) + "d limit";
+  if (minutes % 60 == 0) return std::to_string(minutes / 60) + "h limit";
+  return std::to_string(minutes) + "m limit";
+}
+
+bool decimal(std::string_view value) {
+  if (value.starts_with("-")) value.remove_prefix(1);
+  const auto digits = [](std::string_view part) {
+    return !part.empty() && std::ranges::all_of(part, [](char c) { return c >= '0' && c <= '9'; });
+  };
+  const auto point = value.find('.');
+  return digits(value.substr(0, point)) &&
+         (point == std::string_view::npos || digits(value.substr(point + 1)));
+}
+
+class InternetHandle {
+ public:
+  explicit InternetHandle(HINTERNET value) : value(value) {}
+  ~InternetHandle() { if (value) WinHttpCloseHandle(value); }
+  InternetHandle(const InternetHandle&) = delete;
+  InternetHandle& operator=(const InternetHandle&) = delete;
+  HINTERNET value;
+};
+
+struct HttpOperation {
+  HANDLE ready = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+  HANDLE closed = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+  HANDLE cancelled = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+  DWORD status = 0;
+  DWORD bytes = 0;
+
+  ~HttpOperation() {
+    if (ready) CloseHandle(ready);
+    if (closed) CloseHandle(closed);
+    if (cancelled) CloseHandle(cancelled);
+  }
+
+  static void CALLBACK notify(HINTERNET, DWORD_PTR context, DWORD status, void*, DWORD size) {
+    if (context == 0) return;
+    auto& operation = *reinterpret_cast<HttpOperation*>(context);
+    if (status == WINHTTP_CALLBACK_STATUS_HANDLE_CLOSING) {
+      SetEvent(operation.closed);
+      return;
+    }
+    operation.status = status;
+    operation.bytes = size;
+    SetEvent(operation.ready);
+  }
+};
+}
+
+std::vector<UsageWindow> parse_claude_windows(std::string_view line, std::int64_t now) {
+  const auto root = json::parse(line, nullptr, false);
+  if (field(root, "type") != "rate_limit_event") return {};
+  const auto& info = field(root, "rate_limit_info");
+  std::vector<UsageWindow> windows;
+  for (const auto* id : {"five_hour", "seven_day"}) {
+    const std::string label = std::string_view(id) == "five_hour" ? "5-hour limit" : "Weekly limit";
+    const auto& unified = field(field(info, "unifiedWindows"), id);
+    auto value = window(id, label, unified, true, now);
+    if (field(info, "rateLimitType") == id) {
+      const auto fallback = window(id, label, info, true, now);
+      if (!value.used_percent) value.used_percent = fallback.used_percent;
+      if (!value.resets_ms) value.resets_ms = fallback.resets_ms;
+      if (value.used_percent || value.resets_ms)
+        value.state = value.resets_ms && *value.resets_ms <= now ? MeterState::stale : MeterState::fresh;
+    }
+    if (value.state != MeterState::unavailable) windows.push_back(std::move(value));
+  }
+  return windows;
+}
+
+std::vector<UsageWindow> parse_codex_windows(std::string_view line, std::int64_t now) {
+  const auto root = json::parse(line, nullptr, false);
+  const auto& payload = field(root, "method") == "account/rateLimits/updated"
+                            ? field(root, "params") : field(root, "result");
+  const auto& grouped = field(payload, "rateLimitsByLimitId");
+  const auto& fallback = field(payload, "rateLimits");
+  const auto& codex = grouped.is_object() && grouped.contains("codex")
+                          ? field(grouped, "codex") : fallback;
+  if (&codex == &fallback && field(fallback, "limitId") != "codex") return {};
+  std::optional<UsageWindow> weekly, short_window;
+  auto short_minutes = std::int64_t{weekly_minutes};
+  for (const auto* slot : {"primary", "secondary"}) {
+    const auto& bucket = field(codex, slot);
+    const auto duration = positive_integer(field(bucket, "windowDurationMins"), weekly_minutes);
+    if (!duration) continue;
+    auto value = window(std::to_string(*duration) + "m", duration_label(*duration), bucket, false, now);
+    if (value.state == MeterState::unavailable) continue;
+    if (*duration == weekly_minutes) {
+      if (!weekly) weekly = std::move(value);
+    } else if (*duration < short_minutes) {
+      short_window = std::move(value);
+      short_minutes = *duration;
+    }
+  }
+  std::vector<UsageWindow> windows;
+  if (short_window) windows.push_back(std::move(*short_window));
+  if (weekly) windows.push_back(std::move(*weekly));
+  return windows;
+}
+
+std::optional<AccountTelemetry> parse_deepseek_balance(std::string_view body, std::int64_t now) {
+  if (body.size() > balance_limit) return {};
+  const auto root = json::parse(body, nullptr, false);
+  const auto& available = field(root, "is_available");
+  const auto& balances = field(root, "balance_infos");
+  if (!available.is_boolean() || !balances.is_array()) return {};
+  AccountTelemetry out;
+  out.provider = "deepseek";
+  out.full_snapshot = true;
+  out.balance_available = available.get<bool>();
+  out.balance_state = MeterState::fresh;
+  out.balance_observed_ms = now;
+  if (!*out.balance_available) out.note = "Balance insufficient for API calls";
+  for (const auto& entry : balances) {
+    const auto currency = text(field(entry, "currency"));
+    const auto total = text(field(entry, "total_balance"));
+    if ((currency == "USD" || currency == "CNY") && decimal(total))
+      out.balances.push_back({std::string(currency), std::string(total)});
+  }
+  return out;
+}
+
+bool official_deepseek_origin(std::string_view url) {
+  // Match the complete authority before any path, query or fragment.
+  const auto insensitive_match = [](std::string_view left, std::string_view right) {
+    return std::ranges::equal(left, right, [](char a, char b) {
+      return (a >= 'A' && a <= 'Z' ? a + ('a' - 'A') : a) == b;
+    });
+  };
+  const auto separator = url.find("://");
+  if (separator == std::string_view::npos ||
+      !insensitive_match(url.substr(0, separator), "https")) return false;
+  url.remove_prefix(separator + 3);
+  const auto authority = url.substr(0, url.find_first_of("/?#"));
+  return insensitive_match(authority, "api.deepseek.com") ||
+         insensitive_match(authority, "api.deepseek.com:443");
+}
+
+HttpReply deepseek_http_get(std::string_view url, std::string_view bearer, std::stop_token stop) {
+  using namespace std::chrono;
+  if (url != balance_url || bearer.empty() ||
+      std::ranges::any_of(bearer, [](unsigned char ch) { return ch <= 32 || ch >= 127; }))
+    return {};
+  const auto until = steady_clock::now() + seconds(10);
+  InternetHandle session(WinHttpOpen(L"Nexus/1", WINHTTP_ACCESS_TYPE_NO_PROXY,
+                                      nullptr, nullptr, WINHTTP_FLAG_ASYNC));
+  if (!session.value) return {};
+  InternetHandle connection(WinHttpConnect(session.value, L"api.deepseek.com",
+                                              INTERNET_DEFAULT_HTTPS_PORT, 0));
+  if (!connection.value) return {};
+
+  HttpOperation operation;
+  auto context = reinterpret_cast<DWORD_PTR>(&operation);
+  if (!operation.ready || !operation.closed || !operation.cancelled || stop.stop_requested()) return {};
+  char buffer[8192];
+  const std::wstring authorization = L"Authorization: Bearer " + wide_from_utf8(bearer);
+  const std::stop_callback cancel(stop, [&] { SetEvent(operation.cancelled); });
+  InternetHandle request(WinHttpOpenRequest(connection.value, L"GET", L"/user/balance",
+                                             nullptr, nullptr, nullptr, WINHTTP_FLAG_SECURE));
+  if (!request.value) return {};
+  DWORD redirects = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
+  if (!WinHttpSetOption(request.value, WINHTTP_OPTION_REDIRECT_POLICY, &redirects, sizeof(redirects)) ||
+      !WinHttpSetOption(request.value, WINHTTP_OPTION_CONTEXT_VALUE, &context, sizeof(context)))
+    return {};
+  if (WinHttpSetStatusCallback(request.value, HttpOperation::notify,
+                               WINHTTP_CALLBACK_FLAG_ALL_COMPLETIONS | WINHTTP_CALLBACK_FLAG_HANDLES,
+                               0) == WINHTTP_INVALID_STATUS_CALLBACK) return {};
+  struct CloseRequest {
+    InternetHandle& request;
+    HANDLE closed;
+    ~CloseRequest() {
+      WinHttpCloseHandle(request.value);
+      request.value = nullptr;
+      // The final callback releases the context and pending read buffer.
+      WaitForSingleObject(closed, INFINITE);
+    }
+  } close{request, operation.closed};
+  const auto wait = [&](BOOL started, DWORD expected) {
+    if (!started && GetLastError() != ERROR_IO_PENDING) return false;
+    const auto remaining = ceil<milliseconds>(until - steady_clock::now()).count();
+    if (remaining <= 0) return false;
+    const HANDLE events[]{operation.cancelled, operation.ready};
+    return WaitForMultipleObjects(2, events, FALSE, static_cast<DWORD>(remaining)) ==
+               WAIT_OBJECT_0 + 1 && operation.status == expected;
+  };
+  if (!wait(WinHttpSendRequest(request.value, authorization.c_str(),
+                               static_cast<DWORD>(authorization.size()), nullptr, 0, 0, context),
+            WINHTTP_CALLBACK_STATUS_SENDREQUEST_COMPLETE) ||
+      !wait(WinHttpReceiveResponse(request.value, nullptr), WINHTTP_CALLBACK_STATUS_HEADERS_AVAILABLE))
+    return {};
+  DWORD status = 0, size = sizeof(status);
+  if (!WinHttpQueryHeaders(request.value, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                           nullptr, &status, &size, nullptr)) return {};
+  HttpReply result{static_cast<int>(status), {}};
+  if (status != 200) return result;
+  do {
+    if (!wait(WinHttpReadData(request.value, buffer, sizeof(buffer), nullptr),
+              WINHTTP_CALLBACK_STATUS_READ_COMPLETE) ||
+        operation.bytes > balance_limit - result.body.size()) return {};
+    result.body.append(buffer, operation.bytes);
+  } while (operation.bytes != 0);
+  return result;
+}
+
+}
