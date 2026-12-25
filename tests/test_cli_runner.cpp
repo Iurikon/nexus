@@ -7,6 +7,8 @@
 #include <doctest/doctest.h>
 #include <nexus/cli_runner.h>
 
+#include "nexus_spec_constants.h"
+
 #include <algorithm>
 #include <chrono>
 #include <fstream>
@@ -96,11 +98,35 @@ struct Machine {
   fs::path data() const { return host.local_app_data / "Nexus"; }
 };
 
-ProviderConfig claude() { return {.id = "claude", .label = "Claude"}; }
-ProviderConfig codex() { return {.id = "codex", .label = "Codex", .kind = CliKind::codex}; }
+ProviderConfig claude() {
+  ProviderConfig p;
+  p.id = "claude";
+  p.label = "Claude";
+  p.model = nexus_test::kClaudeModel;
+  p.effort = nexus_test::kClaudeEffort;
+  p.auto_compact_tokens = nexus_test::kClaudeAutoCompact;
+  return p;
+}
+ProviderConfig codex() {
+  ProviderConfig p;
+  p.id = "codex";
+  p.label = "Codex";
+  p.kind = CliKind::codex;
+  p.model = nexus_test::kCodexModel;
+  p.effort = nexus_test::kCodexEffort;
+  p.auto_compact_tokens = nexus_test::kCodexAutoCompact;
+  return p;
+}
 ProviderConfig deepseek() {
-  return {.id = "deepseek", .label = "DeepSeek", .model = "deepseek-flash",
-          .api_key_env = "DEEPSEEK_API_KEY", .base_url = "https://api.deepseek.com/anthropic"};
+  ProviderConfig p;
+  p.id = "deepseek";
+  p.label = "DeepSeek";
+  p.model = nexus_test::kDeepSeekModel;
+  p.effort = nexus_test::kDeepSeekEffort;
+  p.api_key_env = "DEEPSEEK_API_KEY";
+  p.base_url = "https://api.deepseek.com/anthropic";
+  p.auto_compact_tokens = nexus_test::kDeepSeekAutoCompact;
+  return p;
 }
 Config with(std::vector<ProviderConfig> providers) {
   Config c;
@@ -169,11 +195,14 @@ struct Parsed {
   std::vector<TurnEvent> events;
   TurnEvent end;
 };
+// Model events are left out here and in collect. They are checked in test_provider_live, M2 to
+// M5 of docs/design/provider-usage-and-marks.md.
 Parsed parse(CliKind kind, const Lines& lines, const ProcessExit& exit = {}) {
   Parsed p;
   StreamParser parser(kind);
   for (const auto& line : lines)
-    for (auto& e : parser.feed(line)) p.events.push_back(std::move(e));
+    for (auto& e : parser.feed(line))
+      if (e.kind != TurnEventKind::model) p.events.push_back(std::move(e));
   p.end = parser.finish(exit);
   CHECK((p.end.kind == TurnEventKind::finished));
   return p;
@@ -304,6 +333,7 @@ std::map<std::uint64_t, std::vector<TurnEvent>> collect(TurnRunner& runner, int 
   int finished = 0;
   for (; Clock::now() < end; std::this_thread::sleep_for(5ms)) {
     for (auto& e : runner.poll()) {
+      if (e.kind == TurnEventKind::model) continue;
       if (e.kind == TurnEventKind::finished && ++finished == turns)
         end = std::min(end, Clock::now() + 200ms);
       by_turn[e.turn].push_back(std::move(e));
@@ -471,7 +501,8 @@ void set_everything(Machine& m) {
        {"ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL", "ANTHROPIC_MODEL",
         "Anthropic_Custom_Headers", "ANTHROPIC_DEFAULT_OPUS_MODEL", "CLAUDE_CODE_SUBAGENT_MODEL",
         "CLAUDE_CODE_ENTRYPOINT", "CLAUDECODE", "CODEX_SANDBOX", "CODEX_API_KEY",
-        "OPENAI_API_KEY", "OTHER_KEY"})
+        "OPENAI_API_KEY", "OTHER_KEY", nexus_test::kAutoCompactWindowVar,
+        nexus_test::kMaxContextTokensVar})
     m.host.vars[name] = "drop";
   m.host.vars["CLAUDE_CONFIG_DIR"] = "C:/user/claude";
   m.host.vars["CLAUDE_CODE_OAUTH_TOKEN"] = "user-login";
@@ -496,7 +527,9 @@ TEST_CASE("C4 environment of claude keeps its login and drops every key") {
             {"Path", "C:/bin"},
             {"CLAUDE_CONFIG_DIR", "C:/user/claude"},
             {"CLAUDE_CODE_OAUTH_TOKEN", "user-login"},
-            {"CLAUDE_CODE_GIT_BASH_PATH", "C:/git/bash.exe"}});
+            {"CLAUDE_CODE_GIT_BASH_PATH", "C:/git/bash.exe"},
+            {nexus_test::kAutoCompactWindowVar,
+             std::to_string(nexus_test::kClaudeAutoCompact)}});
 }
 
 TEST_CASE("C5 environment of deepseek has its service, key and own config folder") {
@@ -515,7 +548,11 @@ TEST_CASE("C5 environment of deepseek has its service, key and own config folder
                    {"ANTHROPIC_DEFAULT_OPUS_MODEL", "deepseek-flash"},
                    {"ANTHROPIC_DEFAULT_SONNET_MODEL", "deepseek-flash"},
                    {"ANTHROPIC_DEFAULT_HAIKU_MODEL", "deepseek-flash"},
-                   {"CLAUDE_CODE_SUBAGENT_MODEL", "deepseek-flash"}});
+                   {"CLAUDE_CODE_SUBAGENT_MODEL", "deepseek-flash"},
+                   {nexus_test::kAutoCompactWindowVar,
+                    std::to_string(nexus_test::kDeepSeekAutoCompact)},
+                   {nexus_test::kMaxContextTokensVar,
+                    std::to_string(nexus_test::kDeepSeekAutoCompact)}});
 }
 
 TEST_CASE("C5 without a model no model variable is set") {
@@ -550,73 +587,142 @@ TEST_CASE("C7 the exact arguments") {
   r.schema = kSchema;
   r.workspace = "C:/work/demo";
   const fs::path schema_file = "C:/data/tmp/1-2.json";
-  std::vector<Lines> seen;
-  const auto arguments = [&] {
-    Lines a = cli_arguments(config, r, schema_file);
+  const auto clean = [](Lines a) {
     for (auto& s : a)                    // the way folders are written is not laid down
       if (s.starts_with("C:")) std::replace(s.begin(), s.end(), '\\', '/');
-    seen.push_back(a);
     return a;
   };
-  const Lines head = {"-p", "--output-format", "stream-json", "--verbose",
-                      "--strict-mcp-config", "--permission-prompts", "none"};
-  const auto claude_list = [&](const Lines& middle, const Lines& tail = {}) {
+  std::vector<Lines> host_seen;
+  const auto host = [&] {
+    Lines a = clean(cli_arguments(config, r, schema_file, PermissionChannel::host));
+    host_seen.push_back(a);
+    return a;
+  };
+  const auto refuse = [&] {
+    return clean(cli_arguments(config, r, schema_file, PermissionChannel::refuse));
+  };
+  const Lines host_head = {"-p", "--output-format", "stream-json",
+                           nexus_test::kInputFormatFlag, nexus_test::kInputFormatValue,
+                           "--verbose", "--strict-mcp-config",
+                           nexus_test::kPermissionPromptsFlag,
+                           nexus_test::kPermissionPromptsHost,
+                           nexus_test::kPermissionPromptToolFlag,
+                           nexus_test::kPermissionPromptToolValue,
+                           nexus_test::kPermissionModeFlag, nexus_test::kPermissionModeHost};
+  const Lines refuse_head = {"-p", "--output-format", "stream-json", "--verbose",
+                             "--strict-mcp-config", nexus_test::kPermissionPromptsFlag,
+                             nexus_test::kPermissionPromptsNone};
+  const auto claude_list = [&](const Lines& head, const Lines& middle, const Lines& tail) {
     Lines out = head;
     out.insert(out.end(), middle.begin(), middle.end());
     out.insert(out.end(), {"--json-schema", kSchema});
     out.insert(out.end(), tail.begin(), tail.end());
     return out;
   };
-  const Lines read = {"--permission-mode", "dontAsk", "--tools", "Read,Glob,Grep"};
-  const Lines write = {"--permission-mode", "acceptEdits", "--tools",
-                       "Read,Glob,Grep,Edit,Write"};
-  const Lines shell = {"--permission-mode", "acceptEdits", "--tools",
-                       "Read,Glob,Grep,Edit,Write,Bash", "--allowedTools", "Bash"};
+  const Lines read_host = {"--tools", "Read,Glob,Grep"};
+  const Lines write_host = {"--tools", "Read,Glob,Grep,Edit,Write,Bash"};
+  const Lines shell_host = {"--tools", "Read,Glob,Grep,Edit,Write,Bash", "--allowedTools", "Bash"};
+  const Lines read_refuse = {"--permission-mode", "dontAsk", "--tools", "Read,Glob,Grep"};
+  const Lines write_refuse = {"--permission-mode", "acceptEdits", "--tools",
+                              "Read,Glob,Grep,Edit,Write"};
+  const Lines shell_refuse = {"--permission-mode", "acceptEdits", "--tools",
+                              "Read,Glob,Grep,Edit,Write,Bash", "--allowedTools", "Bash"};
+  const Lines claude_tail = {"--model", nexus_test::kClaudeModel, "--effort",
+                             nexus_test::kClaudeEffort};
 
   r.provider = "claude";
-  CHECK(arguments() == claude_list(read));
+  CHECK(host() == claude_list(host_head, read_host, claude_tail));
   r.access = Access::write;
-  CHECK(arguments() == claude_list(write));
+  CHECK(host() == claude_list(host_head, write_host, claude_tail));
   config.allow_shell = true;
-  CHECK(arguments() == claude_list(shell));
+  CHECK(host() == claude_list(host_head, shell_host, claude_tail));
   r.access = Access::read;               // the switch is for writers only
-  CHECK(arguments() == claude_list(read));
+  CHECK(host() == claude_list(host_head, read_host, claude_tail));
   r.session = "s-1";
-  CHECK(arguments() == claude_list(read, {"--resume", "s-1"}));
+  CHECK(host() == claude_list(host_head, read_host,
+                              {"--model", nexus_test::kClaudeModel, "--effort",
+                               nexus_test::kClaudeEffort, "--resume", "s-1"}));
   config.providers[0].model = "some-model";
   config.providers[0].effort = "high";
-  CHECK(arguments() ==
-        claude_list(read, {"--model", "some-model", "--effort", "high", "--resume", "s-1"}));
+  CHECK(host() == claude_list(host_head, read_host,
+                              {"--model", "some-model", "--effort", "high", "--resume",
+                               "s-1"}));
   r.provider = "deepseek";
   r.session = "";
-  CHECK(arguments() == claude_list(read, {"--model", "deepseek-flash"}));
+  CHECK(host() == claude_list(host_head, read_host,
+                              {"--model", nexus_test::kDeepSeekModel, "--effort",
+                               nexus_test::kDeepSeekEffort}));
 
+  // Refuse keeps exactly the old lists.
+  r.provider = "claude";
+  r.session = "";
+  r.access = Access::read;
+  config.allow_shell = false;
+  config.providers[0].model = nexus_test::kClaudeModel;
+  config.providers[0].effort = nexus_test::kClaudeEffort;
+  const Lines old_tail = {"--model", nexus_test::kClaudeModel, "--effort",
+                          nexus_test::kClaudeEffort};
+  CHECK(refuse() == claude_list(refuse_head, read_refuse, old_tail));
+  r.access = Access::write;
+  CHECK(refuse() == claude_list(refuse_head, write_refuse, old_tail));
+  config.allow_shell = true;
+  CHECK(refuse() == claude_list(refuse_head, shell_refuse, old_tail));
+  r.access = Access::read;
+  r.session = "s-1";
+  CHECK(refuse() == claude_list(refuse_head, read_refuse,
+                                {"--model", nexus_test::kClaudeModel, "--effort",
+                                 nexus_test::kClaudeEffort, "--resume", "s-1"}));
+
+  // Codex exec: the auto-compact setting after --disable apps, model and effort as before.
   r.provider = "codex";
+  r.session = "";
+  r.access = Access::read;
+  config.allow_shell = false;
   const std::string file = "C:/data/tmp/1-2.json";
-  CHECK(arguments() == Lines{"exec", "--json", "--skip-git-repo-check", "-s", "read-only", "-C",
-                             "C:/work/demo", "--disable", "multi_agent_v2", "--disable", "apps",
-                             "--no-subagents", "--output-schema", file, "-"});
+  const Lines codex_model = {"-m", nexus_test::kCodexModel, "--effort",
+                             nexus_test::kCodexEffort};
+  const auto codex_list = [&](const std::string& sandbox, const Lines& tail, bool fresh) {
+    Lines out = {"exec", "--json", "--skip-git-repo-check", "-s", sandbox, "-C",
+                 "C:/work/demo", "--disable", "multi_agent_v2", "--disable", "apps", "-c",
+                 std::string(nexus_test::kCodexCompactConfig) + "=" +
+                     std::to_string(nexus_test::kCodexAutoCompact)};
+    if (fresh) out.push_back("--no-subagents");
+    out.insert(out.end(), tail.begin(), tail.end());
+    out.insert(out.end(), {"--output-schema", file});
+    if (!fresh) out.insert(out.end(), {"resume", "s-2"});
+    out.push_back("-");
+    return out;
+  };
+  Lines codex_args = clean(cli_arguments(config, r, schema_file));
+  host_seen.push_back(codex_args);
+  CHECK(codex_args == codex_list("read-only", codex_model, true));
   r.access = Access::write;              // allow_shell is on and changes nothing here
-  CHECK(arguments() == Lines{"exec", "--json", "--skip-git-repo-check", "-s", "workspace-write",
-                             "-C", "C:/work/demo", "--disable", "multi_agent_v2", "--disable",
-                             "apps", "--no-subagents", "--output-schema", file, "-"});
+  codex_args = clean(cli_arguments(config, r, schema_file));
+  host_seen.push_back(codex_args);
+  CHECK(codex_args == codex_list("workspace-write", codex_model, true));
   r.session = "s-2";
-  CHECK(arguments() == Lines{"exec", "--json", "--skip-git-repo-check", "-s", "workspace-write",
-                             "-C", "C:/work/demo", "--disable", "multi_agent_v2", "--disable",
-                             "apps", "--output-schema", file, "resume", "s-2", "-"});
+  codex_args = clean(cli_arguments(config, r, schema_file));
+  host_seen.push_back(codex_args);
+  CHECK(codex_args == codex_list("workspace-write", codex_model, false));
   r.access = Access::read;
   config.providers[1].model = "some-model";
   config.providers[1].effort = "low";
-  CHECK(arguments() == Lines{"exec", "--json", "--skip-git-repo-check", "-s", "read-only", "-C",
-                             "C:/work/demo", "--disable", "multi_agent_v2", "--disable", "apps",
-                             "-m", "some-model", "--effort", "low", "--output-schema", file,
-                             "resume", "s-2", "-"});
+  codex_args = clean(cli_arguments(config, r, schema_file));
+  host_seen.push_back(codex_args);
+  CHECK(codex_args == codex_list("read-only", {"-m", "some-model", "--effort", "low"}, false));
+  // A configured 0 leaves the Codex setting out.
+  config.providers[1].auto_compact_tokens = 0;
+  const Lines no_compact = clean(cli_arguments(config, r, schema_file));
+  CHECK(std::find(no_compact.begin(), no_compact.end(), "-c") == no_compact.end());
 
-  for (const auto& list : seen)
+  for (const auto& list : host_seen) {
     for (const auto& a : list) {
       CHECK_FALSE(contains(a, "bypass"));
       CHECK_FALSE(contains(a, "danger"));
+      CHECK_FALSE(contains(a, "dontAsk"));
+      CHECK_FALSE(contains(a, "acceptEdits"));
     }
+  }
 }
 
 // ---- streams ----
@@ -1280,4 +1386,106 @@ TEST_CASE("C15 one end for each turn, and no schema file is left") {
   runner.cancel(1);                      // ended: nothing happens
   std::this_thread::sleep_for(100ms);
   CHECK(runner.poll().empty());
+}
+
+// ---- K6 and R9 of docs/design/chat-markdown-chrome.md ------------------------------------
+
+TEST_CASE("K6 compaction environment of native Claude, a Claude-kind service and deepseek") {
+  Machine m;
+  set_everything(m);
+
+  // Native Claude: the setting applies after inherited values are stripped and before the
+  // early return for the native login.
+  const Env native = child_environment(four(), "claude", m.host);
+  CHECK(native.at(nexus_test::kAutoCompactWindowVar) ==
+        std::to_string(nexus_test::kClaudeAutoCompact));
+  CHECK_FALSE(native.contains(nexus_test::kMaxContextTokensVar));
+
+  Config zero = four();
+  zero.providers[0].auto_compact_tokens = 0;
+  const Env none = child_environment(zero, "claude", m.host);
+  CHECK_FALSE(none.contains(nexus_test::kAutoCompactWindowVar));
+
+  // A Claude-kind service (not the built-in claude login) gets its own value.
+  Config service = four();
+  for (ProviderConfig& provider : service.providers)
+    if (provider.id == "other") provider.auto_compact_tokens = 400000;
+  const Env other = child_environment(service, "other", m.host);
+  CHECK(other.at(nexus_test::kAutoCompactWindowVar) == "400000");
+  CHECK_FALSE(other.contains(nexus_test::kMaxContextTokensVar));
+
+  // DeepSeek always uses the fixed context window, even when 300000 is saved.
+  Config ds = four();
+  for (ProviderConfig& provider : ds.providers)
+    if (provider.id == "deepseek") provider.auto_compact_tokens = 300000;
+  const Env deep = child_environment(ds, "deepseek", m.host);
+  CHECK(deep.at(nexus_test::kAutoCompactWindowVar) ==
+        std::to_string(nexus_test::kDeepSeekAutoCompact));
+  CHECK(deep.at(nexus_test::kMaxContextTokensVar) ==
+        std::to_string(nexus_test::kDeepSeekAutoCompact));
+
+  for (const Env* env : {&native, &none, &other, &deep}) {
+    const auto it = env->find(nexus_test::kAutoCompactWindowVar);
+    if (it != env->end()) CHECK(it->second != "drop");
+    const auto max = env->find(nexus_test::kMaxContextTokensVar);
+    if (max != env->end()) CHECK(max->second != "drop");
+  }
+}
+
+TEST_CASE("R9 the runner marks a lost Claude session only when a resume was requested and named") {
+  SUBCASE("No conversation found on a resumed session") {
+    Bench b;
+    CliTurnRunner runner(b.config, b.host);
+    TurnRequest r = b.request("claude", "#fake lost");
+    r.session = "old-session";
+    runner.start(1, r);
+    const auto turns = collect(runner, 1);
+    REQUIRE(turns.count(1) == 1);
+    const TurnEvent end = end_of(turns.at(1));
+    CHECK(end.outcome == TurnOutcome::failed);
+    CHECK(end.session_lost);
+  }
+  SUBCASE("another failure is not session_lost") {
+    Bench b;
+    const fs::path stream = b.root / "denied.jsonl";
+    write_file(stream,
+               R"({"type":"result","subtype":"error_during_execution","is_error":true,"result":"Permission denied","total_cost_usd":0,"usage":{"input_tokens":0,"output_tokens":0}})"
+               "\n");
+    CliTurnRunner runner(b.config, b.host);
+    TurnRequest r = b.request("claude", "#fake replay " + utf8(stream) + "\n#fake exit 1");
+    r.session = "old-session";
+    runner.start(1, r);
+    const auto turns = collect(runner, 1);
+    REQUIRE(turns.count(1) == 1);
+    const TurnEvent end = end_of(turns.at(1));
+    CHECK(end.outcome == TurnOutcome::failed);
+    CHECK_FALSE(end.session_lost);
+  }
+  SUBCASE("a new session with the same message is not session_lost") {
+    Bench b;
+    CliTurnRunner runner(b.config, b.host);
+    runner.start(1, b.request("claude", "#fake lost"));
+    const auto turns = collect(runner, 1);
+    REQUIRE(turns.count(1) == 1);
+    const TurnEvent end = end_of(turns.at(1));
+    CHECK_FALSE(end.session_lost);
+  }
+  SUBCASE("text before the same message is not session_lost") {
+    Bench b;
+    const fs::path stream = b.root / "spoke-then-lost.jsonl";
+    write_file(stream,
+               R"({"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"Working"}]},"parent_tool_use_id":null})"
+               "\n"
+               R"({"type":"result","subtype":"error_during_execution","is_error":true,"result":"No conversation found with session ID: old-session","total_cost_usd":0,"usage":{"input_tokens":0,"output_tokens":0}})"
+               "\n");
+    CliTurnRunner runner(b.config, b.host);
+    TurnRequest r = b.request("claude", "#fake replay " + utf8(stream) + "\n#fake exit 1");
+    r.session = "old-session";
+    runner.start(1, r);
+    const auto turns = collect(runner, 1);
+    REQUIRE(turns.count(1) == 1);
+    const TurnEvent end = end_of(turns.at(1));
+    CHECK(end.outcome == TurnOutcome::failed);
+    CHECK_FALSE(end.session_lost);
+  }
 }

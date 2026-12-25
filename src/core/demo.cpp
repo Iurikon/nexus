@@ -350,7 +350,7 @@ const char* const kDemoPrompt =
     "the main window and also work without a network.";
 const char* const kDemoWorkspace = "C:/Demo/aurora";
 
-std::vector<ScriptStep> demo_script(const TurnRequest& request) {
+static std::vector<ScriptStep> demo_steps(const TurnRequest& request) {
   if (request.agent == "t1") return designer(request);
   if (request.agent == "t2") return artist(request);
   if (request.agent == "t3") return tester(request);
@@ -358,6 +358,15 @@ std::vector<ScriptStep> demo_script(const TurnRequest& request) {
   if (request.agent == "t5") return backend(request);
   if (request.agent == "t6") return reviewer(request);
   return lead(request);
+}
+
+std::vector<ScriptStep> demo_script(const TurnRequest& request) {
+  auto steps = demo_steps(request);
+  TurnEvent model;
+  model.kind = TurnEventKind::model;
+  model.model = {"demo-" + request.provider, "medium"};
+  steps.insert(steps.begin(), {0, std::move(model)});
+  return steps;
 }
 
 }  // namespace nexus

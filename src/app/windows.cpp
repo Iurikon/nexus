@@ -1,11 +1,10 @@
 #include <app/windows.h>
 
 #include <algorithm>
-#include <cmath>
-#include <numbers>
 #include <string_view>
 
 #include <app/agent_windows.h>
+#include <app/markdown_view.h>
 #include <app/theme.h>
 
 namespace nexus::app {
@@ -24,55 +23,15 @@ void wrapped(std::string_view text) {
   ImGui::PopTextWrapPos();
 }
 
-void draw_provider_mark(const ProviderIdentity& provider, ImVec2 centre) {
-  ImDrawList* list = ImGui::GetWindowDrawList();
-  const ImU32 colour = packed(provider.colour);
-  const auto point = [centre](float x, float y) {
-    return ImVec2{centre.x + px(x), centre.y + px(y)};
-  };
-  switch (provider.mark) {
-    case ProviderMark::claude:
-      for (int ray = 0; ray < 12; ++ray) {
-        const float angle = 2 * std::numbers::pi_v<float> * static_cast<float>(ray) / 12;
-        const float length = ray % 2 == 0 ? 7 : 5.5f;
-        list->AddLine(point(0, 0), point(std::cos(angle) * length, std::sin(angle) * length),
-                      colour, px(1.5f));
-      }
-      break;
-    case ProviderMark::codex:
-      list->AddRect(point(-7, -5.5f), point(7, 5.5f), colour, px(2), 0, px(1.2f));
-      list->AddLine(point(-5, -2.5f), point(-2, 0), colour, px(1.2f));
-      list->AddLine(point(-2, 0), point(-5, 2.5f), colour, px(1.2f));
-      list->AddLine(point(0, 2), point(4, 2), colour, px(1.2f));
-      break;
-    case ProviderMark::deepseek:
-      list->PathLineTo(point(-8, -4));
-      list->PathBezierCubicCurveTo(point(-4, 1), point(2, -4), point(6, -1.5f));
-      list->PathBezierCubicCurveTo(point(11, 1), point(5, 6), point(0, 5));
-      list->PathBezierCubicCurveTo(point(-4, 5), point(-6, 2), point(-6, 0));
-      list->PathLineTo(point(-8, -1));
-      list->PathFillConcave(colour);
-      list->AddCircleFilled(point(5.5f, 0.3f), px(0.9f), packed(obsidian));
-      break;
-    case ProviderMark::other:
-      draw_gem(list, centre, px(6), colour);
-      break;
-    case ProviderMark::unassigned:
-      list->AddCircle(centre, px(5), colour, 0, px(1.5f));
-      break;
-  }
-}
-
-void provider_info(const ProviderIdentity& provider) {
+void provider_info(const ProviderIdentity& provider, const ModelText& text) {
   ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + px(280));
   ImGui::TextUnformatted(provider.accessible_name.c_str());
-  if (provider.mark != ProviderMark::unassigned) {
-    ImGui::Text("Model: %s", provider.model.empty() ? "Provider default" : provider.model.c_str());
-  }
+  ImGui::Text("Model: %s", text.model.c_str());
+  ImGui::Text("Reasoning: %s", text.effort.c_str());
   ImGui::PopTextWrapPos();
 }
 
-void provider_badge(const ProviderIdentity& provider) {
+void provider_badge(const ProviderIdentity& provider, const std::optional<ModelInfo>& model) {
   const float height = ImGui::GetFrameHeight();
   const float inset = px(25);
   const float width = std::min(ImGui::GetContentRegionAvail().x,
@@ -86,20 +45,20 @@ void provider_badge(const ProviderIdentity& provider) {
     draw_cut_rect(list, min, max, px(5), packed(navy),
                   focused ? packed(cyan) : packed(provider.colour, 0.45f));
     list->PushClipRect(min, max, true);
-    draw_provider_mark(provider, {min.x + px(12), min.y + height / 2});
+    draw_provider_mark(list, {min.x + px(12), min.y + height / 2}, px(14), provider);
     list->AddText({min.x + inset, min.y + (height - ImGui::GetTextLineHeight()) / 2}, packed(ivory),
                   fit_text(provider.label, width - inset - px(7)).c_str());
     list->PopClipRect();
   }
   if (!pressed && (focused || ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip))) {
     if (ImGui::BeginTooltip()) {
-      provider_info(provider);
+      provider_info(provider, model_text(model));
       ImGui::EndTooltip();
     }
   }
   if (pressed) ImGui::OpenPopup("provider details");
   if (ImGui::BeginPopup("provider details")) {
-    provider_info(provider);
+    provider_info(provider, model_text(model));
     ImGui::EndPopup();
   }
 }
@@ -143,14 +102,15 @@ EntryContent entry_content(const RunState& run, const TranscriptEntry& entry) {
 }
 
 void draw_steering(const Config& config, const SteeringEntry& steer, std::string_view label,
-                   std::string_view provider, std::string_view detail, std::string_view elapsed = {}) {
+                   std::string_view provider, const std::optional<ModelInfo>& model,
+                   std::string_view detail, std::string_view elapsed = {}) {
   ImGui::Separator();
   const std::string heading = "Steering " + steer.id + " · " + std::string(label);
   small_text(cyan, elapsed.empty() ? heading : std::string(elapsed) + "  " + heading, true);
-  if (!provider.empty()) provider_badge(provider_identity(config, provider));
+  if (!provider.empty()) provider_badge(provider_identity(config, provider), model);
   wrapped(steer.body);
   if (!detail.empty()) wrapped(detail);
-  if (ImGui::SmallButton("Copy")) ImGui::SetClipboardText(steer.body.c_str());
+  if (cut_button("Copy", ButtonKind::normal)) ImGui::SetClipboardText(steer.body.c_str());
 }
 
 void draw_output_entry(const RunState& run, const Config& config, const OutputEntry& row) {
@@ -164,7 +124,7 @@ void draw_output_entry(const RunState& run, const Config& config, const OutputEn
         attempt != row.agent->turn_providers.end() ? std::string_view(attempt->second)
         : entry.turn && entry.turn == steer->turn ? std::string_view(steer->provider)
         : std::string_view{};
-    draw_steering(config, *steer, entry.text, delivery_provider, entry.detail,
+    draw_steering(config, *steer, entry.text, delivery_provider, turn_model(*row.agent, steer->turn), entry.detail,
                   time_text(entry.time_ms - run.started_ms));
     ImGui::PopID();
     ImGui::PopID();
@@ -175,19 +135,24 @@ void draw_output_entry(const RunState& run, const Config& config, const OutputEn
   ImGui::PushFont(fonts().strong, 0);
   wrapped(agent_title(*row.agent));
   ImGui::PopFont();
-  provider_badge(provider_identity(config, provider));
+  provider_badge(provider_identity(config, provider),
+                 entry.turn ? turn_model(*row.agent, entry.turn) : current_model(run, *row.agent));
   small_text(content.colour, time_text(entry.time_ms - run.started_ms) + "  " + content.label, true);
-  if (!content.body.empty()) {
+  if (entry.kind == EntryKind::text || entry.kind == EntryKind::message_in ||
+      entry.kind == EntryKind::message_out) {
+    draw_markdown("body", content.body);
+  } else if (entry.kind == EntryKind::tool) {
     ImGui::PushFont(fonts().mono, kMonoSize);
-    wrapped(content.body);
+    ImGui::TextUnformatted(fit_text(first_line(content.body), ImGui::GetContentRegionAvail().x).c_str());
     ImGui::PopFont();
+    ImGui::SetItemTooltip("%s", entry.text.c_str());
+  } else {
+    wrapped(content.body);
   }
   if (!entry.detail.empty()) {
     ImGui::SetNextItemOpen(entry.error, ImGuiCond_Once);
     if (ImGui::TreeNodeEx(entry.error ? "Result###failed_result" : "Result", ImGuiTreeNodeFlags_SpanAvailWidth)) {
-      ImGui::PushFont(fonts().mono, kMonoSize);
-      wrapped(entry.detail);
-      ImGui::PopFont();
+      draw_code("result", entry.detail, {}, px(240));
       ImGui::TreePop();
     }
   }
@@ -200,7 +165,7 @@ void draw_output_entry(const RunState& run, const Config& config, const OutputEn
     }
   }
   ImGui::BeginDisabled(content.body.empty() && entry.detail.empty());
-  if (ImGui::SmallButton("Copy")) {
+  if (cut_button("Copy", ButtonKind::normal)) {
     std::string copy(content.body);
     if (!entry.detail.empty()) {
       if (!copy.empty()) copy += '\n';
@@ -213,7 +178,7 @@ void draw_output_entry(const RunState& run, const Config& config, const OutputEn
   ImGui::PopID();
 }
 
-void draw_subagent(const AgentState& agent, const ProviderIdentity& provider, std::int64_t elapsed_ms,
+void draw_subagent(const RunState& run, const AgentState& agent, const ProviderIdentity& provider, std::int64_t elapsed_ms,
                    std::int64_t now_ms, std::string& selected) {
   ImGui::PushID(agent.id.c_str());
   const bool is_selected = selected == agent.id;
@@ -236,7 +201,10 @@ void draw_subagent(const AgentState& agent, const ProviderIdentity& provider, st
                   fit_text(agent_title(agent), width - px(34)).c_str());
     if (hot || focused) ImGui::SetTooltip("%s", agent_title(agent).c_str());
   }
-  provider_badge(provider);
+  const auto model = current_model(run, agent);
+  provider_badge(provider, model);
+  const ModelText text = model_text(model);
+  small_text(ivory_shade, text.model + " · " + text.effort, true);
   std::string status(to_string(agent.status));
   status.front() = static_cast<char>(status.front() - 'a' + 'A');
   small_text(status_colour(agent.status), status + "  " + time_text(elapsed_ms), true);
@@ -320,6 +288,7 @@ void AgentWindows::output(const RunState& run, const Config& config) {
     for (const AgentState& agent : run.agents) {
       ImGui::PushID(agent.id.c_str());
       const std::string label = agent_title(agent) + " (" + agent.id + ")";
+      provider_tag(config, agent.provider);
       if (ImGui::Selectable(label.c_str(), filtered == &agent)) {
         filter_ = agent.id;
         follow_ = false;
@@ -354,7 +323,18 @@ void AgentWindows::output(const RunState& run, const Config& config) {
       // Scope expansion and copy widgets to this run, even when another run uses the same agent ids.
       const std::string run_scope = std::to_string(run.started_ms);
       ImGui::PushID(run_scope.c_str());
-      for (const OutputEntry& row : feed) draw_output_entry(run, config, row);
+      heights_.begin(follow_);
+      for (const OutputEntry& row : feed) {
+        const TranscriptEntry& entry = *row.entry;
+        const std::uint64_t signature =
+            row_signature({run.id, row.agent->id}, {static_cast<std::size_t>(run.started_ms), row.entry_index,
+                                                    entry.text.size(), entry.detail.size(), entry.finished,
+                                                    entry.error});
+        if (heights_.skip(signature, entry.finished)) continue;
+        draw_output_entry(run, config, row);
+        heights_.done();
+      }
+      heights_.end(feed.size());
       if (show_steering) {
         const AgentState* lead = run.agent("lead");
         for (const SteeringEntry& steer : run.steering) {
@@ -362,7 +342,8 @@ void AgentWindows::output(const RunState& run, const Config& config) {
                 return entry.kind == EntryKind::notice && entry.ref == steer.id;
               })) continue;
           ImGui::PushID(steer.id.c_str());
-          draw_steering(config, steer, steering_state_text(steer.state), steer.provider, steer.detail);
+          draw_steering(config, steer, steering_state_text(steer.state), steer.provider,
+                        lead ? turn_model(*lead, steer.turn) : std::nullopt, steer.detail);
           ImGui::PopID();
         }
       }
@@ -384,7 +365,7 @@ void AgentWindows::subagents(const RunState& run, const Config& config, std::int
              true);
   if (view.active.empty()) small_text(ivory_shade, view.empty_text, true);
   for (const SubagentRow& row : view.active) {
-    draw_subagent(*row.agent, provider_identity(config, row.agent->provider), row.elapsed_ms, now_ms, selected);
+    draw_subagent(run, *row.agent, provider_identity(config, row.agent->provider), row.elapsed_ms, now_ms, selected);
   }
 }
 }

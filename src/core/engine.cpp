@@ -1,8 +1,11 @@
 #include <nexus/engine.h>
+#include <nexus/payload_filter.h>
 
 #include <algorithm>
 #include <cstddef>
 #include <deque>
+#include <format>
+#include <random>
 #include <nlohmann/json.hpp>
 #include <optional>
 #include <set>
@@ -12,6 +15,7 @@
 #include <vector>
 
 #include "text_util.h"
+#include "turn_schema.h"
 
 namespace nexus {
 namespace {
@@ -50,6 +54,10 @@ struct Turn {
   std::string offered;
   bool offer_closed = false;
   bool saw_progress = false;
+  std::map<std::string, PayloadFilter> filters;
+  bool retried_session = false, approval_timed_out = false;
+  std::string user_answer;
+  bool pinned_to_asker = false;
   bool cut_off = false;                  // another agent may have left partial work
 };
 
@@ -69,6 +77,7 @@ struct Agent {
   std::string report;   // of its own work, not of replies
   std::vector<std::string> files;
 
+  std::optional<Turn> user_question;
   std::optional<Turn> active;
   std::optional<Turn> again;      // a repair or a fresh start: goes before anything else
   std::vector<Letter> inbox;      // for the next turn
@@ -92,11 +101,17 @@ struct SteeringResponse {
   std::vector<OutMessage> forwards;
 };
 
+struct PromptRecord {
+  UserPrompt prompt;
+  std::string handle;  // populated only for native approvals
+};
+
 struct Run {
   bool active = false;
   bool planned = false;
   bool cancelling = false;
   bool ended = false;  // run_finished is in `events`
+  std::vector<PromptRecord> prompts;
   RunRequest request;
   std::vector<ProviderStatus> providers;
   Limits limits;
@@ -125,27 +140,26 @@ bool blank(std::string_view text) { return trim(text).empty(); }
 
 using nlohmann::json;
 
-const std::string& schema_for(TurnPurpose task, bool lead) {
-  const auto with_steering = [](const std::string& schema) {
-    json doc = json::parse(schema);
-    const json string = {{"type", "string"}};
-    const json body = {{"type", "string"}, {"minLength", 1}};
-    const auto object = [](json fields, json required) {
-      return json{{"type", "object"}, {"properties", fields}, {"required", required},
-                  {"additionalProperties", false}};
-    };
-    const auto array = [](json items) { return json{{"type", "array"}, {"items", items}}; };
-    const json forward = array(object({{"to", string}, {"body", body}}, {"to", "body"}));
-    doc["properties"]["steering"] =
-        array(object({{"id", string}, {"ack", body}, {"forward", forward}}, {"id", "ack", "forward"}));
-    doc["required"].push_back("steering");
-    return doc.dump();
-  };
-  if (!lead) return task == TurnPurpose::plan ? plan_schema() : report_schema();
-  static const std::string plan = with_steering(plan_schema());
-  static const std::string report = with_steering(report_schema());
-  return task == TurnPurpose::plan ? plan : report;
+std::string engine_uuid() {
+  std::random_device random;
+  std::uniform_int_distribution<std::uint32_t> bits;
+  const auto a = bits(random), b = bits(random), c = bits(random), d = bits(random);
+  return std::format("{:08x}-{:04x}-{:04x}-{:04x}-{:04x}{:08x}", a, b >> 16,
+                     (b & 0x0fffu) | 0x4000u, (c >> 18) | 0x8000u, c & 0xffffu, d);
 }
+
+bool valid_answer_text(std::string_view text) {
+  return utf8_from_wide(wide_from_utf8(text)) == text &&
+         std::ranges::none_of(text, [](unsigned char ch) {
+           return ch < 0x20 && ch != '\t' && ch != '\r' && ch != '\n';
+         });
+}
+
+constexpr std::string_view kUserQuestionRules =
+    "Use the required string `user_question` when you need the desktop user's input. "
+    "Otherwise use an empty string. A plan with a question has an empty reply and no tasks. "
+    "A report with a question uses status waiting and contains no inter-agent questions. "
+    "The Nexus will resume this turn's task when the user answers.";
 
 std::string steering_block(const SteeringEntry& entry) {
   return "[Nexus steering " + entry.id + "]\n" + entry.body;
@@ -242,7 +256,8 @@ std::string plan_prompt(const Run& run, const std::vector<const ProviderStatus*>
       "on one workspace folder. Plan the request below. The Nexus then runs the tasks of your "
       "plan, carries messages between the agents, and asks you for the final answer when all "
       "have ended. In this turn you can only read files. Do not start agents yourself.\n\n";
-  if (!run.request.lead_session.empty() && run.agents.front().session.empty()) {
+  if (run.request.context.empty() && !run.request.lead_session.empty() &&
+      run.agents.front().session.empty()) {
     out +=
         "The request continues a conversation that another provider had with the user. You cannot "
         "see it. If the request makes no sense without it, say so in `reply`.\n\n";
@@ -345,7 +360,8 @@ std::string task_prompt(const Run& run, const Agent& agent, const std::string& r
           bullets({access,
                    "Do not start other agents or subagents, and do not run an executor loop.",
                    "Do not commit, stage or push, and do not change the history of a repository.",
-                   "Nobody can answer a prompt or a permission request while you work.",
+                   "A request for something you may not do goes to the user, who may be away. Ask only if you "
+                   "need it. A refusal is final: do not work around it, and say in your report what you could not do.",
                    "Do only your own task. Tell others what they need to know with messages."}));
   out += section("Your report",
                  report_rules() +
@@ -434,7 +450,7 @@ std::string repair_prompt(const Turn& turn, bool lead) {
          "\n\nGive the whole answer again with these errors mended. Do no other work and change "
          "no files. Answer with one JSON object and nothing around it. It must follow this "
          "schema:\n\n" +
-         schema_for(turn.task, lead) + "\n\n";
+         turn_schema(turn.task, lead) + "\n\n";
 }
 
 std::string summary_prompt(const Run& run) {
@@ -527,6 +543,8 @@ Event event_of(EventKind kind, const std::string& agent = {}) {
 struct Engine::Impl {
   EngineDeps deps;
   std::uint64_t last_turn = 0;  // ids are never used twice
+  const std::string instance = engine_uuid();
+  std::uint64_t run_counter = 0;
   Run run;
 
   // ---- Events
@@ -544,6 +562,12 @@ struct Engine::Impl {
   void emit_status(RunStatus status) {
     Event event = event_of(EventKind::run_status);
     event.run_status = status;
+    emit(std::move(event));
+  }
+
+  void chat_notice(const std::string& text) {
+    auto event = event_of(EventKind::notice);
+    event.text = text;
     emit(std::move(event));
   }
 
@@ -605,13 +629,153 @@ struct Engine::Impl {
 
   bool all_tasks(bool (*test)(TaskStatus)) const {
     return std::all_of(run.agents.begin() + 1, run.agents.end(),
-                       [&](const Agent& agent) { return test(agent.status); });
+                       [&](const Agent& agent) { return !agent.user_question && test(agent.status); });
   }
 
   int active_turns() const {
     return static_cast<int>(
         std::count_if(run.agents.begin(), run.agents.end(),
                       [](const Agent& agent) { return agent.active.has_value(); }));
+  }
+
+  // ---- User prompts
+
+  void emit_prompt(EventKind kind, const UserPrompt& prompt) {
+    Event event = event_of(kind, prompt.agent);
+    event.provider = prompt.provider;
+    event.turn = prompt.turn;
+    event.prompt = prompt;
+    emit(std::move(event));
+  }
+
+  void open_prompt(const Agent& agent, std::uint64_t turn, UserPrompt prompt,
+                          std::string handle = {}) {
+    prompt.id = instance + "-" + std::to_string(run_counter) + "-p" +
+                std::to_string(run.prompts.size() + 1);
+    prompt.agent = agent.task.id;
+    prompt.provider = agent.provider;
+    prompt.turn = turn;
+    prompt.state = PromptState::pending;
+    if (deps.redact) {
+      prompt.text = deps.redact(prompt.text);
+      prompt.cwd = deps.redact(prompt.cwd);
+    }
+    emit_prompt(EventKind::prompt_opened, prompt);
+    run.prompts.push_back({std::move(prompt), std::move(handle)});
+  }
+
+  void change_prompt(UserPrompt& prompt, PromptState state) {
+    prompt.state = state;
+    if (state != PromptState::submitted) {
+      prompt.text.clear();
+      prompt.cwd.clear();
+      prompt.deadline_ms = 0;
+    }
+    emit_prompt(EventKind::prompt_changed, prompt);
+  }
+
+  void approval_event(Agent& agent, const TurnEvent& event) {
+    if (!event.prompt || event.ref.empty() || event.prompt->kind == PromptKind::question) return;
+    auto record = std::ranges::find_if(run.prompts, [&](const PromptRecord& value) {
+      return value.prompt.turn == event.turn && value.handle == event.ref;
+    });
+    if (event.kind == TurnEventKind::approval_opened) {
+      if (!run.cancelling && record == run.prompts.end()) {
+        const auto& prompt = *event.prompt;
+        if (agent.active->approval_timed_out) {
+          deps.runner->respond_to_approval(event.turn, event.ref, ApprovalDecision::deny);
+          notice(agent, "No one answered an earlier request in this turn");
+        } else if (deps.redact && (deps.redact(prompt.text) != prompt.text ||
+                            deps.redact(prompt.cwd) != prompt.cwd)) {
+          deps.runner->respond_to_approval(event.turn, event.ref, ApprovalDecision::deny);
+          notice(agent, "Refused without asking: the request contained a secret");
+        } else {
+          open_prompt(agent, event.turn, prompt, event.ref);
+        }
+      }
+    } else if (record != run.prompts.end() && record->prompt.kind == event.prompt->kind &&
+               (record->prompt.state == PromptState::pending ||
+                record->prompt.state == PromptState::submitted) &&
+               event.prompt->state != PromptState::pending &&
+               event.prompt->state != PromptState::submitted) {
+      if (event.prompt->state == PromptState::timed_out) agent.active->approval_timed_out = true;
+      change_prompt(record->prompt, event.prompt->state);
+    }
+  }
+
+  void ask_user(Agent& agent, Turn turn, const std::string& question) {
+    if (++agent.waits > run.limits.max_questions)
+      return turn_failed(agent, turn, kQuestionLimit);
+    UserPrompt prompt;
+    prompt.kind = PromptKind::question;
+    prompt.text = question;
+    prompt.deadline_ms = deps.now_ms() + 300'000;
+    open_prompt(agent, turn.id, std::move(prompt));
+    turn.pinned_to_asker = true;
+    agent.user_question = std::move(turn);
+    if (agent.is_lead() || agent.user_question->task != TurnPurpose::reply)
+      set_status(agent, TaskStatus::waiting, "Waiting for user answer");
+  }
+
+  void expire_questions() {
+    const auto now = deps.now_ms();
+    for (auto& [prompt, handle] : run.prompts) {
+      if (prompt.kind != PromptKind::question || prompt.state != PromptState::pending ||
+          now < prompt.deadline_ms) continue;
+      change_prompt(prompt, PromptState::timed_out);
+      Agent& agent = *find(prompt.agent);
+      auto waiting = std::exchange(agent.user_question, std::nullopt);
+      turn_failed(agent, *waiting, "User answer timed out");
+      if (run.ended) break;
+    }
+  }
+
+  bool respond_to_prompt(std::string_view id, PromptAction action, std::string_view answer,
+                         std::string& error) {
+    const auto reject = [&](const char* reason) {
+      error = reason;
+      return false;
+    };
+    if (!run.active || run.ended) return reject("No active run");
+    if (run.cancelling) return reject("Run is stopping");
+    auto record = std::ranges::find_if(run.prompts, [&](const PromptRecord& p) {
+      return p.prompt.id == id;
+    });
+    if (record == run.prompts.end() || record->prompt.state != PromptState::pending)
+      return reject("Prompt is no longer pending");
+
+    UserPrompt& prompt = record->prompt;
+    const bool question = prompt.kind == PromptKind::question;
+    // Approval deadlines are estimates. The runner owns their monotonic clock.
+    if (question && deps.now_ms() >= prompt.deadline_ms)
+      return reject("Prompt is no longer pending");
+    if (question ? action != PromptAction::answer :
+                   (action != PromptAction::approve_once && action != PromptAction::deny))
+      return reject("Action does not match prompt");
+    if (question) {
+      const auto trimmed = trim(answer);
+      if (trimmed.empty() && std::ranges::all_of(answer, [](char ch) {
+            return ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n';
+          })) return reject("Answer is empty");
+      if (!valid_answer_text(answer)) return reject("Answer is invalid");
+      if (answer.size() > 4096) return reject("Answer is too long");
+      Agent& agent = *find(prompt.agent);
+      auto waiting = std::exchange(agent.user_question, std::nullopt);
+      const std::string clean = deps.redact ? deps.redact(trimmed) : std::string(trimmed);
+      waiting->user_answer = nlohmann::ordered_json{{"id", prompt.id}, {"answer", clean}}.dump(
+          -1, ' ', false, json::error_handler_t::replace);
+      agent.again = std::move(*waiting);
+      change_prompt(prompt, PromptState::answered);
+    } else {
+      if (!answer.empty()) return reject("Unexpected answer");
+      if (!deps.runner->respond_to_approval(prompt.turn, record->handle,
+              action == PromptAction::approve_once ? ApprovalDecision::approve_once
+                                                    : ApprovalDecision::deny))
+        return reject("Provider request is no longer pending");
+      change_prompt(prompt, PromptState::submitted);
+    }
+    error.clear();
+    return true;
   }
 
   // ---- Steering
@@ -672,6 +836,7 @@ struct Engine::Impl {
   void resolve_offer(Agent& agent, TurnEventKind kind, std::string_view id) {
     if (!agent.is_lead() || id.empty() || id != agent.active->offered) return;
     Turn& turn = *agent.active;
+    turn.filters.clear();
     turn.offered.clear();
     auto entry = std::ranges::find(run.steering, id, &SteeringEntry::id);
     if (entry == run.steering.end()) return;
@@ -699,6 +864,7 @@ struct Engine::Impl {
   bool awaiting_routing() const {
     const Agent& agent = run.agents.front();
     const Turn* turn = agent.active ? &*agent.active : agent.again ? &*agent.again : nullptr;
+    if (agent.user_question) return false;
     if (steering_queued()) return true;
     if (!turn) return false;
     return turn->task == TurnPurpose::steer || std::ranges::any_of(run.steering, [&](const auto& entry) {
@@ -956,7 +1122,7 @@ struct Engine::Impl {
     const auto when = [](bool condition, TurnPurpose purpose) {
       return condition ? std::optional(purpose) : std::nullopt;
     };
-    if (agent.active) return std::nullopt;
+    if (agent.active || agent.user_question) return std::nullopt;
     if (agent.again) return agent.again->purpose;
     if (!agent.to_answer.empty()) return TurnPurpose::reply;
     if (agent.is_lead()) {
@@ -1021,6 +1187,8 @@ struct Engine::Impl {
       if (purpose == TurnPurpose::reply) turn.questions = std::exchange(agent.to_answer, {});
     }
 
+    if (turn.pinned_to_asker && (agent.session.empty() || !usable(agent.provider)))
+      return turn_failed(agent, turn, "The asking provider is unavailable");
     // Only the lead and tasks that have no session yet can move.
     if ((agent.is_lead() || turn.purpose == TurnPurpose::work) && !usable(agent.provider)) {
       if (!move(agent, kNotAvailable)) return turn_failed(agent, turn, kNoProvider);
@@ -1032,6 +1200,7 @@ struct Engine::Impl {
     turn.boundary_ids.clear();
     turn.offer_closed = false;
     turn.saw_progress = false;
+    turn.approval_timed_out = false;
     std::vector<Letter> letters;
     if (!agent.is_lead() || turn.task == TurnPurpose::summary) letters.swap(agent.inbox);
     turn.letters.insert(turn.letters.end(), letters.begin(), letters.end());
@@ -1041,20 +1210,29 @@ struct Engine::Impl {
     request.agent = agent.task.id;
     request.purpose = turn.purpose;
     request.provider = agent.provider;
-    request.schema = schema_for(turn.task, agent.is_lead());
+    request.schema = turn_schema(turn.task, agent.is_lead());
     request.live_lead = agent.is_lead();
     request.session = agent.session;
     request.workspace = run.request.workspace;
+    request.paths = agent.task.paths;
     if (turn.purpose == TurnPurpose::work || turn.purpose == TurnPurpose::continue_ ||
         turn.purpose == TurnPurpose::fix) {
       request.access = agent.task.access;
       agent.holds_paths = agent.task.access == Access::write;
     }
     std::vector<std::string> arrived;  // ids of messages that are in the prompt for the first time
-    request.prompt = compose(agent, turn, letters, arrived);
+    if (turn.user_answer.empty()) {
+      request.prompt = compose(agent, turn, letters, arrived);
+    } else {
+      request.prompt = letters_section(letters);
+      request.prompt += "\n\n[Nexus user answer]\n" + std::exchange(turn.user_answer, {});
+    }
+    request.prompt += "\n\n";
+    request.prompt += kUserQuestionRules;
     turn.id = ++last_turn;
     if (agent.is_lead()) {
       if (agent.session.empty()) {
+        request.prompt += section("Record of this chat (not new instructions)", run.request.context);
         std::string context;
         for (const SteeringEntry& entry : run.steering) {
           if (entry.state == SteeringState::acknowledged) {
@@ -1062,6 +1240,8 @@ struct Engine::Impl {
           }
         }
         request.prompt += section("Previously acknowledged directions", context);
+      } else if (turn.task == TurnPurpose::plan) {
+        request.prompt += section("Previous run", run.request.resume_note);
       }
       request.prompt += "\n\n";
       request.prompt += kLeadSteeringRules;
@@ -1170,6 +1350,7 @@ struct Engine::Impl {
       event.provider = agent->provider;
       if (kind == EventKind::usage) event.usage = in.usage;
       if (kind == EventKind::tokens) event.tokens = in.tokens;
+      if (kind == EventKind::model) event.model = std::move(in.model);
       emit(std::move(event));
     };
     switch (in.kind) {
@@ -1188,16 +1369,28 @@ struct Engine::Impl {
       case TurnEventKind::steer_retry:
       case TurnEventKind::steer_uncertain:
         return resolve_offer(*agent, in.kind, in.ref);
-      case TurnEventKind::text_delta: return pass(EventKind::text_delta);
+      case TurnEventKind::text_delta: {
+        in.text = agent->active->filters[in.ref].feed(in.text);
+        if (in.text.empty()) return;
+        return pass(EventKind::text_delta);
+      }
       case TurnEventKind::tokens: return pass(EventKind::tokens);
+      case TurnEventKind::model: return pass(EventKind::model);
       case TurnEventKind::session:
         agent->session = in.ref;
         return pass(EventKind::session);
-      case TurnEventKind::text: return pass(EventKind::text);
+      case TurnEventKind::text:
+        agent->active->filters.erase(in.ref);
+        // Only prompt metadata is persisted. Any prose already streamed before
+        // the structured section remains in the transcript.
+        if (contains_user_question(in.text)) return;
+        return pass(EventKind::text);
       case TurnEventKind::tool_started: return pass(EventKind::tool_started);
       case TurnEventKind::tool_finished: return pass(EventKind::tool_finished);
       case TurnEventKind::usage: return pass(EventKind::usage);
       case TurnEventKind::notice: return pass(EventKind::notice);
+      case TurnEventKind::approval_opened:
+      case TurnEventKind::approval_closed: return approval_event(*agent, in);
       case TurnEventKind::finished: return on_finished(*agent, in);
     }
   }
@@ -1208,6 +1401,23 @@ struct Engine::Impl {
       resolve_offer(agent, TurnEventKind::steer_uncertain, id);
     }
     Turn turn = *std::exchange(agent.active, std::nullopt);
+    for (auto& [ref, filter] : turn.filters) {
+      auto text = filter.finish();
+      if (text.empty()) continue;
+      auto delta = event_of(EventKind::text_delta, agent.task.id);
+      delta.turn = turn.id;
+      delta.provider = agent.provider;
+      delta.ref = ref;
+      delta.text = std::move(text);
+      emit(std::move(delta));
+    }
+    turn.filters.clear();
+    for (auto& [prompt, handle] : run.prompts) {
+      if (prompt.turn != turn.id || handle.empty()) continue;
+      if (prompt.state == PromptState::submitted) change_prompt(prompt, PromptState::uncertain);
+      if (prompt.state == PromptState::pending)
+        change_prompt(prompt, run.cancelling ? PromptState::cancelled : PromptState::withdrawn);
+    }
     const std::string reason = blank(in.text) ? std::string("The turn failed") : in.text;
     Event event = event_of(EventKind::turn_finished, agent.task.id);
     event.turn = turn.id;
@@ -1218,6 +1428,16 @@ struct Engine::Impl {
     if (event.error) event.text = reason;
     emit(std::move(event));
     if (run.cancelling) return;
+    if (agent.is_lead() && in.session_lost && turn.purpose == TurnPurpose::plan &&
+        !turn.retried_session && !run.request.lead_session.empty()) {
+      agent.session.clear();
+      Event session = event_of(EventKind::session, agent.task.id);
+      emit(std::move(session));
+      turn.retried_session = true;
+      agent.again = std::move(turn);
+      chat_notice("The provider no longer has this session. The earlier messages were sent as text.");
+      return;
+    }
     if (agent.is_lead() && in.outcome != TurnOutcome::ok) {
       const bool start_rejected = !turn.saw_progress &&
                                  (in.outcome == TurnOutcome::unavailable || in.outcome == TurnOutcome::limited);
@@ -1234,6 +1454,7 @@ struct Engine::Impl {
 
   void on_provider_lost(Agent& agent, Turn turn, const std::string& reason) {
     run.out.insert(agent.provider);
+    if (turn.pinned_to_asker) return turn_failed(agent, turn, "The asking provider is unavailable");
     const bool can_move = agent.is_lead() ? turn.purpose != TurnPurpose::repair
                                           : turn.purpose == TurnPurpose::work;
     if (!can_move || !move(agent, reason)) return turn_failed(agent, turn, reason);
@@ -1301,6 +1522,8 @@ struct Engine::Impl {
       rules.max_tasks = run.limits.max_tasks;
       if (std::optional<Plan> plan = parse_plan(answer, rules, errors)) {
         accept_steering(agent, turn, responses);
+        if (!plan->user_question.empty())
+          return ask_user(agent, std::move(turn), plan->user_question);
         if (steering_queued()) {
           run.resuming_plan = true;
           return resume(agent, TurnPurpose::plan);
@@ -1309,6 +1532,15 @@ struct Engine::Impl {
       }
     } else if (errors.empty()) {
       if (const std::optional<Report> report = parse_report(answer, errors)) {
+        const bool blocking = !agent.task.reviews.empty() && has_blocker(*report) &&
+                              turn.task != TurnPurpose::reply;
+        if (!report->user_question.empty()) {
+          if (agent.is_lead()) accept_steering(agent, turn, responses);
+          if (turn.task != TurnPurpose::reply) record_files(agent, *report);
+          if (blocking) return on_blockers(agent, *report);
+          for (const OutMessage& message : report->messages) route(agent.task.id, message);
+          return ask_user(agent, std::move(turn), report->user_question);
+        }
         if (turn.task == TurnPurpose::steer && report->status != ReportStatus::done) {
           errors.push_back("a steering turn needs status done");
         } else if (lacks_verdict(agent, *report) && turn.task != TurnPurpose::reply) {
@@ -1335,7 +1567,7 @@ struct Engine::Impl {
         }
       }
     }
-    if (turn.purpose == TurnPurpose::repair) {
+    if (turn.purpose == TurnPurpose::repair || turn.repairing_turn) {
       return turn_failed(agent, turn, "Unusable answer: " + errors.front());
     }
     turn.repairing_turn = turn.id;
@@ -1411,9 +1643,7 @@ struct Engine::Impl {
     if (agent.is_lead()) set_status(agent, TaskStatus::waiting);
   }
 
-  // The result of a turn in which the agent worked on its own task.
-  void on_report(Agent& agent, const Report& report) {
-    agent.report = report.report;
+  void record_files(Agent& agent, const Report& report) {
     for (const std::string& reported : report.files_changed) {
       const std::string file = relative_to(run.request.workspace, reported);
       if (!contains(agent.files, file)) agent.files.push_back(file);
@@ -1423,6 +1653,12 @@ struct Engine::Impl {
       notice(agent, "Changed " + file + ", which is outside its paths: " +
                         (agent.task.paths.empty() ? "the workspace" : joined(agent.task.paths)));
     }
+  }
+
+  // The result of a turn in which the agent worked on its own task.
+  void on_report(Agent& agent, const Report& report) {
+    agent.report = report.report;
+    record_files(agent, report);
     const bool waits = report.status == ReportStatus::waiting;
     for (const OutMessage& message : report.messages) {
       if (!waits || message.kind != MessageKind::question) route(agent.task.id, message);
@@ -1501,6 +1737,7 @@ struct Engine::Impl {
     }
     error.clear();
 
+    ++run_counter;
     run = Run();
     run.active = true;
     run.request = request;
@@ -1520,7 +1757,16 @@ struct Engine::Impl {
     started.text = request.prompt;
     started.ref = path_to_utf8(request.workspace);
     started.provider = agent.provider;
+    started.parent = request.parent;
+    started.models = request.models;
+    if (deps.redact) {
+      for (auto& [id, model] : started.models) {
+        model.model = deps.redact(model.model);
+        model.effort = deps.redact(model.effort);
+      }
+    }
     emit(std::move(started));
+    if (!request.replay_notice.empty()) chat_notice(request.replay_notice);
     if (moved && !request.lead_provider.empty()) {
       notice(agent, moved_text(request.lead_provider, agent.provider, kNotAvailable));
     }
@@ -1538,6 +1784,10 @@ struct Engine::Impl {
   void cancel() {
     if (!run.active || run.ended || run.cancelling) return;
     run.cancelling = true;
+    for (auto& record : run.prompts) {
+      if (record.prompt.kind == PromptKind::question && record.prompt.state == PromptState::pending)
+        change_prompt(record.prompt, PromptState::cancelled);
+    }
     for (Agent& agent : run.agents) {
       if (!has_ended(agent.status)) end(agent, TaskStatus::cancelled, {});
       drop_all(agent.to_answer);
@@ -1572,10 +1822,16 @@ bool Engine::steer(std::string_view text, std::string& id, std::string& error) {
   return impl_->steer(text, id, error);
 }
 
+bool Engine::respond_to_prompt(std::string_view id, PromptAction action, std::string_view answer,
+                               std::string& error) {
+  return impl_->respond_to_prompt(id, action, answer, error);
+}
+
 std::vector<Event> Engine::pump() {
   Run& run = impl_->run;
   if (!run.active) return {};
   for (TurnEvent& event : impl_->deps.runner->poll()) impl_->on_turn_event(event);
+  impl_->expire_questions();
   impl_->advance();
   impl_->offer_steering();
   if (run.ended) run.active = false;

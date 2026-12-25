@@ -18,6 +18,7 @@
 #include <dwmapi.h>
 #include <objbase.h>
 #include <objidl.h>
+#include <shellapi.h>
 #include <shlobj.h>
 #include <wincodec.h>
 #include <wrl/client.h>
@@ -489,6 +490,17 @@ std::filesystem::path program_folder() {
     }
     path.resize(path.size() * 2);
   }
+}
+
+void open_link(const std::string& url) {
+  ShellExecuteW(nullptr, L"open", path_from_utf8(url).c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+}
+
+void ask_attention(void* window) {
+  const HWND target = static_cast<HWND>(window);
+  if (!target || GetForegroundWindow() == target) return;
+  FLASHWINFO info{sizeof info, target, FLASHW_TRAY | FLASHW_TIMERNOFG, 3, 0};
+  FlashWindowEx(&info);
 }
 
 void style_title_bar(void* window) {

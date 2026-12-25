@@ -1,6 +1,10 @@
 cmake_minimum_required(VERSION 3.30)
 project(nexus LANGUAGES C CXX)
 
+# Static MSVC runtime (/MT /MTd) for every target, including FetchContent
+# projects and tests, so nexus.exe runs without the VC++ Redistributable.
+set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+
 if(NOT MSVC)
   message(FATAL_ERROR "The Nexus is built with MSVC. Use: cmake --preset msvc")
 endif()
@@ -37,10 +41,17 @@ add_library(nexus_ui STATIC
   src/app/agent_windows.h
   src/app/app_args.cpp
   src/app/app_args.h
+  src/app/chat_view.cpp
+  src/app/chat_view.h
+  src/app/chrome.cpp
+  src/app/chrome.h
   src/app/editor_tab.cpp
   src/app/editor_tab.h
   src/app/floor_model.cpp
   src/app/floor_model.h
+  src/app/markdown.cpp
+  src/app/markdown.h
+  src/app/palette.h
   src/app/screenshot_paste.cpp
   src/app/screenshot_paste.h
   src/app/workspace_tools.cpp
@@ -64,9 +75,14 @@ add_executable(nexus WIN32
   src/app/floor_view.cpp
   src/app/floor_view.h
   src/app/main.cpp
+  src/app/markdown_view.cpp
+  src/app/markdown_view.h
   src/app/nexus.manifest
   src/app/panels.cpp
   src/app/panels.h
+  src/app/provider_marks_font.h
+  src/app/row_heights.cpp
+  src/app/row_heights.h
   src/app/sprite_store.cpp
   src/app/sprite_store.h
   src/app/theme.cpp

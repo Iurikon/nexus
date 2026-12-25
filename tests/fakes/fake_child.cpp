@@ -115,6 +115,16 @@ int main() {
     }
     return 0;
   }
+  if (mode == "sleep-split") {           // sleep-split <first_ms> <second_ms>: start, pause, mid, pause, done
+    const DWORD first = args.size() > 1 ? std::stoul(args[1]) : 300;
+    const DWORD second = args.size() > 2 ? std::stoul(args[2]) : 300;
+    fake::out("start\n");
+    Sleep(first);
+    fake::out("mid\n");
+    Sleep(second);
+    fake::out("done\n");
+    return 0;
+  }
   if (mode == "fail") {
     fake::err("first problem\nsomething broke\n");
     return 3;

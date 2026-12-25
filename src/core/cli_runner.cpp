@@ -3,10 +3,13 @@
 #include "text_util.h"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <deque>
+#include <iterator>
 #include <limits>
+#include <list>
 #include <mutex>
 #include <set>
 #include <thread>
@@ -237,6 +240,10 @@ Environment make_environment(const Config& config, const ProviderConfig* provide
   }
   if (!safe_config_folder(provider->id)) return env;
   retain("CLAUDE_CODE_GIT_BASH_PATH");
+  if (const int tokens = effective_auto_compact(*provider); tokens > 0)
+    env["CLAUDE_CODE_AUTO_COMPACT_WINDOW"] = std::to_string(tokens);
+  if (provider->id == "deepseek")
+    env["CLAUDE_CODE_MAX_CONTEXT_TOKENS"] = std::to_string(kMaxAutoCompact);
   if (uses_claude_login(*provider)) {
     retain("CLAUDE_CONFIG_DIR");
     retain("CLAUDE_CODE_OAUTH_TOKEN");
@@ -318,6 +325,16 @@ std::string redact(std::string text, const std::vector<std::string>& secrets) {
   return redact_sorted(std::move(text), sorted);
 }
 
+AccountMeter account_meter(const ProviderConfig& provider) {
+  if (!provider.enabled) return AccountMeter::none;
+  if (provider.kind == CliKind::codex && provider.base_url.empty() && provider.api_key_env.empty())
+    return AccountMeter::codex_limits;
+  if (uses_claude_login(provider)) return AccountMeter::claude_limits;
+  if (provider.id == "deepseek" && official_deepseek_origin(provider.base_url))
+    return AccountMeter::deepseek_balance;
+  return AccountMeter::none;
+}
+
 std::vector<ProviderStatus> discover_providers(const Config& config, const HostEnv& host) {
   std::vector<ProviderStatus> statuses;
   statuses.reserve(config.providers.size());
@@ -338,18 +355,26 @@ std::map<std::string, std::string> child_environment(const Config& config, std::
 }
 
 std::vector<std::string> cli_arguments(const Config& config, const TurnRequest& request,
-                                       const fs::path& schema_file) {
+                                       const fs::path& schema_file, PermissionChannel channel) {
   const auto* provider = provider_for(config, request.provider);
   if (!provider) return {};
   const bool write = request.access == Access::write;
   const bool claude = provider->kind == CliKind::claude;
   std::vector<std::string> args;
   if (claude) {
-    args = {"-p", "--output-format", "stream-json", "--verbose", "--strict-mcp-config",
-            "--permission-prompts", "none", "--permission-mode", write ? "acceptEdits" : "dontAsk",
-            "--tools", write ? "Read,Glob,Grep,Edit,Write" : "Read,Glob,Grep"};
+    args = {"-p", "--output-format", "stream-json"};
+    if (channel == PermissionChannel::host) {
+      args.insert(args.end(), {"--input-format", "stream-json", "--verbose", "--strict-mcp-config",
+          "--permission-prompts", "host", "--permission-prompt-tool", "stdio",
+          "--permission-mode", "manual",
+          "--tools", write ? "Read,Glob,Grep,Edit,Write,Bash" : "Read,Glob,Grep"});
+    } else {
+      args.insert(args.end(), {"--verbose", "--strict-mcp-config", "--permission-prompts", "none",
+          "--permission-mode", write ? "acceptEdits" : "dontAsk",
+          "--tools", write ? "Read,Glob,Grep,Edit,Write" : "Read,Glob,Grep"});
+    }
     if (write && config.allow_shell) {
-      args.back() += ",Bash";
+      if (channel == PermissionChannel::refuse) args.back() += ",Bash";
       args.insert(args.end(), {"--allowedTools", "Bash"});
     }
     args.insert(args.end(), {"--json-schema", request.schema});
@@ -357,6 +382,8 @@ std::vector<std::string> cli_arguments(const Config& config, const TurnRequest& 
     args = {"exec", "--json", "--skip-git-repo-check", "-s",
             write ? "workspace-write" : "read-only", "-C", path_to_utf8(request.workspace),
             "--disable", "multi_agent_v2", "--disable", "apps"};
+    if (const int tokens = effective_auto_compact(*provider); tokens > 0)
+      args.insert(args.end(), {"-c", "model_auto_compact_token_limit=" + std::to_string(tokens)});
     if (request.session.empty()) args.push_back("--no-subagents");
   }
   if (!provider->model.empty()) args.insert(args.end(), {claude ? "--model" : "-m", provider->model});
@@ -890,7 +917,8 @@ std::vector<std::string> escaped_secrets(const std::vector<std::string>& secrets
 
 TurnEvent redact_event(TurnEvent event, const std::vector<std::string>& secrets) {
   event.text = redact_sorted(std::move(event.text), secrets);
-  event.ref = redact_sorted(std::move(event.ref), secrets);
+  if (event.kind != TurnEventKind::approval_opened && event.kind != TurnEventKind::approval_closed)
+    event.ref = redact_sorted(std::move(event.ref), secrets);
   event.result = redact_sorted(std::move(event.result), secrets);
   return event;
 }
@@ -952,14 +980,17 @@ std::int64_t wall_ms() {
 
 void attach_windows(AccountTelemetry& value, std::vector<UsageWindow> windows) {
   for (auto& window : windows) {
-    auto& target = window.label == "Weekly limit" ? value.weekly_window : value.short_window;
+    auto& target = is_weekly_window(window.id) ? value.weekly_window : value.short_window;
     target = std::move(window);
   }
 }
 
-void app_server_args(ProcessSpec& process) {
+void app_server_args(ProcessSpec& process, int auto_compact = 0) {
   process.args = {"--disable", "multi_agent_v2", "--disable", "apps", "-c",
                   "agents.enabled=false", "app-server", "--listen", "stdio://"};
+  if (auto_compact > 0)
+    process.args.insert(process.args.begin() + 6,
+                        {"-c", "model_auto_compact_token_limit=" + std::to_string(auto_compact)});
   process.stdin_text.clear();
 }
 
@@ -983,7 +1014,7 @@ class RpcProcess {
       }, input_);
     } catch (const std::exception&) {
       exit.reason = ProcessExit::Reason::start_failed;
-      exit.error = "Could not run the Codex App Server";
+      exit.error = "Could not run the provider connection";
     }
     const std::lock_guard lock(mutex_);
     exit_ = std::move(exit);
@@ -1068,12 +1099,726 @@ struct LiveSteering {
   }
 };
 
+bool approval_method(std::string_view method) {
+  return method == "item/commandExecution/requestApproval" ||
+         method == "item/fileChange/requestApproval";
+}
+
+bool approval_reply(RpcProcess& rpc, const json& id, bool accepts) {
+  return rpc.send({{"id", id}, {"result", {{"decision", accepts ? "accept" : "decline"}}}});
+}
+
+bool approval_id(const json& id) {
+  return id.is_number_integer() || (id.is_string() && !string_value(id).empty() &&
+                                    string_value(id).size() <= 1024);
+}
+
+constexpr auto kApprovalTimeout = 300s;
+constexpr std::string_view kEarlierTimedOut = "No one answered an earlier request in this turn";
+
+std::string approval_handle() {
+  static std::atomic_uint64_t handles{0};
+  return "a" + std::to_string(handles.fetch_add(1, std::memory_order_relaxed) + 1);
+}
+
+struct ApprovalMailbox {
+  struct Entry {
+    Clock::time_point deadline;
+    std::optional<ApprovalDecision> decision;
+  };
+  std::mutex mutex;
+  std::map<std::string, Entry, std::less<>> entries;
+  bool stopping = false;
+
+  void stop(std::jthread& worker) {
+    const std::lock_guard lock(mutex);
+    stopping = true;
+    worker.request_stop();
+  }
+
+  template<class Send>
+  std::optional<bool> send_accept(Send&& send, Clock::time_point deadline, std::stop_token stop) {
+    const std::lock_guard lock(mutex);
+    // Linearize cancellation with the provider worker's enqueue of accept.
+    if (stopping || stop.stop_requested() || Clock::now() >= deadline) return {};
+    return send();
+  }
+
+  bool waiting() {
+    const std::lock_guard lock(mutex);
+    return !entries.empty() && !stopping;
+  }
+
+  void open(const std::string& handle, Clock::time_point deadline) {
+    const std::lock_guard lock(mutex);
+    entries.emplace(handle, Entry{deadline, {}});
+  }
+
+  bool submit(std::string_view handle, ApprovalDecision decision) {
+    const std::lock_guard lock(mutex);
+    const auto it = entries.find(handle);
+    if (stopping || it == entries.end() || it->second.decision || Clock::now() >= it->second.deadline)
+      return false;
+    it->second.decision = decision;
+    return true;
+  }
+
+  std::optional<ApprovalDecision> take(const std::string& handle, bool close = false) {
+    const std::lock_guard lock(mutex);
+    const auto it = entries.find(handle);
+    if (it == entries.end()) return {};
+    auto decision = it->second.decision;
+    if (close || decision) entries.erase(it);
+    return decision;
+  }
+};
+
+bool host_allows(const NativeApprovalPolicy& policy, const TurnRequest& request,
+                 const NativeApprovalOperation* operation = nullptr) {
+  if (!policy) return false;
+  try {
+    return policy(request, operation);
+  } catch (const std::exception&) {
+    return false;
+  }
+}
+
+bool within(const fs::path& root, const fs::path& path) {
+  auto part = path.begin();
+  for (const auto& parent : root) {
+    if (part == path.end() || !equal_ignoring_case(path_to_utf8(parent), path_to_utf8(*part++)))
+      return false;
+  }
+  return true;
+}
+
+bool within_scope(const TurnRequest& request, std::string_view path, bool file) {
+  if (path.empty() || path.find_first_of("*?<>|\"") != path.npos ||
+      std::ranges::any_of(path, [](unsigned char ch) { return ch < 0x20; })) return false;
+  auto source = path_from_utf8(std::string(path));
+  if (source.has_root_directory() && !source.is_absolute()) return false;
+  if (source.has_root_name() &&
+      (source.root_name().native().size() != 2 || source.root_name().native().back() != L':'))
+    return false;
+  if (!source.has_root_name() && path.find(':') != path.npos) return false;
+  for (const auto& part : source.relative_path()) {
+    const auto text = path_to_utf8(part);
+    if (text.empty() || text == ".") continue;
+    if (!normalize_path(text)) return false;
+    const auto stem = ascii_lower(text.substr(0, text.find('.')));
+    if (stem == "con" || stem == "prn" || stem == "aux" || stem == "nul" ||
+        stem == "conin$" || stem == "conout$" ||
+        ((stem.starts_with("com") || stem.starts_with("lpt")) && stem.size() == 4 &&
+         stem.back() >= '0' && stem.back() <= '9')) return false;
+  }
+  std::error_code error;
+  const auto root = fs::canonical(request.workspace, error);
+  if (error || !root.is_absolute()) return false;
+  source = source.lexically_normal();
+  if (source.is_absolute()) {
+    const auto requested_root = request.workspace.lexically_normal();
+    const auto& base = within(root, source) ? root : requested_root;
+    if (!within(base, source)) return false;
+    auto part = source.begin();
+    std::advance(part, std::distance(base.begin(), base.end()));
+    fs::path relative;
+    for (; part != source.end(); ++part) relative /= *part;
+    source = std::move(relative);
+  } else if (!file || source.has_root_name()) {
+    return false;
+  }
+  if (file && (source.empty() || source == "." || !source.has_filename())) return false;
+
+  // Inspect from the workspace down, so new files can be validated even if
+  // unrelated ancestors of the workspace cannot be enumerated.
+  auto current = root;
+  for (auto part = source.begin(); part != source.end(); ++part) {
+    current /= *part;
+    const auto attributes = GetFileAttributesW(current.c_str());
+    if (attributes == INVALID_FILE_ATTRIBUTES) {
+      const auto failure = GetLastError();
+      if (file && (failure == ERROR_FILE_NOT_FOUND || failure == ERROR_PATH_NOT_FOUND)) break;
+      return false;
+    }
+    if (attributes & FILE_ATTRIBUTE_REPARSE_POINT) return false;
+    if ((!file || std::next(part) != source.end()) && !(attributes & FILE_ATTRIBUTE_DIRECTORY))
+      return false;
+  }
+  if (!file || request.paths.empty()) return true;
+  return std::ranges::any_of(request.paths, [&](const std::string& scope) {
+    const auto normalized = normalize_path(scope);
+    return normalized && !normalized->empty() && within(path_from_utf8(*normalized), source);
+  });
+}
+
+bool preview_text(std::string_view text) {
+  return text.size() <= 16 * 1024 && std::ranges::none_of(text, [](unsigned char ch) {
+    return (ch < 0x20 && ch != '\t' && ch != '\r' && ch != '\n') || ch == 0x7f;
+  });
+}
+
+bool local_tool_path(std::string_view text) {
+  if (text.empty() || !preview_text(text) || text.find_first_of("*?<>|\"") != text.npos)
+    return false;
+  const auto path = path_from_utf8(text);
+  if (path.has_root_name()) {
+    if (!path.is_absolute() || path.root_name().native().size() != 2 ||
+        path.root_name().native().back() != L':') return false;
+  } else if (path.has_root_directory()) {
+    return false;
+  }
+  for (const auto& part : path.relative_path()) {
+    const auto name = path_to_utf8(part);
+    if (name.empty() || name == "." || name == "..") continue;
+    if (!normalize_path(name) || name.back() == '.' || name.back() == ' ') return false;
+    const auto stem = ascii_lower(name.substr(0, name.find('.')));
+    if (stem == "con" || stem == "prn" || stem == "aux" || stem == "nul" ||
+        stem == "conin$" || stem == "conout$" ||
+        ((stem.starts_with("com") || stem.starts_with("lpt")) && stem.size() == 4 &&
+         stem.back() >= '0' && stem.back() <= '9')) return false;
+  }
+  return !std::ranges::any_of(text, [](unsigned char ch) { return ch < 0x20; });
+}
+
+PermissionCheck claude_permission(const Config& config, const TurnRequest& turn, std::string_view tool,
+                                  const json& input, const std::vector<std::string>& secrets) {
+  const auto deny = [](std::string reason) {
+    return PermissionCheck{PermissionVerdict::deny, std::move(reason), {}};
+  };
+  if (!input.is_object()) return deny("invalid input");
+  auto copy = input;
+  redact_json_strings(copy, secrets);
+  if (copy != input || redact_sorted(input.dump(), secrets) != input.dump())
+    return deny("request contained a secret");
+  if (tool == "StructuredOutput") return {PermissionVerdict::allow, {}, {}};
+  if (tool == "Bash") {
+    if (turn.access != Access::write) return deny("the task is read-only");
+    if (input.contains("dangerouslyDisableSandbox") && field(input, "dangerouslyDisableSandbox") != false)
+      return deny("commands cannot disable the sandbox");
+    const auto command = string_field(input, "command");
+    if (trim(command).empty() || !preview_text(command)) return deny("invalid or oversized command");
+    if (config.allow_shell) return {PermissionVerdict::allow, {}, {}};
+    const auto cwd = path_to_utf8(turn.workspace);
+    if (!local_tool_path(cwd)) return deny("invalid, network or device folder");
+    if (redact_sorted(cwd, secrets) != cwd) return deny("request contained a secret");
+    return {PermissionVerdict::ask, {}, {PromptKind::command, std::string(command), cwd, {}}};
+  }
+  const bool write = tool == "Edit" || tool == "Write";
+  const bool search = tool == "Glob" || tool == "Grep";
+  if (!write && !search && tool != "Read") return deny("unsupported tool");
+  if (write && turn.access != Access::write) return deny("the task is read-only");
+  const auto path_key = search ? "path" : "file_path";
+  const std::string_view pattern = search ? string_field(input, "pattern") : std::string_view{};
+  if (search && (pattern.empty() || !preview_text(pattern))) return deny("invalid search pattern");
+  if (tool == "Glob") {
+    const auto glob = path_from_utf8(pattern);
+    if (glob.has_root_path() || std::ranges::any_of(glob, [](const fs::path& part) {
+          return part == "..";
+        })) return deny("search pattern escapes its folder");
+  }
+  const auto path = search && !input.contains(path_key) ? path_to_utf8(turn.workspace)
+                                                        : std::string(string_field(input, path_key));
+  if (!local_tool_path(path)) return deny("invalid, network or device path");
+  auto absolute = path_from_utf8(path);
+  if (!absolute.is_absolute()) absolute = turn.workspace / absolute;
+  const auto shown_path = path_to_utf8(absolute);
+  if (!preview_text(shown_path)) return deny("oversized path");
+  if (redact_sorted(shown_path, secrets) != shown_path) return deny("request contained a secret");
+  if (write) {
+    return within_scope(turn, shown_path, true) ? PermissionCheck{PermissionVerdict::allow, {}, {}}
+                                               : deny("outside the task's folders");
+  }
+  // Existing files and directories both use the same canonical comparison.
+  std::error_code ec;
+  const auto root = fs::canonical(turn.workspace, ec);
+  if (ec) return deny("workspace is unavailable");
+  const auto resolved = fs::weakly_canonical(absolute, ec);
+  if (!ec && !local_tool_path(path_to_utf8(resolved))) return deny("invalid, network or device path");
+  if (!ec && within(root, resolved)) return {PermissionVerdict::allow, {}, {}};
+  std::string preview = std::string(tool) + " " + shown_path;
+  if (search) preview += "\nPattern: " + std::string(pattern);
+  if (!preview_text(preview)) return deny("oversized preview");
+  return {PermissionVerdict::ask, {},
+          {PromptKind::read, std::move(preview), path_to_utf8(turn.workspace), {shown_path}}};
+}
+
+}  // namespace
+
+PermissionCheck check_permission(const Config& config, const TurnRequest& turn, std::string_view tool,
+                                 std::string_view input_json,
+                                 const std::vector<std::string>& secrets) {
+  const auto* provider = provider_for(config, turn.provider);
+  if (!provider || provider->kind != CliKind::claude)
+    return {PermissionVerdict::deny, "unsupported provider", {}};
+  auto sorted = secrets;
+  sort_secrets(sorted);
+  return claude_permission(config, turn, tool, json::parse(input_json, nullptr, false), sorted);
+}
+
+namespace {
+
+class ClaudeApprovals {
+ public:
+  using Emit = std::function<void(TurnEvent)>;
+  ClaudeApprovals(ProcessInput& input, ApprovalMailbox& mailbox, const Config& config,
+                  const TurnRequest& turn, const std::vector<std::string>& secrets,
+                  const Emit& emit, std::stop_token stop)
+      : input_(input), mailbox_(mailbox), config_(config), turn_(turn), secrets_(secrets),
+        emit_(emit), stop_(stop) {}
+
+  ~ClaudeApprovals() { close(stop_.stop_requested() ? PromptState::cancelled : PromptState::withdrawn); }
+
+  bool receive(const json& message) {
+    const auto type = string_field(message, "type");
+    if (type != "control_request" && type != "control_cancel_request") return false;
+    const auto id = std::string(string_field(message, "request_id"));
+    if (id.empty() || id.size() > 1024 || redact_sorted(id, secrets_) != id) {
+      if (type == "control_request") {
+        refusal("permission request", "invalid request id");
+        close(PromptState::withdrawn);
+        input_.close();
+      }
+      return true;
+    }
+    if (type == "control_cancel_request") {
+      if (auto item = pending_.find(id); item != pending_.end()) finish(item, PromptState::withdrawn);
+      return true;
+    }
+    if (seen_.size() >= 256 || !seen_.insert(id).second) {
+      if (auto item = pending_.find(id); item != pending_.end()) {
+        finish(item, PromptState::withdrawn);
+        send(id, "deny", "Permission request withdrawn because its id was reused");
+      }
+      send(id, "deny", "Repeated or excessive permission request");
+      refusal("permission request", "repeated or excessive request");
+      return true;
+    }
+    const auto& request = field(message, "request");
+    if (string_field(request, "subtype") != "can_use_tool") {
+      send(id, "error", "Unsupported control request");
+      return true;
+    }
+    if (stop_.stop_requested() || finished_) {
+      send(id, "deny", "Turn ended");
+      return true;
+    }
+    if (timed_out_) {
+      send(id, "deny", kEarlierTimedOut);
+      emit_(event_with_text(TurnEventKind::notice, kEarlierTimedOut));
+      return true;
+    }
+
+    const auto tool = string_field(request, "tool_name");
+    const auto& input = field(request, "input");
+    const auto check = claude_permission(config_, turn_, tool, input, secrets_);
+    switch (check.verdict) {
+      case PermissionVerdict::allow:
+        if (!mailbox_.send_accept([&] { return send(id, "allow", {}, input); },
+                                  Clock::time_point::max(), stop_))
+          send(id, "deny", "Turn cancelled");
+        break;
+      case PermissionVerdict::deny: {
+        const auto label = tool == "Read" || tool == "Edit" || tool == "Write" ||
+                           tool == "Grep" || tool == "Glob" || tool == "Bash" ?
+                           tool : std::string_view("tool request");
+        send(id, "deny", check.reason);
+        refusal(label, check.reason);
+        break;
+      }
+      case PermissionVerdict::ask: {
+        Pending pending{approval_handle(), check.operation.kind, std::string(tool), input,
+                        Clock::now() + kApprovalTimeout};
+        UserPrompt prompt;
+        prompt.kind = pending.kind;
+        prompt.text = check.operation.text;
+        prompt.cwd = check.operation.cwd;
+        prompt.deadline_ms = wall_ms() +
+            std::chrono::duration_cast<std::chrono::milliseconds>(kApprovalTimeout).count();
+        mailbox_.open(pending.handle, pending.deadline);
+        auto event = event_with_text(TurnEventKind::approval_opened, {}, pending.handle);
+        event.prompt = std::move(prompt);
+        pending_.emplace(id, std::move(pending));
+        emit_(std::move(event));
+        break;
+      }
+    }
+    return true;
+  }
+
+  bool waiting() {
+    for (auto it = pending_.begin(); it != pending_.end();) {
+      const auto& [id, request] = *it;
+      if (Clock::now() >= request.deadline) {
+        timed_out_ = true;
+        send(id, "deny", "Permission request timed out");
+        it = finish(it, PromptState::timed_out);
+      } else if (const auto decision = mailbox_.take(request.handle)) {
+        const bool still_allowed = *decision == ApprovalDecision::approve_once &&
+            claude_permission(config_, turn_, request.tool, request.input, secrets_).verdict !=
+                PermissionVerdict::deny;
+        const auto accepted = still_allowed ?
+            mailbox_.send_accept([&] { return send(id, "allow", {}, request.input); },
+                                 request.deadline, stop_) : std::nullopt;
+        if (!accepted) {
+          if (stop_.stop_requested()) {
+            it = finish(it, PromptState::cancelled);
+            continue;
+          }
+          if (Clock::now() >= request.deadline) {
+            timed_out_ = true;
+            send(id, "deny", "Permission request timed out");
+            it = finish(it, PromptState::timed_out);
+            continue;
+          }
+          send(id, "deny", "Permission denied");
+        }
+        it = finish(it, accepted ? (*accepted ? PromptState::approved : PromptState::withdrawn) :
+                                    PromptState::denied);
+      } else {
+        ++it;
+      }
+    }
+    return !pending_.empty();
+  }
+
+  void close(PromptState state) {
+    finished_ = true;
+    while (!pending_.empty()) finish(pending_.begin(), state);
+  }
+
+ private:
+  struct Pending {
+    std::string handle;
+    PromptKind kind;
+    std::string tool;
+    json input;
+    Clock::time_point deadline;
+  };
+
+  bool send(const std::string& id, std::string_view behavior, std::string_view reason,
+            const json& input = nullptr) {
+    json response{{"request_id", id}, {"subtype", behavior == "error" ? "error" : "success"}};
+    if (behavior == "error") response["error"] = reason;
+    else if (behavior == "allow") response["response"] = {{"behavior", behavior}, {"updatedInput", input}};
+    else response["response"] = {{"behavior", behavior}, {"message", reason}};
+    return input_.write(json{{"type", "control_response"}, {"response", std::move(response)}}.dump() + '\n');
+  }
+
+  void refusal(std::string_view label, std::string_view reason) {
+    auto message = "Refused without asking: " + std::string(label) + ": " + std::string(reason);
+    if (refusals_.insert(message).second) emit_(event_with_text(TurnEventKind::notice, message));
+  }
+
+  std::map<std::string, Pending>::iterator finish(std::map<std::string, Pending>::iterator it,
+                                                   PromptState state) {
+    mailbox_.take(it->second.handle, true);
+    auto event = event_with_text(TurnEventKind::approval_closed, {}, it->second.handle);
+    event.prompt.emplace();
+    event.prompt->kind = it->second.kind;
+    event.prompt->state = state;
+    emit_(std::move(event));
+    return pending_.erase(it);
+  }
+
+  ProcessInput& input_;
+  ApprovalMailbox& mailbox_;
+  const Config& config_;
+  const TurnRequest& turn_;
+  const std::vector<std::string>& secrets_;
+  Emit emit_;
+  std::stop_token stop_;
+  std::map<std::string, Pending> pending_;
+  std::set<std::string> seen_, refusals_;
+  bool timed_out_ = false, finished_ = false;
+};
+
+bool missing_codex_session(std::string_view message) {
+  const auto lower = ascii_lower(message);
+  auto detail = trim(lower);
+  if (detail.starts_with("error:")) detail = trim(detail.substr(6));
+  return detail.starts_with("thread not found") || detail.starts_with("unknown thread") ||
+         detail.starts_with("no rollout found") || detail.starts_with("no session found") ||
+         detail.starts_with("no saved session found") ||
+         (detail.starts_with("thread ") && detail.ends_with(" not found"));
+}
+
+std::optional<NativeApprovalOperation> approval_operation(
+    const TurnRequest& request, bool command, const json& params,
+    const json& item, const std::vector<std::string>& secrets) {
+  const auto& decisions = field(params, "availableDecisions");
+  if ((!decisions.is_null() && (!decisions.is_array() ||
+       std::ranges::find(decisions, "accept") == decisions.end())) ||
+      !field(params, "grantRoot").is_null() ||
+      !field(params, "additionalPermissions").is_null() ||
+      !field(params, "networkApprovalContext").is_null() ||
+      !field(params, "proposedExecpolicyAmendment").is_null() ||
+      !field(params, "proposedNetworkPolicyAmendments").is_null()) return {};
+
+  constexpr std::size_t preview_limit = 16 * 1024;
+  const auto displayable = [](std::string_view text) {
+    return std::ranges::none_of(text, [](unsigned char ch) {
+      return (ch < 0x20 && ch != '\t' && ch != '\r' && ch != '\n') || ch == 0x7f;
+    });
+  };
+  NativeApprovalOperation op{command ? PromptKind::command : PromptKind::file_change};
+  if (command) {
+    if (string_field(item, "type") != "commandExecution") return {};
+    op.text = string_field(params, "command");
+    op.cwd = string_field(params, "cwd");
+    if (trim(op.text).empty() || op.text.size() > preview_limit ||
+        op.text != string_field(item, "command") || op.cwd != string_field(item, "cwd") ||
+        !within_scope(request, op.cwd, false)) return {};
+  } else {
+    if (string_field(item, "type") != "fileChange") return {};
+    const auto& changes = field(item, "changes");
+    const auto& proposed = field(params, "changes");
+    if (!changes.is_array() || changes.empty() || (!proposed.is_null() && proposed != changes))
+      return {};
+    for (const auto& change : changes) {
+      const auto path = string_field(change, "path");
+      const auto& patch_kind = field(change, "kind");
+      const auto action = string_field(patch_kind, "type");
+      const auto& diff = field(change, "diff");
+      if ((action != "add" && action != "update" && action != "delete") ||
+          !diff.is_string() ||
+          (action == "update" && string_value(diff).empty()) ||
+          !within_scope(request, path, true)) return {};
+      // The preview and scope check cover one path per change. Reject metadata
+      // that could describe a second path or an operation we cannot display.
+      for (const auto& [key, value] : patch_kind.items()) {
+        if (key == "type") continue;
+        if ((key != "move_path" && key != "movePath") || !value.is_null()) return {};
+      }
+      op.paths.emplace_back(path);
+      if (!op.text.empty()) op.text += "\n\n";
+      op.text += std::string(path) + " (" + std::string(action) + ")\n";
+      op.text += string_value(diff);
+      if (op.text.size() > preview_limit) return {};
+    }
+  }
+  if (op.text.size() > preview_limit || op.cwd.size() > preview_limit || !displayable(op.text) ||
+      redact_sorted(op.text, secrets) != op.text || redact_sorted(op.cwd, secrets) != op.cwd)
+    return {};
+  return op;
+}
+
+class AppApprovals {
+ public:
+  using Emit = std::function<void(TurnEvent)>;
+  AppApprovals(RpcProcess& rpc, ApprovalMailbox& mailbox, const NativeApprovalPolicy& policy,
+               const TurnRequest& request, const std::vector<std::string>& secrets,
+               const Emit& emit)
+      : rpc_(rpc), mailbox_(mailbox), policy_(policy), request_(request),
+        secrets_(secrets), emit_(emit) {}
+
+  ~AppApprovals() { close(PromptState::withdrawn); }
+
+  // A typed ID stays scoped to this process and turn, including after closure.
+  bool receive(const json& message, bool eligible, bool confirmed,
+               std::string_view thread, std::string_view turn) {
+    const auto& id = field(message, "id");
+    if (!approval_id(id)) return false;
+    const auto key = id.dump();
+    if (seen_.size() >= 256 || !seen_.insert(key).second) return false;
+    if (timed_out_) {
+      approval_reply(rpc_, id, false);
+      emit_(event_with_text(TurnEventKind::notice, kEarlierTimedOut));
+      return true;
+    }
+    const auto& params = field(message, "params");
+    const auto item_id = string_field(params, "itemId");
+    if (!eligible || thread.empty() || string_field(params, "threadId") != thread ||
+        item_id.empty() || (confirmed && string_field(params, "turnId") != turn)) {
+      approval_reply(rpc_, id, false);
+      refusal(string_field(message, "method"), "outside the turn's allowed approvals");
+      return true;
+    }
+    Pending pending;
+    pending.id = id;
+    pending.params = params;
+    pending.command = string_field(message, "method") == "item/commandExecution/requestApproval";
+    pending.deadline = Clock::now() + 500ms;  // bound the wait for ACK and a correlated item
+    pending.handle = approval_handle();
+    if (std::ranges::any_of(pending_, [&](const Pending& active) {
+          return string_field(active.params, "itemId") == item_id;
+        })) return false;
+    pending_.push_back(std::move(pending));
+    return true;
+  }
+
+  void item_started(const json& item) {
+    const auto id = string_field(item, "id");
+    if (id.empty() || items_.size() >= 256) return;
+    const auto [saved, first] = items_.try_emplace(std::string(id), item);
+    if (!first && saved->second != item) {
+      // An item identity cannot change the operation behind an open preview.
+      saved->second = nullptr;
+      for (auto it = pending_.begin(); it != pending_.end();) {
+        if (!it->sent && string_field(it->params, "itemId") == id) {
+          approval_reply(rpc_, it->id, false);
+          it = finish(it, PromptState::withdrawn);
+        } else {
+          ++it;
+        }
+      }
+    }
+  }
+
+  void item_completed(const json& item) {
+    const auto id = std::string(string_field(item, "id"));
+    items_.erase(id);
+    for (auto it = pending_.begin(); it != pending_.end();) {
+      if (!it->sent && string_field(it->params, "itemId") == id) {
+        it = finish(it, PromptState::withdrawn);
+      } else {
+        ++it;
+      }
+    }
+  }
+
+  void resolved(const json& id) {
+    if (!approval_id(id)) return;
+    const auto it = std::ranges::find(pending_, id, &Pending::id);
+    if (it != pending_.end()) {
+      finish(it, it->sent.value_or(PromptState::withdrawn));
+    }
+  }
+
+  void process(std::string_view turn, bool ready, bool send_decisions, std::stop_token stop) {
+    for (auto it = pending_.begin(); it != pending_.end();) {
+      auto& p = *it;
+      const auto now = Clock::now();
+      if (now >= p.deadline) {
+        if (!p.sent) {
+          approval_reply(rpc_, p.id, false);
+          if (p.operation) timed_out_ = true;
+        }
+        it = finish(it, p.sent == PromptState::approved ? PromptState::uncertain
+                       : p.sent.value_or(PromptState::timed_out));
+        continue;
+      }
+      if (!p.operation && ready) {
+        const auto item = items_.find(string_field(p.params, "itemId"));
+        if (string_field(p.params, "turnId") != turn ||
+            (item != items_.end() && !open(p, item->second, now))) {
+          approval_reply(rpc_, p.id, false);
+          refusal(p.command ? "item/commandExecution/requestApproval" : "item/fileChange/requestApproval",
+                  "operation is outside policy or could not be verified");
+          it = finish(it, PromptState::denied);
+          continue;
+        }
+      }
+      if (p.operation && !p.sent && send_decisions) {
+        if (const auto decision = mailbox_.take(p.handle)) {
+          const auto accepted = *decision == ApprovalDecision::approve_once && revalidate(p)
+                                    ? mailbox_.send_accept([&] { return approval_reply(rpc_, p.id, true); },
+                                                           p.deadline, stop)
+                                    : std::nullopt;
+          if (accepted && !*accepted) {
+            it = finish(it, PromptState::uncertain);
+            continue;
+          }
+          if (!accepted) {
+            approval_reply(rpc_, p.id, false);
+            if (stop.stop_requested() || Clock::now() >= p.deadline) {
+              if (!stop.stop_requested()) timed_out_ = true;
+              it = finish(it, stop.stop_requested() ? PromptState::cancelled : PromptState::timed_out);
+              continue;
+            }
+          }
+          p.sent = accepted ? PromptState::approved : PromptState::denied;
+          p.deadline = Clock::now() + 2s;
+        }
+      }
+      ++it;
+    }
+  }
+
+  void close(PromptState reason, bool decline = false) {
+    while (!pending_.empty()) {
+      const auto it = pending_.begin();
+      if (decline && !it->sent) approval_reply(rpc_, it->id, false);
+      finish(it, it->sent == PromptState::approved ? PromptState::uncertain : it->sent.value_or(reason));
+    }
+  }
+
+ private:
+  struct Pending {
+    json id, params;
+    bool command = false;
+    Clock::time_point deadline;
+    std::string handle;
+    std::optional<NativeApprovalOperation> operation;
+    std::optional<PromptState> sent;
+  };
+
+  void refusal(std::string_view method, std::string_view reason) {
+    const auto tool = method == "item/commandExecution/requestApproval" ? "Codex command" : "Codex file change";
+    auto text = "Refused without asking: " + std::string(tool) + ": " + std::string(reason);
+    if (refusals_.insert(text).second) emit_(event_with_text(TurnEventKind::notice, text));
+  }
+
+  bool revalidate(const Pending& pending) {
+    const auto item = items_.find(string_field(pending.params, "itemId"));
+    if (item == items_.end() || !host_allows(policy_, request_)) return false;
+    const auto op = approval_operation(request_, pending.command,
+                                       pending.params, item->second, secrets_);
+    return op && host_allows(policy_, request_, &*op);
+  }
+
+  bool open(Pending& pending, const json& item, Clock::time_point now) {
+    if (!host_allows(policy_, request_)) return false;
+    auto op = approval_operation(request_, pending.command, pending.params, item, secrets_);
+    if (!op || !host_allows(policy_, request_, &*op)) return false;
+    constexpr auto timeout = kApprovalTimeout;
+    UserPrompt prompt;
+    prompt.kind = op->kind;
+    prompt.text = op->text;
+    prompt.cwd = op->cwd;
+    prompt.deadline_ms = wall_ms() + std::chrono::duration_cast<std::chrono::milliseconds>(timeout).count();
+    pending.operation = std::move(op);
+    pending.deadline = now + timeout;
+    mailbox_.open(pending.handle, pending.deadline);
+    auto event = event_with_text(TurnEventKind::approval_opened, {}, pending.handle);
+    event.prompt = std::move(prompt);
+    emit_(std::move(event));
+    return true;
+  }
+
+  std::list<Pending>::iterator finish(std::list<Pending>::iterator it, PromptState state) {
+    if (it->operation) {
+      mailbox_.take(it->handle, true);
+      auto event = event_with_text(TurnEventKind::approval_closed, {}, it->handle);
+      event.prompt.emplace();
+      event.prompt->kind = it->operation->kind;
+      event.prompt->state = state;
+      emit_(std::move(event));
+    }
+    return pending_.erase(it);
+  }
+
+  RpcProcess& rpc_;
+  ApprovalMailbox& mailbox_;
+  const NativeApprovalPolicy& policy_;
+  const TurnRequest& request_;
+  bool timed_out_ = false;
+  const std::vector<std::string>& secrets_;
+  const Emit& emit_;
+  std::set<std::string> seen_, refusals_;
+  std::map<std::string, json, std::less<>> items_;
+  std::list<Pending> pending_;
+};
+
 bool server_request(RpcProcess& rpc, const json& message) {
   const auto method = string_field(message, "method");
   if (!message.contains("id") || method.empty()) return false;
   const auto& id = message["id"];
-  if (method == "item/commandExecution/requestApproval" || method == "item/fileChange/requestApproval")
-    rpc.send({{"id", id}, {"result", {{"decision", "decline"}}}});
+  if (method == "item/permissions/requestApproval") {
+    if (approval_id(id))
+      rpc.send({{"id", id}, {"result", {{"permissions", json::object()}, {"scope", "turn"}}}});
+  } else if (approval_method(method)) {
+    if (approval_id(id)) approval_reply(rpc, id, false);
+  }
   else
     rpc.send({{"id", id}, {"error", {{"code", -32601}, {"message", "Unsupported request"}}}});
   return true;
@@ -1089,7 +1834,10 @@ struct AppTurn {
   using LoadBaseline = std::function<TokenSnapshot(std::string_view)>;
   using SaveBaseline = std::function<void(std::string_view, TokenSnapshot)>;
 
+  std::function<void(std::string_view, std::string_view)> report_model;
   LiveSteering* steering;
+  ApprovalMailbox& mailbox;
+  const NativeApprovalPolicy& approval_policy;
   const std::vector<std::string>& secrets;
   Emit emit;
   Observe observe;
@@ -1211,12 +1959,17 @@ std::optional<TurnEvent> AppTurn::run(ProcessSpec process, const TurnRequest& re
   const auto prompt = std::move(process.stdin_text);
   const auto schema = json::parse(request.schema, nullptr, false);
   if (!schema.is_object()) return finished(TurnOutcome::failed, "Invalid Codex output schema");
-  app_server_args(process);
+  app_server_args(process, effective_auto_compact(provider));
+  process.waiting = [&] { return mailbox.waiting(); };
   RpcProcess rpc(process);
   const bool write = request.access == Access::write;
+  const bool consent = write && host_allows(approval_policy, request);
+  const char* policy = consent ? "on-request" : "never";
+  AppApprovals approvals(rpc, mailbox, approval_policy, request, secrets, emit);
   const auto cwd = path_to_utf8(request.workspace);
-  json thread_params{{"cwd", cwd}, {"approvalPolicy", "never"},
+  json thread_params{{"cwd", cwd}, {"approvalPolicy", policy},
                      {"sandbox", write ? "workspace-write" : "read-only"}};
+  if (consent) thread_params["approvalsReviewer"] = "user";
   if (!provider.model.empty()) thread_params["model"] = provider.model;
   if (!request.session.empty()) thread_params["threadId"] = request.session;
   json sandbox{{"type", write ? "workspaceWrite" : "readOnly"}, {"networkAccess", false}};
@@ -1233,9 +1986,12 @@ std::optional<TurnEvent> AppTurn::run(ProcessSpec process, const TurnRequest& re
   bool initialized = false;
   bool confirmed = false;
   bool session_emitted = false;
+  bool rerouted = false;
+  std::string thread_model, thread_effort;
   bool interrupt_sent = false;
   bool interrupt_queued = false;
   bool steering_supported = true;
+  bool mentioned_permission_refusal = false;
   std::optional<TurnEvent> terminal;
   std::optional<LiveSteering::Offer> offered;
   std::deque<json> before_confirmation;
@@ -1270,13 +2026,42 @@ std::optional<TurnEvent> AppTurn::run(ProcessSpec process, const TurnRequest& re
   const auto handle_notification = [&](const json& message) {
     const auto method = string_field(message, "method");
     const auto& data = field(message, "params");
-    if (terminal || string_field(data, "threadId") != thread) return;
+    if (string_field(data, "threadId") != thread) return;
+    if (method == "serverRequest/resolved") {
+      const auto& turn_id = field(data, "turnId");
+      if (turn_id.is_null() || turn_id == turn) approvals.resolved(field(data, "requestId"));
+      return;
+    }
+    if (terminal) return;
+    if (method == "thread/settings/updated") {
+      const auto& settings = field(data, "threadSettings");
+      report_model(rerouted ? std::string_view() : string_field(settings, "model"),
+                   string_field(settings, "effort"));
+      return;
+    }
+    if (method == "model/rerouted" && string_field(data, "turnId") == turn) {
+      const auto model = string_field(data, "toModel");
+      if (!model.empty()) {
+        rerouted = true;
+        report_model(model, {});
+      }
+      return;
+    }
     const auto& info = field(data, "turn");
     if (method == "turn/completed" && string_field(info, "id") == turn) {
       close_steering();
       terminal = complete(info);
       completed_until = Clock::now() + 2s;
     } else if (string_field(data, "turnId") == turn) {
+      const auto& tool = field(data, "item");
+      const auto type = string_field(tool, "type");
+      if (consent && (type == "commandExecution" || type == "fileChange")) {
+        if (method == "item/started") {
+          approvals.item_started(tool);
+          return;
+        }
+        if (method == "item/completed") approvals.item_completed(tool);
+      }
       notification(method, data);
     }
   };
@@ -1286,12 +2071,15 @@ std::optional<TurnEvent> AppTurn::run(ProcessSpec process, const TurnRequest& re
     if (stop.stop_requested() && !interrupt_sent) {
       interrupt_sent = true;
       cancel_until = now + 500ms;
+      approvals.close(PromptState::cancelled, true);
       close_steering();
       if (!start_sent) return fallback();
       interrupt();
     }
+    if (!terminal && !interrupt_sent && !rpc.exit()) approvals.process(turn, confirmed, false, stop);
     if (now >= offer_until || now >= completed_until) resolve_offer(TurnEventKind::steer_uncertain);
     if (terminal && !offered) {
+      approvals.close(PromptState::withdrawn);
       close_steering();
       rpc.close(stop.stop_requested() ? 0ms : 500ms);
       return stop.stop_requested() ? finished(TurnOutcome::cancelled, "Cancelled")
@@ -1299,6 +2087,9 @@ std::optional<TurnEvent> AppTurn::run(ProcessSpec process, const TurnRequest& re
     }
     const auto exit = rpc.exit();
     if (exit || now >= cancel_until) {
+      const bool timed_out = exit && (exit->reason == ProcessExit::Reason::idle_timeout ||
+                                     exit->reason == ProcessExit::Reason::total_timeout);
+      approvals.close(timed_out ? PromptState::timed_out : PromptState::withdrawn);
       close_steering();
       resolve_offer(TurnEventKind::steer_uncertain);
       if (stop.stop_requested()) return finished(TurnOutcome::cancelled, "Cancelled");
@@ -1326,7 +2117,23 @@ std::optional<TurnEvent> AppTurn::run(ProcessSpec process, const TurnRequest& re
     }
 
     const auto message = rpc.next(now + 20ms, interrupt_sent ? std::stop_token{} : stop);
-    if (!message) continue;
+    if (!message) {
+      if (!interrupt_sent && !terminal && !rpc.exit())
+        approvals.process(turn, confirmed, true, stop);
+      continue;
+    }
+    if (message->contains("id") && approval_method(string_field(*message, "method"))) {
+      if (!approvals.receive(*message, consent && start_sent && !interrupt_sent && !terminal,
+                             confirmed, thread, turn))
+        return finished(TurnOutcome::failed, "Invalid Codex approval request");
+      continue;
+    }
+    if (!mentioned_permission_refusal && message->contains("id") &&
+        string_field(*message, "method") == "item/permissions/requestApproval") {
+      mentioned_permission_refusal = true;
+      emit(event_with_text(TurnEventKind::notice,
+          "Refused without asking: Codex permissions request: only a single command or file change can be approved"));
+    }
     if (server_request(rpc, *message)) continue;
     const auto& id = field(*message, "id");
     const auto& result = field(*message, "result");
@@ -1337,10 +2144,21 @@ std::optional<TurnEvent> AppTurn::run(ProcessSpec process, const TurnRequest& re
                      {"params", thread_params}})) return fallback();
       initialized = true;
     } else if (id == 2 && !start_sent && thread.empty()) {
+      if (!request.session.empty() && error.is_object()) {
+        const auto reason = string_field(error, "message");
+        const bool lost = missing_codex_session(reason);
+        if (lost || field(error, "code") != -32601) {
+          auto end = finished(TurnOutcome::failed, reason);
+          end.session_lost = lost;
+          return end;
+        }
+      }
       thread = string_field(field(result, "thread"), "id");
       const auto& effective = field(result, "sandbox");
       if (thread.empty() || (!request.session.empty() && thread != request.session) ||
-          field(result, "approvalPolicy") != "never" || field(effective, "type") != sandbox["type"] ||
+          field(result, "approvalPolicy") != policy ||
+          (consent && field(result, "approvalsReviewer") != "user") ||
+          field(effective, "type") != sandbox["type"] ||
           field(effective, "networkAccess") != false) return fallback();
       if (write) {
         const auto& roots = field(effective, "writableRoots");
@@ -1352,8 +2170,12 @@ std::optional<TurnEvent> AppTurn::run(ProcessSpec process, const TurnRequest& re
                   path_to_utf8(request.workspace.lexically_normal()));
             }))) return fallback();
       }
-      json params{{"threadId", thread}, {"cwd", cwd}, {"approvalPolicy", "never"},
+      const auto named_model = string_field(result, "model");
+      if (provider.model.empty() || provider.model == named_model) thread_model = named_model;
+      if (provider.effort.empty()) thread_effort = string_field(result, "reasoningEffort");
+      json params{{"threadId", thread}, {"cwd", cwd}, {"approvalPolicy", policy},
                   {"input", text_input(prompt)}, {"outputSchema", schema}, {"sandboxPolicy", sandbox}};
+      if (consent) params["approvalsReviewer"] = "user";
       if (!provider.model.empty()) params["model"] = provider.model;
       if (!provider.effort.empty()) params["effort"] = provider.effort;
       if (stop.stop_requested()) return fallback();
@@ -1372,6 +2194,7 @@ std::optional<TurnEvent> AppTurn::run(ProcessSpec process, const TurnRequest& re
       turn = acknowledged;
       confirmed = true;
       publish_session();
+      report_model(thread_model, thread_effort);
       for (const auto& early : before_confirmation) handle_notification(early);
       before_confirmation.clear();
       if (steering && !interrupt_sent && !terminal) steering->set_ready(true);
@@ -1409,52 +2232,53 @@ std::optional<TurnEvent> AppTurn::run(ProcessSpec process, const TurnRequest& re
   }
 }
 
-std::optional<std::vector<UsageWindow>> read_codex_account(ProcessSpec process, std::stop_token stop) {
+CodexAccountReply read_codex_account(ProcessSpec process, std::stop_token stop) {
   app_server_args(process);
   process.total_timeout = 8s;
   process.idle_timeout = 8s;
   RpcProcess rpc(process);
-  if (!rpc.initialize()) return {};
+  if (!rpc.initialize()) return {{}, false, "Could not start Codex"};
   const auto until = Clock::now() + 8s;
   while (!stop.stop_requested() && Clock::now() < until) {
     const auto message = rpc.next(until, stop);
     if (!message) break;
     if (server_request(rpc, *message)) continue;
-    const auto& result = field(*message, "result");
     if (field(*message, "id") == 1) {
-      if (!result.is_object() || !rpc.send({{"method", "initialized"}}) ||
-          !rpc.send({{"id", 2}, {"method", "account/rateLimits/read"}})) break;
+      if (!field(*message, "result").is_object() || !rpc.send({{"method", "initialized"}}) ||
+          !rpc.send({{"id", 2}, {"method", "account/rateLimits/read"}}))
+        return {{}, false, "Codex sent usage in an unknown format"};
     } else if (field(*message, "id") == 2) {
-      const auto bucket_shape = [&](std::string_view key) {
-        return result.contains(key) && (result[key].is_object() || result[key].is_null());
-      };
-      if (bucket_shape("rateLimits") || bucket_shape("rateLimitsByLimitId") ||
-          (message->contains("result") && result.is_null()) ||
-          field(field(*message, "error"), "code") == -32601) {
-        auto windows = parse_codex_windows(message->dump(), wall_ms());
-        rpc.close(250ms);
-        return windows;
-      }
-      break;
+      auto reply = parse_codex_account(message->dump(), wall_ms());
+      rpc.close(250ms);
+      return reply;
     }
   }
-  return {};
+  const auto exit = rpc.exit();
+  if (exit && exit->reason == ProcessExit::Reason::start_failed)
+    return {{}, false, "Could not start Codex"};
+  if (!exit || exit->reason == ProcessExit::Reason::idle_timeout ||
+      exit->reason == ProcessExit::Reason::total_timeout)
+    return {{}, false, "Codex did not answer in time"};
+  return {{}, false, "Codex closed before reporting usage"};
 }
 
 }  // namespace
 
 struct CliTurnRunner::Impl {
-  Impl(Config config, HostEnv host, AccountHttpGet http)
+  Impl(Config config, HostEnv host, AccountHttpGet http, NativeApprovalPolicy policy)
       : config(std::move(config)), host(std::move(host)),
-        http(http ? std::move(http) : AccountHttpGet(deepseek_http_get)) {}
+        http(http ? std::move(http) : AccountHttpGet(deepseek_http_get)), approval_policy(std::move(policy)) {}
 
   const Config config;
   const HostEnv host;
   const AccountHttpGet http;
+  const NativeApprovalPolicy approval_policy;
   std::mutex mutex;
+  std::set<fs::path> claude_refuse;
   std::vector<TurnEvent> events;
   struct ActiveTurn {
     std::shared_ptr<LiveSteering> steering;
+    ApprovalMailbox approvals;
     std::jthread worker;
   };
   std::map<std::uint64_t, ActiveTurn> turns;
@@ -1481,28 +2305,52 @@ struct CliTurnRunner::Impl {
   void publish_account(AccountTelemetry);
   void probe_loop(const ProviderConfig&, AccountJob&, std::stop_token);
   AccountTelemetry probe(const ProviderConfig&, std::stop_token);
-  TurnEvent run(std::uint64_t id, const TurnRequest&, LiveSteering*, std::stop_token);
+  TurnEvent run(std::uint64_t id, const TurnRequest&, LiveSteering*, ApprovalMailbox&, std::stop_token);
 };
 
 void CliTurnRunner::Impl::publish_account(AccountTelemetry update) {
   const std::lock_guard lock(mutex);
   auto& entry = accounts[update.provider];
-  if (update.probe_failed) {
-    auto& previous = entry.snapshot;
-    update.short_window = previous.short_window;
-    update.weekly_window = previous.weekly_window;
-    for (auto* window : {&update.short_window, &update.weekly_window})
-      if (*window) (*window)->state = MeterState::stale;
-    update.balances = previous.balances;
-    update.balance_available = previous.balance_available;
-    update.balance_observed_ms = previous.balance_observed_ms;
-    if (update.balance_observed_ms) {
-      update.balance_state = MeterState::stale;
-      update.note = previous.note;
+  const auto& prior = entry.snapshot;
+  const auto merge = [&](auto& value, AccountSlotTimes& times, const auto& known,
+                         AccountSlotTimes old) {
+    const bool answered = update.read_ms && !update.probe_failed &&
+                          (update.full_snapshot || value.has_value());
+    if (answered) {
+      old.answered_ms = std::max(old.answered_ms, update.read_ms);
+      if (!value) old.cleared_ms = std::max(old.cleared_ms, update.read_ms);
     }
-  } else if (!update.full_snapshot) {
-    if (!update.short_window) update.short_window = entry.snapshot.short_window;
-    if (!update.weekly_window) update.weekly_window = entry.snapshot.weekly_window;
+    if (value && value->observed_ms <= old.cleared_ms) value.reset();
+    if (!update.full_snapshot || (known && known->observed_ms > update.read_ms)) {
+      auto merged = known;
+      if (value) {
+        const auto observed = value->observed_ms;
+        if (!merge_partial(merged, std::move(*value)))
+          old.reset_lost_ms = std::max(old.reset_lost_ms, observed);
+      }
+      value = std::move(merged);
+    }
+    if (value && value->observed_ms <= old.cleared_ms) value.reset();
+    if (value && update.probe_failed && value->observed_ms <= update.read_ms)
+      value->state = MeterState::stale;
+    times = old;
+  };
+  if (!update.read_ms &&
+      (!update.short_window || update.short_window->observed_ms <= prior.short_times.cleared_ms) &&
+      (!update.weekly_window || update.weekly_window->observed_ms <= prior.weekly_times.cleared_ms) &&
+      !update.balance_observed_ms) return;
+  merge(update.short_window, update.short_times, prior.short_window, prior.short_times);
+  merge(update.weekly_window, update.weekly_times, prior.weekly_window, prior.weekly_times);
+  update.balance_cleared_ms = prior.balance_cleared_ms;
+  if (update.full_snapshot && !update.balance_observed_ms)
+    update.balance_cleared_ms = std::max(update.balance_cleared_ms, update.read_ms);
+  if (prior.balance_observed_ms > update.balance_cleared_ms &&
+      prior.balance_observed_ms > update.balance_observed_ms) {
+    update.balances = prior.balances;
+    update.balance_available = prior.balance_available;
+    update.balance_observed_ms = prior.balance_observed_ms;
+    update.balance_state = update.probe_failed ? MeterState::stale : prior.balance_state;
+    update.note = prior.note;
   }
   entry.snapshot = std::move(update);
   entry.dirty = true;
@@ -1512,35 +2360,41 @@ AccountTelemetry CliTurnRunner::Impl::probe(const ProviderConfig& provider, std:
   AccountTelemetry result;
   result.provider = provider.id;
   result.full_snapshot = true;
-  result.note = "Unavailable";
-  if (!provider.enabled) return result;
-  if (provider.kind == CliKind::codex) {
-    const auto resolved = resolve_provider(provider, host);
-    if (!resolved.status.available) return result;
-    ProcessSpec process;
-    process.exe = resolved.status.exe;
-    // Account context is inherited from the configured provider, independently of
-    // any project folder or project config.
-    process.cwd = data_dir(host);
-    std::error_code error;
-    fs::create_directories(process.cwd, error);
-    process.env = make_environment(config, &provider, host, resolved.key);
-    if (!error) {
-      if (auto windows = read_codex_account(std::move(process), stop)) {
-        attach_windows(result, std::move(*windows));
-        if (result.short_window || result.weekly_window) result.note.clear();
-        return result;
-      }
-    }
-  } else if (uses_claude_login(provider)) {
-    result.note = "Updates when Claude reports usage";
+  const auto failure = [&](std::string problem) {
+    result.problem = std::move(problem);
+    result.probe_failed = true;
     result.full_snapshot = false;
     return result;
-  } else if (provider.id == "deepseek" && official_deepseek_origin(provider.base_url)) {
-    const auto key = provider.api_key_env.empty() ? std::nullopt : find_secret(host, provider.api_key_env);
-    if (!key) return result;
-    const auto reply = http("https://api.deepseek.com/user/balance", key->value, stop);
-    if (reply.status == 200) {
+  };
+  switch (account_meter(provider)) {
+    case AccountMeter::codex_limits: {
+      const auto resolved = resolve_provider(provider, host);
+      if (!resolved.status.available) return failure("Codex is not available");
+      ProcessSpec process;
+      process.exe = resolved.status.exe;
+      process.cwd = data_dir(host);
+      std::error_code error;
+      fs::create_directories(process.cwd, error);
+      if (error) return failure("Could not start Codex");
+      process.env = make_environment(config, &provider, host, resolved.key);
+      auto reply = read_codex_account(std::move(process), stop);
+      if (!reply.complete && reply.windows.empty()) return failure(std::move(reply.problem));
+      attach_windows(result, std::move(reply.windows));
+      result.full_snapshot = reply.complete;
+      result.problem = std::move(reply.problem);
+      return result;
+    }
+    case AccountMeter::deepseek_balance: {
+      const auto key = provider.api_key_env.empty() ? std::nullopt : find_secret(host, provider.api_key_env);
+      if (!key) {
+        result.problem = "No API key for the balance";
+        return result;
+      }
+      const auto reply = http("https://api.deepseek.com/user/balance", key->value, stop);
+      if (reply.status == 0) return failure("DeepSeek could not be reached");
+      if (reply.status == 401 || reply.status == 403) return failure("DeepSeek rejected the API key");
+      if (reply.status != 200)
+        return failure("DeepSeek answered with HTTP " + std::to_string(reply.status));
       if (auto parsed = parse_deepseek_balance(reply.body, wall_ms())) {
         std::erase_if(parsed->balances, [&](const BalanceAmount& amount) {
           return amount.total == key->value ||
@@ -1548,13 +2402,10 @@ AccountTelemetry CliTurnRunner::Impl::probe(const ProviderConfig& provider, std:
         });
         return *parsed;
       }
+      return failure("DeepSeek sent the balance in an unknown format");
     }
-  } else {
-    return result;
+    default: return result;
   }
-  result.probe_failed = true;
-  result.full_snapshot = false;
-  return result;
 }
 
 void CliTurnRunner::Impl::probe_loop(const ProviderConfig& provider, AccountJob& job,
@@ -1572,21 +2423,45 @@ void CliTurnRunner::Impl::probe_loop(const ProviderConfig& provider, AccountJob&
       result = probe(provider, stop);
     } catch (const std::exception&) {
       result.provider = provider.id;
-      result.note = "Unavailable";
+      result.problem = account_meter(provider) == AccountMeter::codex_limits
+                           ? "Codex could not read usage" : "DeepSeek could not be reached";
       result.probe_failed = true;
     }
+    result.read_ms = wall_ms();
     if (!stop.stop_requested()) publish_account(std::move(result));
     lock.lock();
   }
 }
 
 TurnEvent CliTurnRunner::Impl::run(std::uint64_t id, const TurnRequest& request,
-                                 LiveSteering* steering, std::stop_token stop) {
+                                 LiveSteering* steering, ApprovalMailbox& mailbox, std::stop_token stop) {
   if (stop.stop_requested()) return finished(TurnOutcome::cancelled, "Cancelled");
   const auto* provider = provider_for(config, request.provider);
   if (!provider) return finished(TurnOutcome::unavailable, "Provider is not configured");
   auto resolved = resolve_provider(*provider, host);
   const auto secrets = configured_secrets(config, host, provider, resolved.key);
+  ModelInfo model{provider->model, provider->effort};
+  const auto emit_model = [&] {
+    TurnEvent event;
+    event.kind = TurnEventKind::model;
+    event.model = model;
+    event.model.model = redact_sorted(std::move(event.model.model), secrets);
+    event.model.effort = redact_sorted(std::move(event.model.effort), secrets);
+    push(id, std::move(event));
+  };
+  emit_model();
+  const auto report_model = [&](std::string_view name, std::string_view effort) {
+    bool changed = false;
+    if (!name.empty() && name != "<synthetic>" && (!model.model_reported || model.model != name)) {
+      model.model = name;
+      model.model_reported = changed = true;
+    }
+    if (!effort.empty() && (!model.effort_reported || model.effort != effort)) {
+      model.effort = effort;
+      model.effort_reported = changed = true;
+    }
+    if (changed) emit_model();
+  };
   if (!resolved.status.available)
     return finished(TurnOutcome::unavailable, redact_sorted(std::move(resolved.status.reason), secrets));
   if (!valid_option(request.session) || !valid_option(provider->model) || !valid_option(provider->effort))
@@ -1613,7 +2488,7 @@ TurnEvent CliTurnRunner::Impl::run(std::uint64_t id, const TurnRequest& request,
     publish_account(std::move(value));
   };
   if (provider->kind == CliKind::codex) {
-    AppTurn app{steering, stream_secrets, emit, observe,
+    AppTurn app{report_model, steering, mailbox, approval_policy, stream_secrets, emit, observe,
                 [&](std::string_view thread) {
                   const std::lock_guard lock(mutex);
                   auto node = baselines.extract({provider->id, std::string(thread)});
@@ -1628,6 +2503,9 @@ TurnEvent CliTurnRunner::Impl::run(std::uint64_t id, const TurnRequest& request,
         end->text = "Codex App Server timed out";
       return redact_event(std::move(*end), stream_secrets);
     }
+    if (request.access == Access::write)
+      emit(event_with_text(TurnEventKind::notice,
+          "This Codex connection cannot ask for permission. Requests beyond the sandbox are refused."));
     if (!schema.write(data_dir(host) / "tmp", id, request.schema))
       return finished(TurnOutcome::failed, "Could not write the Codex output schema");
     if (!request.session.empty()) {
@@ -1640,22 +2518,124 @@ TurnEvent CliTurnRunner::Impl::run(std::uint64_t id, const TurnRequest& request,
       fs::create_directories(path_from_utf8(process.env.at("CLAUDE_CONFIG_DIR")), error);
       if (error) return finished(TurnOutcome::unavailable, "Could not create the provider settings folder");
     }
-    if (request.purpose == TurnPurpose::work && request.access == Access::write && !config.allow_shell)
-      process.stdin_text += "\n\nShell commands are unavailable. Say which checks you could not run.";
   }
-  process.args = cli_arguments(config, request, schema.path);
-  if (provider->kind == CliKind::claude) process.args.push_back("--include-partial-messages");
 
-  Parser parser(provider->kind, true);
-  auto exit = run_process(process, stop, [&](std::string_view line) {
-    if (uses_claude_login(*provider) && line.find("rate_limit_event") != line.npos)
-      observe(parse_claude_windows(line, wall_ms()));
-    for (auto& event : parser.feed(redact_sorted(std::string(line), stream_secrets), stream_secrets))
-      emit(std::move(event));
-  });
-  exit.error = redact_sorted(std::move(exit.error), stream_secrets);
-  exit.stderr_tail = redact_stderr(std::move(exit.stderr_tail), stream_secrets);
-  auto end = parser.finish(exit);
+  const bool claude = provider->kind == CliKind::claude;
+  bool host_channel = claude;
+  if (claude) {
+    const std::lock_guard lock(mutex);
+    host_channel = !claude_refuse.contains(process.exe);
+  }
+  const auto prompt = process.stdin_text;
+  ProcessExit exit;
+  TurnEvent end;
+  for (;;) {
+    const auto channel = host_channel ? PermissionChannel::host : PermissionChannel::refuse;
+    process.args = cli_arguments(config, request, schema.path, channel);
+    process.stdin_text = prompt;
+    process.waiting = {};
+    if (claude) process.args.push_back("--include-partial-messages");
+    if (host_channel) {
+      // Explicit ask rules keep settings allow rules from pre-approving operations
+      // whose inputs Nexus must inspect. The host allows in-scope operations itself.
+      auto ask = json::array({"Read", "Glob", "Grep", "Edit", "Write"});
+      if (!config.allow_shell) ask.push_back("Bash");
+      process.args.insert(process.args.end(),
+          {"--settings", json{{"permissions", {{"ask", std::move(ask)}}}}.dump()});
+      process.stdin_text = json{{"type", "user"},
+          {"message", {{"role", "user"}, {"content", text_input(prompt +
+             (request.purpose == TurnPurpose::work && request.access == Access::write && !config.allow_shell
+              ? "\n\nEach shell command waits for the user's approval. Run only the commands you need, "
+                "and say which checks you could not run." : ""))}}}}
+          .dump(-1, ' ', false, json::error_handler_t::replace) + '\n';
+    } else if (claude && request.access == Access::write) {
+      // A CLI without the host channel cannot enforce per-task write paths.
+      // Keep explicitly pre-approved shell access and remove Edit and Write.
+      *std::next(std::ranges::find(process.args, "--tools")) =
+          config.allow_shell ? "Read,Glob,Grep,Bash" : "Read,Glob,Grep";
+      *std::next(std::ranges::find(process.args, "--permission-mode")) = "dontAsk";
+      if (request.purpose == TurnPurpose::work && !config.allow_shell)
+        process.stdin_text += "\n\nShell commands are unavailable. Say which checks you could not run.";
+    }
+
+    Parser parser(provider->kind, true);
+    ProcessInput input;
+    const ClaudeApprovals::Emit emit_turn = emit;
+    ClaudeApprovals approvals(input, mailbox, config, request, secrets, emit_turn, stop);
+    if (host_channel) process.waiting = [&] { return approvals.waiting(); };
+    bool saw_event = false, saw_text_or_tool = false, claude_session_missing = false;
+    const auto on_line = [&](std::string_view line) {
+      if (uses_claude_login(*provider) && line.find("rate_limit_event") != line.npos)
+        observe(parse_claude_windows(line, wall_ms()));
+      if (claude) {
+        const auto wire = json::parse(line, nullptr, false);
+        saw_event = saw_event || wire.is_object();
+        if (host_channel && approvals.receive(wire)) return;
+        const auto type = string_field(wire, "type");
+        if (type == "result" && flag(wire, "is_error")) {
+          const auto& errors = field(wire, "errors");
+          claude_session_missing = errors.is_array() && std::ranges::any_of(errors, [](const json& error) {
+            return string_value(error).starts_with("No conversation found");
+          });
+        }
+        if (host_channel && type == "result") {
+          approvals.close(PromptState::withdrawn);
+          input.close();
+        }
+        if (field(wire, "parent_tool_use_id").is_null()) {
+          if (type == "system" && field(wire, "subtype") == "init")
+            report_model(string_field(wire, "model"), {});
+          if (type == "assistant") report_model(string_field(field(wire, "message"), "model"), {});
+          if (type == "stream_event") {
+            const auto& stream = field(wire, "event");
+            if (field(stream, "type") == "message_start")
+              report_model(string_field(field(stream, "message"), "model"), {});
+          }
+        }
+      }
+      for (auto& event : parser.feed(redact_sorted(std::string(line), stream_secrets), stream_secrets)) {
+        saw_text_or_tool = saw_text_or_tool || event.kind == TurnEventKind::text ||
+            event.kind == TurnEventKind::text_delta || event.kind == TurnEventKind::tool_started ||
+            event.kind == TurnEventKind::tool_finished;
+        emit(std::move(event));
+      }
+    };
+
+    exit = host_channel ? run_process(process, stop, on_line, input) : run_process(process, stop, on_line);
+    if (host_channel && !saw_event && exit.reason == ProcessExit::Reason::exited && exit.code != 0) {
+      const auto diagnostic = ascii_lower(exit.stderr_tail);
+      if ((diagnostic.find("unknown option") != diagnostic.npos || diagnostic.find("unknown argument") != diagnostic.npos ||
+           diagnostic.find("invalid value") != diagnostic.npos) &&
+          (diagnostic.find("permission-prompt") != diagnostic.npos || diagnostic.find("input-format") != diagnostic.npos ||
+           diagnostic.find("permission-mode") != diagnostic.npos || diagnostic.find("--settings") != diagnostic.npos)) {
+        {
+          const std::lock_guard lock(mutex);
+          claude_refuse.insert(process.exe);
+        }
+        emit(event_with_text(TurnEventKind::notice,
+            "This Claude version cannot ask for permission. Requests beyond the task's rights are refused."));
+        host_channel = false;
+        continue;
+      }
+    }
+    exit.error = redact_sorted(std::move(exit.error), stream_secrets);
+    exit.stderr_tail = redact_stderr(std::move(exit.stderr_tail), stream_secrets);
+    end = parser.finish(exit);
+    auto detail = trim(end.text);
+    const auto tail = trim(exit.stderr_tail);
+    const auto last_line = tail.substr(tail.find_last_of("\r\n") + 1);
+    if (!request.session.empty() && !saw_text_or_tool && end.outcome == TurnOutcome::failed) {
+      if (claude) {
+        end.session_lost = claude_session_missing || detail.starts_with("No conversation found") ||
+                           tail.starts_with("No conversation found") ||
+                           last_line.starts_with("No conversation found");
+      } else {
+        end.session_lost = missing_codex_session(detail) || missing_codex_session(tail) ||
+                           missing_codex_session(last_line);
+      }
+    }
+    break;
+  }
   if (exit.reason == ProcessExit::Reason::idle_timeout)
     end.text = "No output for " + std::to_string(config.limits.idle_minutes) + " minutes";
   if (exit.reason == ProcessExit::Reason::total_timeout)
@@ -1663,11 +2643,15 @@ TurnEvent CliTurnRunner::Impl::run(std::uint64_t id, const TurnRequest& request,
   return redact_event(std::move(end), stream_secrets);
 }
 
-CliTurnRunner::CliTurnRunner(Config config, HostEnv host, AccountHttpGet http)
-    : impl_(std::make_unique<Impl>(std::move(config), std::move(host), std::move(http))) {}
+CliTurnRunner::CliTurnRunner(Config config, HostEnv host, AccountHttpGet http,
+                             NativeApprovalPolicy approval)
+    : impl_(std::make_unique<Impl>(std::move(config), std::move(host), std::move(http),
+                                   std::move(approval))) {}
 
 CliTurnRunner::~CliTurnRunner() {
-  for (auto& [id, turn] : impl_->turns) turn.worker.request_stop();
+  for (auto& [id, turn] : impl_->turns) {
+    turn.approvals.stop(turn.worker);
+  }
   for (auto& [provider, job] : impl_->account_jobs) job->worker.request_stop();
   impl_->turns.clear();
   impl_->account_jobs.clear();
@@ -1683,10 +2667,10 @@ void CliTurnRunner::start(std::uint64_t id, const TurnRequest& request) {
                         ? std::make_shared<LiveSteering>() : nullptr;
     auto& active = impl->turns.try_emplace(id).first->second;
     active.steering = steering;
-    active.worker = std::jthread([impl, id, request, steering](std::stop_token stop) {
+    active.worker = std::jthread([impl, id, request, steering, mailbox = &active.approvals](std::stop_token stop) {
       TurnEvent end;
       try {
-        end = impl->run(id, request, steering.get(), stop);
+        end = impl->run(id, request, steering.get(), *mailbox, stop);
       } catch (const std::exception&) {
         end = finished(TurnOutcome::failed, "Could not run the provider");
       }
@@ -1701,7 +2685,16 @@ void CliTurnRunner::start(std::uint64_t id, const TurnRequest& request) {
 }
 
 void CliTurnRunner::cancel(std::uint64_t id) {
-  if (const auto it = impl_->turns.find(id); it != impl_->turns.end()) it->second.worker.request_stop();
+  if (const auto it = impl_->turns.find(id); it != impl_->turns.end()) {
+    it->second.approvals.stop(it->second.worker);
+  }
+}
+
+bool CliTurnRunner::respond_to_approval(std::uint64_t turn, std::string_view handle,
+                                        ApprovalDecision decision) {
+  const auto it = impl_->turns.find(turn);
+  return it != impl_->turns.end() && !it->second.worker.get_stop_token().stop_requested() &&
+         it->second.approvals.submit(handle, decision);
 }
 
 SteerOffer CliTurnRunner::steer(std::uint64_t turn, std::string_view id, std::string_view text) {
@@ -1713,6 +2706,8 @@ SteerOffer CliTurnRunner::steer(std::uint64_t turn, std::string_view id, std::st
 void CliTurnRunner::refresh_account(std::string_view provider) {
   const auto* config = provider_for(impl_->config, provider);
   if (!config) return;
+  const auto meter = account_meter(*config);
+  if (meter != AccountMeter::codex_limits && meter != AccountMeter::deepseek_balance) return;
   auto& job = impl_->account_jobs[config->id];
   try {
     if (!job) {

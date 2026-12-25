@@ -635,7 +635,7 @@ TEST_CASE("P10 every object of both schemas is closed and requires all its keys"
 
 TEST_CASE("P10 the plan schema has the fields and values of section 5") {
   const json schema = parse_schema(plan_schema());
-  CHECK(keys_of(schema) == "[<reply><tasks>]");
+  CHECK(keys_of(schema) == "[<reply><tasks><user_question>]");
   const json item = schema.at("properties").at("tasks").at("items");
   CHECK(keys_of(item) ==
         "[<access><depends_on><id><instructions><paths><provider><reviews><role><title>]");
@@ -646,7 +646,7 @@ TEST_CASE("P10 the plan schema has the fields and values of section 5") {
 TEST_CASE("P10 the report schema has the fields and values of section 5") {
   const json schema = parse_schema(report_schema());
   CHECK(keys_of(schema) ==
-        "[<files_changed><findings><messages><report><status><summary><verdict>]");
+        "[<files_changed><findings><messages><report><status><summary><user_question><verdict>]");
   CHECK(enum_of(schema, "status") == "[<done><failed><waiting>]");
   CHECK(enum_of(schema, "verdict") == "[<approved><changes_requested><none>]");
   const json message = schema.at("properties").at("messages").at("items");

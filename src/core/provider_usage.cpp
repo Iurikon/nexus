@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <charconv>
 #include <limits>
 
 #include <nlohmann/json.hpp>
@@ -47,7 +48,7 @@ UsageWindow window(std::string id, std::string label, const json& bucket,
   UsageWindow out;
   out.id = std::move(id);
   out.label = std::move(label);
-  const double max = fraction ? 1.0 : 100.0;
+  const double max = fraction ? 10.0 : 1000.0;
   const auto& percent = field(bucket, fraction ? "utilization" : "usedPercent");
   if (percent.is_number()) {
     const auto value = percent.get<double>();
@@ -137,23 +138,26 @@ std::vector<UsageWindow> parse_claude_windows(std::string_view line, std::int64_
   return windows;
 }
 
-std::vector<UsageWindow> parse_codex_windows(std::string_view line, std::int64_t now) {
-  const auto root = json::parse(line, nullptr, false);
-  const auto& payload = field(root, "method") == "account/rateLimits/updated"
-                            ? field(root, "params") : field(root, "result");
-  const auto& grouped = field(payload, "rateLimitsByLimitId");
-  const auto& fallback = field(payload, "rateLimits");
-  const auto& codex = grouped.is_object() && grouped.contains("codex")
-                          ? field(grouped, "codex") : fallback;
-  if (&codex == &fallback && field(fallback, "limitId") != "codex") return {};
+namespace {
+
+const json& codex_bucket(const json& payload) {
+  const auto& grouped = field(field(payload, "rateLimitsByLimitId"), "codex");
+  const auto& flat = field(payload, "rateLimits");
+  if (grouped.is_object()) return grouped;
+  const auto& id = field(flat, "limitId");
+  static const json absent;
+  return id.is_null() || id == "codex" ? flat : absent;
+}
+
+std::vector<UsageWindow> codex_windows(const json& codex, std::int64_t now, bool& unreadable) {
   std::optional<UsageWindow> weekly, short_window;
   auto short_minutes = std::int64_t{weekly_minutes};
   for (const auto* slot : {"primary", "secondary"}) {
     const auto& bucket = field(codex, slot);
     const auto duration = positive_integer(field(bucket, "windowDurationMins"), weekly_minutes);
-    if (!duration) continue;
+    if (!duration) { unreadable |= !bucket.is_null(); continue; }
     auto value = window(std::to_string(*duration) + "m", duration_label(*duration), bucket, false, now);
-    if (value.state == MeterState::unavailable) continue;
+    if (value.state == MeterState::unavailable) { unreadable = true; continue; }
     if (*duration == weekly_minutes) {
       if (!weekly) weekly = std::move(value);
     } else if (*duration < short_minutes) {
@@ -165,6 +169,77 @@ std::vector<UsageWindow> parse_codex_windows(std::string_view line, std::int64_t
   if (short_window) windows.push_back(std::move(*short_window));
   if (weekly) windows.push_back(std::move(*weekly));
   return windows;
+}
+
+}  // namespace
+
+std::vector<UsageWindow> parse_codex_windows(std::string_view line, std::int64_t now) {
+  const auto root = json::parse(line, nullptr, false);
+  bool unreadable = false;
+  return codex_windows(codex_bucket(field(root, field(root, "method") == "account/rateLimits/updated"
+                                             ? "params" : "result")), now, unreadable);
+}
+
+CodexAccountReply parse_codex_account(std::string_view line, std::int64_t now) {
+  const auto root = json::parse(line, nullptr, false);
+  const auto& error = field(root, "error");
+  if (error.is_object()) {
+    std::string message(text(field(error, "message")));
+    for (char& ch : message) if (ch >= 'A' && ch <= 'Z') ch += 'a' - 'A';
+    if (message.find("authentication required") != message.npos)
+      return {{}, true, "Sign in to Codex with ChatGPT to see usage"};
+    if (field(error, "code") == -32601 || message.find("unknown variant") != message.npos)
+      return {{}, true, "This Codex version does not report usage"};
+    return {{}, false, "Codex could not read usage"};
+  }
+  const auto& bucket = codex_bucket(field(root, "result"));
+  bool unreadable = false;
+  auto windows = codex_windows(bucket, now, unreadable);
+  if (!windows.empty()) return {std::move(windows), !unreadable, {}};
+  if (bucket.contains("primary") && bucket["primary"].is_null() &&
+      bucket.contains("secondary") && bucket["secondary"].is_null())
+    return {{}, true, "No usage limits reported for this account"};
+  return {{}, false, "Codex sent usage in an unknown format"};
+}
+
+std::string usage_window_label(std::string_view id) {
+  if (id == "five_hour") return "5-hour limit";
+  if (id == "seven_day") return "Weekly limit";
+  if (!id.ends_with('m')) return {};
+  id.remove_suffix(1);
+  if (id.empty() || id.front() == '0') return {};
+  int duration = 0;
+  const auto [end, error] = std::from_chars(id.data(), id.data() + id.size(), duration);
+  if (error != std::errc{} || end != id.data() + id.size() || duration < 1 ||
+      duration > weekly_minutes) return {};
+  return duration_label(duration);
+}
+
+bool is_weekly_window(std::string_view id) { return id == "seven_day" || id == "10080m"; }
+
+bool usage_stale(const UsageWindow& window, std::int64_t now) {
+  return window.state == MeterState::stale || window.observed_ms < now - usage_fresh_ms ||
+         (window.resets_ms && *window.resets_ms <= now);
+}
+
+bool supersedes(const UsageWindow& incoming, const std::optional<UsageWindow>& prior) {
+  if (!prior) return true;
+  if (incoming.observed_ms < prior->observed_ms) return false;
+  return incoming.used_percent || !prior->used_percent || incoming.id != prior->id ||
+         !incoming.resets_ms || !prior->resets_ms ||
+         std::abs(*incoming.resets_ms - *prior->resets_ms) > 60'000;
+}
+
+bool merge_partial(std::optional<UsageWindow>& known, UsageWindow incoming) {
+  if (!supersedes(incoming, known)) return true;
+  bool matched = true;
+  if (known && known->id == incoming.id && known->resets_ms && !incoming.resets_ms) {
+    matched = *known->resets_ms > incoming.observed_ms && known->used_percent &&
+              incoming.used_percent && *incoming.used_percent >= *known->used_percent;
+    if (matched) incoming.resets_ms = known->resets_ms;
+  }
+  known = std::move(incoming);
+  return matched;
 }
 
 std::optional<AccountTelemetry> parse_deepseek_balance(std::string_view body, std::int64_t now) {

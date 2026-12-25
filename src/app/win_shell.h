@@ -12,6 +12,9 @@ namespace nexus::app {
 std::filesystem::path program_folder();
 void style_title_bar(void* window);                 // dark, in the colours of the theme
 
+void open_link(const std::string& url);              // in the user's browser; check it first
+void ask_attention(void* window);                   // flashes the taskbar button unless in front
+
 // The system's folder dialog on its own thread, so that the app goes on drawing and
 // Session::update keeps running while it is open.
 class FolderDialog {

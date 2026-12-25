@@ -37,12 +37,33 @@ struct Message {
   std::string steering_id;
 };
 
+enum class PromptKind { command, file_change, question, read };
+enum class PromptAction { approve_once, deny, answer };
+enum class PromptState {
+  pending, submitted, approved, denied, answered, timed_out, cancelled, withdrawn,
+  uncertain, interrupted
+};
+
+struct UserPrompt {
+  std::string id, agent, provider, text, cwd;
+  std::uint64_t turn = 0;
+  PromptKind kind = PromptKind::question;
+  PromptState state = PromptState::pending;
+  std::int64_t deadline_ms = 0;
+};
+
+struct ModelInfo {
+  std::string model, effort;
+  bool model_reported = false, effort_reported = false;
+};
+
 enum class EventKind {
   run_started, run_status, plan_ready, task_status, turn_started, turn_finished,
   session, text, tool_started, tool_finished, message_sent, message_delivered,
   message_dropped, usage, notice, run_finished,
   steering_queued, steering_delivered, steering_acknowledged, steering_dropped,
-  steering_uncertain, steering_unacknowledged, agent_report, text_delta, tokens
+  steering_uncertain, steering_unacknowledged, agent_report, text_delta, tokens,
+  prompt_opened, prompt_changed, model
 };
 
 enum class SteeringState { queued, delivered, acknowledged, dropped, uncertain, unacknowledged };
@@ -73,6 +94,10 @@ struct Event {
   std::uint64_t turn = 0;
   std::optional<TokenSnapshot> tokens;
   std::optional<Report> report;
+  std::optional<UserPrompt> prompt;
+  std::optional<ModelInfo> model;
+  std::string parent;
+  std::map<std::string, ModelInfo> models;
 };
 
 std::string to_line(const Event&);                       // one JSON object, no newline
@@ -99,11 +124,13 @@ struct AgentState {
   bool turn_active = false;
   int turns = 0;
   std::string activity;                    // what it is doing now, "" if nothing
+  std::optional<std::string> activity_before_permission;
   std::string summary;                     // text of its last task_status
   Usage usage;
   std::vector<TranscriptEntry> transcript;
   std::vector<AgentReport> reports;
   std::map<std::uint64_t, TokenSnapshot> turn_tokens;
+  std::map<std::uint64_t, ModelInfo> turn_models;
   std::map<std::uint64_t, std::string> turn_providers;
   std::map<std::uint64_t, Usage> turn_legacy_usage;
   std::set<std::uint64_t> provisional_input_turns, provisional_output_turns;
@@ -130,7 +157,11 @@ struct RunState {
   Usage usage;                             // sum over agents
 
   std::vector<SteeringEntry> steering;
+  std::vector<UserPrompt> prompts;
   bool live = false, viewing_history = false;
+
+  std::string id, parent;
+  std::map<std::string, ModelInfo> configured_models;
 
   const AgentState* agent(std::string_view id) const;   // nullptr if unknown
 };
@@ -139,6 +170,9 @@ struct TokenTotals {
   std::optional<std::int64_t> input_tokens, output_tokens;
   bool input_partial = false, output_partial = false, awaiting = false;
 };
+
+std::optional<ModelInfo> current_model(const AgentState&);
+std::optional<ModelInfo> current_model(const RunState&, const AgentState&);
 
 TokenTotals token_totals(const AgentState&, std::string_view provider = {});
 TokenTotals token_totals(const RunState&, std::string_view provider = {});

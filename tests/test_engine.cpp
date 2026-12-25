@@ -26,6 +26,8 @@
 
 #include <nexus/engine.h>
 
+#include "nexus_spec_constants.h"
+
 using namespace nexus;
 using nlohmann::json;
 
@@ -142,6 +144,40 @@ Steps ends(TurnOutcome outcome, const std::string& reason) {
 
 Steps hangs() { return {step(0, TurnEventKind::text, "", "Still working")}; }
 
+std::string plan_asking(const std::string& question) {
+  return json{{"reply", ""},
+              {"tasks", json::array()},
+              {"user_question", question},
+              {"steering", json::array()}}
+      .dump();
+}
+
+std::string report_asking(const std::string& question, const json& changes = json::object()) {
+  json r = {{"status", "waiting"},
+            {"summary", "Waiting for you"},
+            {"report", ""},
+            {"files_changed", json::array()},
+            {"messages", json::array()},
+            {"verdict", "none"},
+            {"findings", json::array()},
+            {"user_question", question}};
+  r.update(changes);
+  return r.dump();
+}
+
+Steps opens_approval(const std::string& handle, const std::string& command,
+                     std::int64_t deadline_ms) {
+  ScriptStep open = step(0, TurnEventKind::approval_opened);
+  open.event.ref = handle;
+  UserPrompt prompt;
+  prompt.kind = PromptKind::command;
+  prompt.text = command;
+  prompt.cwd = "C:/work";
+  prompt.deadline_ms = deadline_ms;
+  open.event.prompt = std::move(prompt);
+  return {open};  // no finished: the provider still waits
+}
+
 // --- between the engine and the runner --------------------------------------------------
 
 struct Call {
@@ -171,6 +207,12 @@ class Spy final : public TurnRunner {
     cancelled.insert(id);
     runner_.cancel(id);
   }
+  bool respond_to_approval(std::uint64_t turn, std::string_view handle,
+                           ApprovalDecision decision) override {
+    approvals.push_back({turn, std::string(handle), decision});
+    return approval_accepts;
+  }
+
   std::vector<TurnEvent> poll() override {
     std::vector<TurnEvent> out = std::exchange(held_, {});
     for (TurnEvent& event : runner_.poll()) out.push_back(std::move(event));
@@ -190,7 +232,14 @@ class Spy final : public TurnRunner {
     return out;
   }
 
+  struct ApprovalCall {
+    std::uint64_t turn = 0;
+    std::string handle;
+    ApprovalDecision decision = ApprovalDecision::deny;
+  };
   std::vector<Call> calls;
+  std::vector<ApprovalCall> approvals;
+  bool approval_accepts = true;
   std::set<std::uint64_t> cancelled;
   std::set<std::pair<std::string, std::string>> together;  // agents with turns at the same time
   int max_active = 0;
@@ -290,6 +339,7 @@ struct Rig {
   std::map<std::string, std::string> sessions;   // agent -> the session its last turn had
   std::map<std::string, std::string> last_used;  // agent -> the provider its last turn had
   Spy spy;
+  std::function<std::string(std::string_view)> redact;
   std::unique_ptr<Engine> engine;
   std::vector<Event> events;
   RunState state;
@@ -310,6 +360,9 @@ struct Rig {
     deps.runner = &spy;
     deps.now_ms = [this] { return now; };
     deps.role_text = [](std::string_view role) { return "ROLETEXT<" + std::string(role) + ">"; };
+    deps.redact = [this](std::string_view text) {
+      return redact ? redact(text) : std::string(text);
+    };
     engine = std::make_unique<Engine>(std::move(deps));
   }
   Rig(const Rig&) = delete;
@@ -442,7 +495,8 @@ struct Rig {
     CAPTURE(r.agent);
     CAPTURE(purpose);
     const bool first = r.purpose == P::plan || r.purpose == P::work;
-    if (r.purpose == P::work) CHECK(r.session == "");
+    if (r.purpose == P::work && !has(r.prompt, "[Nexus user answer]"))
+      CHECK(r.session == "");
     // Only the lead moves after its first turn, and then it has a new session.
     const bool moved = r.agent == "lead" && last_used[r.agent] != r.provider;
     if (!first && moved) CHECK(r.session == "");
@@ -1712,4 +1766,746 @@ TEST_CASE("N17a: long texts are cut before they become events") {
                 "a message body in an event is cut");
   REQUIRE(rig.turns("t2").size() == 1);
   CHECK_MESSAGE(has(rig.turns("t2")[0]->prompt, body), "the prompt has the whole message");
+}
+
+// ---- desktop user prompts (t1 design, Q1 to Q8) ---------------------------------------
+
+TEST_CASE("Q1 a lead plan or summary question waits for an answer and continues once") {
+  SUBCASE("lead plan") {
+    Rig rig;
+    rig.on("lead", P::plan, ok(plan_asking("Which branch?")));
+    rig.on("lead", P::plan, ok(plan({task("t1")})));
+    rig.on("t1", P::work, ok(report()));
+    REQUIRE(rig.start());
+    REQUIRE(rig.run_until([&] { return !rig.state.prompts.empty(); }));
+    CHECK(rig.count(EventKind::plan_ready) == 0);
+    CHECK(rig.turns("lead", P::plan).size() == 1);
+    REQUIRE(rig.state.prompts.size() == 1);
+    const UserPrompt prompt = rig.state.prompts[0];
+    CHECK(prompt.kind == PromptKind::question);
+    CHECK(prompt.state == PromptState::pending);
+    CHECK(prompt.agent == "lead");
+    CHECK(prompt.provider == "claude");
+    CHECK(prompt.text == "Which branch?");
+    CHECK(prompt.cwd.empty());
+    CHECK(prompt.turn == rig.spy.calls[0].id);
+    CHECK(prompt.id.ends_with("-1-p1"));
+    CHECK(prompt.deadline_ms == rig.now + 300000);
+
+    std::string error = "stale";
+    CHECK(rig.engine->respond_to_prompt(prompt.id, PromptAction::answer, "main", error));
+    CHECK(error.empty());
+    REQUIRE(rig.run_until([&] { return rig.turns("lead", P::plan).size() == 2; }));
+    const TurnRequest& cont = *rig.turns("lead", P::plan)[1];
+    CHECK(cont.provider == "claude");
+    CHECK(cont.session == "session-of-lead-claude");
+    CHECK(cont.access == Access::read);
+    CHECK(has(cont.prompt, "\n\n[Nexus user answer]\n{\"id\":\"" + prompt.id +
+                               "\",\"answer\":\"main\"}"));
+    const json plan_schema = json::parse(rig.turns("lead", P::plan)[0]->schema, nullptr, false);
+    REQUIRE(plan_schema.is_object());
+    CHECK(plan_schema["properties"].contains("user_question"));
+    CHECK(plan_schema["properties"].contains("steering"));
+    bool required = false;
+    for (const json& name : plan_schema.value("required", json::array()))
+      if (name == "user_question") required = true;
+    CHECK(required);
+
+    REQUIRE(rig.finish());
+    CHECK(rig.count(EventKind::plan_ready) == 1);
+    CHECK(rig.order() == "lead:plan lead:plan t1:work lead:summary");
+    CHECK(rig.state.prompts[0].state == PromptState::answered);
+    CHECK(rig.state.status == RunStatus::done);
+
+    const json report_schema_used = json::parse(rig.turns("t1", P::work)[0]->schema, nullptr, false);
+    REQUIRE(report_schema_used.is_object());
+    CHECK(report_schema_used["properties"].contains("user_question"));
+  }
+
+  SUBCASE("lead summary") {
+    Rig rig;
+    rig.on_plan({task("t1")});
+    rig.on("t1", P::work, ok(report()));
+    rig.on("lead", P::summary, ok(report_asking("Ship it?")));
+    rig.on("lead", P::summary, ok(report({{"report", "Shipped."}})));
+    REQUIRE(rig.start());
+    REQUIRE(rig.run_until([&] { return !rig.state.prompts.empty(); }));
+    CHECK_FALSE(rig.finished());
+    CHECK(rig.count(EventKind::run_finished) == 0);
+    REQUIRE(rig.state.prompts.size() == 1);
+    const UserPrompt prompt = rig.state.prompts[0];
+    CHECK(prompt.kind == PromptKind::question);
+    CHECK(prompt.agent == "lead");
+    CHECK(prompt.provider == "claude");
+    CHECK(prompt.text == "Ship it?");
+
+    std::string error;
+    CHECK(rig.engine->respond_to_prompt(prompt.id, PromptAction::answer, "yes", error));
+    CHECK(error.empty());
+    REQUIRE(rig.finish());
+    CHECK(rig.order() == "lead:plan t1:work lead:summary lead:summary");
+    const TurnRequest& cont = *rig.turns("lead", P::summary)[1];
+    CHECK(has(cont.prompt, "\n\n[Nexus user answer]\n{\"id\":\"" + prompt.id +
+                               "\",\"answer\":\"yes\"}"));
+    CHECK(rig.count(EventKind::run_finished) == 1);
+    CHECK(rig.state.status == RunStatus::done);
+  }
+}
+
+TEST_CASE("Q2 waiting workers on Codex, Claude and DeepSeek each receive their own answer once") {
+  Rig rig;
+  rig.on_plan({
+      task("t1", {{"provider", "codex"}, {"access", "write"}, {"paths", list({"src"})}}),
+      task("t2", {{"provider", "claude"}, {"access", "write"}, {"paths", list({"docs"})}}),
+      task("t3", {{"provider", "deepseek"}}),
+      task("t4", {{"provider", "claude"}, {"access", "write"}, {"paths", list({"src"})}}),
+      task("t5", {{"provider", "claude"}})});
+  rig.on("t1", P::work, ok(report_asking("Use the cache?"), 60));
+  rig.on("t1", P::work, ok(report(), 100));
+  rig.on("t2", P::work, ok(report_asking("Use the cache?"), 80));
+  rig.on("t2", P::work, ok(report(), 100));
+  rig.on("t3", P::work, ok(report_asking("Use the cache?"), 100));
+  rig.on("t3", P::work, ok(report(), 100));
+  rig.on("t4", P::work, ok(report(), 100));
+  rig.on("t5", P::work, ok(report(), 400));
+
+  REQUIRE(rig.start());
+  REQUIRE(rig.run_until([&] {
+    return rig.state.prompts.size() == 3 && !rig.turns("t5").empty();
+  }));
+  CHECK(rig.turns("t4").empty());  // t1 keeps its writer reservation while waiting
+  REQUIRE(rig.turns("t5").size() == 1);  // another task runs while the prompts wait
+
+  std::map<std::string, std::string> ids;
+  for (const UserPrompt& prompt : rig.state.prompts) {
+    CHECK(prompt.kind == PromptKind::question);
+    CHECK(prompt.state == PromptState::pending);
+    ids[prompt.agent] = prompt.id;
+  }
+  REQUIRE(ids.size() == 3);
+  REQUIRE(ids.count("t1") == 1);
+  REQUIRE(ids.count("t2") == 1);
+  REQUIRE(ids.count("t3") == 1);
+
+  // Reply in reverse order with distinct answers.
+  std::string error;
+  CHECK(rig.engine->respond_to_prompt(ids["t3"], PromptAction::answer, "maybe-deepseek", error));
+  CHECK(error.empty());
+  error.clear();
+  CHECK(rig.engine->respond_to_prompt(ids["t2"], PromptAction::answer, "no-claude", error));
+  CHECK(error.empty());
+  error.clear();
+  CHECK(rig.engine->respond_to_prompt(ids["t1"], PromptAction::answer, "yes-codex", error));
+  CHECK(error.empty());
+  REQUIRE(rig.finish());
+
+  struct Expected {
+    const char* agent;
+    const char* provider;
+    const char* session;
+    Access access;
+    const char* answer;
+  };
+  const Expected expected[] = {
+      {"t1", "codex", "session-of-t1-codex", Access::write, "yes-codex"},
+      {"t2", "claude", "session-of-t2-claude", Access::write, "no-claude"},
+      {"t3", "deepseek", "session-of-t3-deepseek", Access::read, "maybe-deepseek"},
+  };
+  for (const Expected& want : expected) {
+    CAPTURE(want.agent);
+    REQUIRE(rig.turns(want.agent).size() == 2);
+    const TurnRequest& cont = *rig.turns(want.agent)[1];
+    CHECK(cont.purpose == P::work);
+    CHECK(cont.provider == want.provider);
+    CHECK(cont.session == want.session);
+    CHECK(cont.access == want.access);
+    const std::string envelope = "\n\n[Nexus user answer]\n{\"id\":\"" + ids[want.agent] +
+                                 "\",\"answer\":\"" + want.answer + "\"}";
+    const std::size_t at = cont.prompt.find(envelope);
+    REQUIRE(at != std::string::npos);
+    CHECK(cont.prompt.find(envelope, at + 1) == std::string::npos);
+    for (const Expected& other : expected) {
+      if (std::string_view(other.agent) == want.agent) continue;
+      CHECK_FALSE(has(cont.prompt, other.answer));
+    }
+  }
+  for (const UserPrompt& prompt : rig.state.prompts)
+    CHECK(prompt.state == PromptState::answered);
+  CHECK(rig.state.messages.empty());
+  CHECK(rig.state.steering.empty());
+  REQUIRE(rig.turns("t4").size() == 1);
+  CHECK(rig.place(EventKind::turn_started, "t4", "work") >
+        rig.place(EventKind::turn_finished, "t1", "work", 1));
+  CHECK(rig.state.status == RunStatus::done);
+}
+
+TEST_CASE("Q3 prompt responses validate answers and actions and keep the prompt pending") {
+  SUBCASE("invalid answers leave a question pending, and a trimmed answer continues") {
+    Rig rig;
+    rig.on("lead", P::plan, ok(plan_asking("Which branch?")));
+    rig.on("lead", P::plan, ok(plan_reply("main branch is used")));
+    REQUIRE(rig.start());
+    REQUIRE(rig.run_until([&] { return !rig.state.prompts.empty(); }));
+    REQUIRE(rig.state.prompts.size() == 1);
+    const std::string id = rig.state.prompts[0].id;
+    std::string error;
+    CHECK_FALSE(rig.engine->respond_to_prompt(id, PromptAction::answer, "", error));
+    CHECK(error == "Answer is empty");
+    error.clear();
+    CHECK_FALSE(rig.engine->respond_to_prompt(id, PromptAction::answer, "   ", error));
+    CHECK(error == "Answer is empty");
+    error.clear();
+    CHECK_FALSE(rig.engine->respond_to_prompt(id, PromptAction::answer, std::string(4097, 'a'),
+                                             error));
+    CHECK(error == "Answer is too long");
+    error.clear();
+    CHECK_FALSE(rig.engine->respond_to_prompt(id, PromptAction::answer,
+                                             std::string(1, '\xFF'), error));
+    CHECK(error == "Answer is invalid");
+    error.clear();
+    CHECK_FALSE(rig.engine->respond_to_prompt(id, PromptAction::answer, std::string("a\0b", 3),
+                                             error));
+    CHECK(error == "Answer is invalid");
+    CHECK(rig.state.prompts[0].state == PromptState::pending);
+
+    error = "stale";
+    CHECK(rig.engine->respond_to_prompt(id, PromptAction::answer, "  main branch  ", error));
+    CHECK(error.empty());
+    error.clear();
+    CHECK_FALSE(rig.engine->respond_to_prompt(id, PromptAction::answer, "again", error));
+    CHECK(error == "Prompt is no longer pending");
+    REQUIRE(rig.run_until([&] { return rig.turns("lead", P::plan).size() == 2; }));
+    CHECK(has(rig.turns("lead", P::plan)[1]->prompt,
+              "\n\n[Nexus user answer]\n{\"id\":\"" + id +
+                  "\",\"answer\":\"main branch\"}"));
+    REQUIRE(rig.finish());
+  }
+
+  SUBCASE("approval actions reject answers, mismatch and report a gone provider request") {
+    Rig rig;
+    rig.on_plan({task("t1")});
+    rig.on("t1", P::work, opens_approval("h1", "echo test", rig.now + 120000));
+    REQUIRE(rig.start());
+    REQUIRE(rig.run_until([&] { return !rig.state.prompts.empty(); }));
+    REQUIRE(rig.state.prompts.size() == 1);
+    const UserPrompt prompt = rig.state.prompts[0];
+    CHECK(prompt.kind == PromptKind::command);
+    CHECK(prompt.text == "echo test");
+    CHECK(prompt.cwd == "C:/work");
+    CHECK(prompt.agent == "t1");
+    std::string error;
+    CHECK_FALSE(rig.engine->respond_to_prompt(prompt.id, PromptAction::answer, "yes", error));
+    CHECK(error == "Action does not match prompt");
+    error.clear();
+    CHECK_FALSE(rig.engine->respond_to_prompt(prompt.id, PromptAction::approve_once, "yes", error));
+    CHECK(error == "Unexpected answer");
+    error.clear();
+    CHECK_FALSE(rig.engine->respond_to_prompt(prompt.id, PromptAction::approve_once, "   ",
+                                             error));
+    CHECK(error == "Unexpected answer");
+    CHECK(rig.state.prompts[0].state == PromptState::pending);
+    CHECK(rig.spy.approvals.empty());
+
+    error = "stale";
+    CHECK(rig.engine->respond_to_prompt(prompt.id, PromptAction::approve_once, "", error));
+    CHECK(error.empty());
+    REQUIRE(rig.spy.approvals.size() == 1);
+    CHECK(rig.spy.approvals[0].turn == prompt.turn);
+    CHECK(rig.spy.approvals[0].handle == "h1");
+    CHECK(rig.spy.approvals[0].decision == ApprovalDecision::approve_once);
+    error.clear();
+    CHECK_FALSE(rig.engine->respond_to_prompt(prompt.id, PromptAction::deny, "", error));
+    CHECK(error == "Prompt is no longer pending");
+    rig.engine->cancel();
+    rig.tick();
+  }
+
+  SUBCASE("two concurrent approvals with the same handle approve only the older turn") {
+    Rig rig;
+    rig.on_plan({task("t1"), task("t2")});
+    rig.on("t1", P::work, opens_approval("h1", "echo one", rig.now + 120000));
+    rig.on("t2", P::work, opens_approval("h1", "echo two", rig.now + 120000));
+    REQUIRE(rig.start());
+    REQUIRE(rig.run_until([&] { return rig.state.prompts.size() == 2; }));
+    REQUIRE(rig.state.prompts.size() == 2);
+    const UserPrompt older = rig.state.prompts[0];
+    const UserPrompt newer = rig.state.prompts[1];
+    CHECK(older.id != newer.id);
+    CHECK(older.turn != newer.turn);
+    CHECK(older.agent != newer.agent);
+    CHECK(older.text != newer.text);
+    std::string error;
+    CHECK(rig.engine->respond_to_prompt(older.id, PromptAction::approve_once, "", error));
+    CHECK(error.empty());
+    REQUIRE(rig.spy.approvals.size() == 1);
+    CHECK(rig.spy.approvals[0].turn == older.turn);
+    CHECK(rig.spy.approvals[0].turn != newer.turn);
+    CHECK(rig.spy.approvals[0].handle == "h1");
+    CHECK(rig.spy.approvals[0].decision == ApprovalDecision::approve_once);
+    rig.tick();
+    const UserPrompt* older_now = nullptr;
+    const UserPrompt* newer_now = nullptr;
+    for (const UserPrompt& prompt : rig.state.prompts) {
+      if (prompt.id == older.id) older_now = &prompt;
+      if (prompt.id == newer.id) newer_now = &prompt;
+    }
+    REQUIRE(older_now != nullptr);
+    REQUIRE(newer_now != nullptr);
+    CHECK(older_now->state == PromptState::submitted);
+    CHECK(newer_now->state == PromptState::pending);
+    rig.engine->cancel();
+    rig.tick();
+  }
+
+  SUBCASE("a provider handle that is gone reports Provider request is no longer pending") {
+    Rig rig;
+    rig.spy.approval_accepts = false;
+    rig.on_plan({task("t1")});
+    rig.on("t1", P::work, opens_approval("gone", "echo test", rig.now + 120000));
+    REQUIRE(rig.start());
+    REQUIRE(rig.run_until([&] { return !rig.state.prompts.empty(); }));
+    std::string error;
+    CHECK_FALSE(rig.engine->respond_to_prompt(rig.state.prompts[0].id,
+                                             PromptAction::approve_once, "", error));
+    CHECK(error == "Provider request is no longer pending");
+    CHECK(rig.state.prompts[0].state == PromptState::pending);
+    rig.engine->cancel();
+    rig.tick();
+  }
+
+  SUBCASE("without an active run a response says No active run") {
+    Rig rig;
+    std::string error;
+    CHECK_FALSE(rig.engine->respond_to_prompt("missing", PromptAction::approve_once, "", error));
+    CHECK(error == "No active run");
+  }
+}
+
+TEST_CASE("Q4 user_question combinations get one repair and older payloads follow the normal path") {
+  SUBCASE("a plan that asks and includes tasks") {
+    Rig rig;
+    rig.on("lead", P::plan,
+           ok(json{{"reply", ""},
+                   {"tasks", list({task("t1")})},
+                   {"user_question", "Which branch?"},
+                   {"steering", json::array()}}
+                  .dump()));
+    rig.on("lead", P::repair, ok(plan({task("t1")})));
+    rig.on("t1", P::work, ok(report()));
+    REQUIRE(rig.run());
+    REQUIRE(rig.order() == "lead:plan lead:repair t1:work lead:summary");
+    CHECK(has(rig.turns("lead", P::repair)[0]->prompt, "invalid user_question combination"));
+    CHECK(rig.count(EventKind::plan_ready) == 1);
+  }
+
+  SUBCASE("a waiting report that mixes a peer and a user question") {
+    Rig rig;
+    rig.on_plan({task("t1")});
+    rig.on("t1", P::work,
+           ok(report_asking("Ask the user?",
+                            {{"messages", list({message("lead", "question", "Ask the lead?")})}})));
+    rig.on("t1", P::repair, ok(report()));
+    REQUIRE(rig.run());
+    REQUIRE(rig.order() == "lead:plan t1:work t1:repair lead:summary");
+    CHECK(has(rig.turns("t1", P::repair)[0]->prompt, "invalid user_question combination"));
+    CHECK(rig.status("t1") == TaskStatus::done);
+  }
+
+  SUBCASE("an array user_question is invalid") {
+    Rig rig;
+    rig.on("lead", P::plan,
+           ok(json{{"reply", ""},
+                   {"tasks", json::array()},
+                   {"user_question", list({json("a")})},
+                   {"steering", json::array()}}
+                  .dump()));
+    rig.on("lead", P::repair, ok(plan({task("t1")})));
+    rig.on("t1", P::work, ok(report()));
+    REQUIRE(rig.run());
+    REQUIRE(rig.order() == "lead:plan lead:repair t1:work lead:summary");
+    const std::string prompt = rig.turns("lead", P::repair)[0]->prompt;
+    CHECK(has(prompt, "invalid user_question"));
+    CHECK_FALSE(has(prompt, "invalid user_question combination"));
+  }
+
+  SUBCASE("an older report without the field follows the normal path") {
+    Rig rig;
+    rig.on_plan({task("t1")});
+    rig.on("t1", P::work, ok(report()));
+    REQUIRE(rig.run());
+    CHECK(rig.order() == "lead:plan t1:work lead:summary");
+    CHECK(rig.status("t1") == TaskStatus::done);
+    CHECK(rig.state.prompts.empty());
+  }
+}
+
+TEST_CASE("Q5 reviewer blockers take precedence over a user question and fix clarifications resume the fix") {
+  SUBCASE("a reviewer blocker wins over its user question") {
+    Rig rig;
+    rig.on_plan({writer("t1", {"src"}), reviewer("r1", {"t1"})});
+    rig.on("t1", P::work, ok(report()));
+    rig.on("r1", P::work,
+           ok(report_asking("Should I?",
+                            {{"verdict", "changes_requested"},
+                             {"findings", list({finding("t1", "blocker", "The total is wrong.")})}})));
+    rig.on("t1", P::fix, ok(report({{"report", "Fixed."}})));
+    rig.on("r1", P::review, ok(approves()));
+    REQUIRE(rig.run());
+    REQUIRE(rig.order() == "lead:plan t1:work r1:work t1:fix r1:review lead:summary");
+    CHECK(rig.state.prompts.empty());
+    CHECK(rig.count(EventKind::prompt_opened) == 0);
+    CHECK(has(rig.turns("t1", P::fix)[0]->prompt, "The total is wrong."));
+    CHECK(rig.status("t1") == TaskStatus::done);
+    CHECK(rig.state.status == RunStatus::done);
+  }
+
+  SUBCASE("a clarification asked during a fix resumes that fix once without a second blocker") {
+    Rig rig;
+    rig.on_plan({writer("t1", {"src"}), reviewer("r1", {"t1"})});
+    rig.on("t1", P::work, ok(report()));
+    rig.on("r1", P::work, ok(rejects({finding("t1", "blocker", "The total is wrong.")})));
+    rig.on("t1", P::fix, ok(report_asking("Which total?")));
+    rig.on("t1", P::fix, ok(report({{"report", "Fixed after the answer."}})));
+    rig.on("r1", P::review, ok(approves()));
+    REQUIRE(rig.start());
+    REQUIRE(rig.run_until([&] { return !rig.state.prompts.empty(); }));
+    REQUIRE(rig.state.prompts.size() == 1);
+    const UserPrompt prompt = rig.state.prompts[0];
+    CHECK(prompt.agent == "t1");
+    CHECK(prompt.kind == PromptKind::question);
+    std::string error;
+    CHECK(rig.engine->respond_to_prompt(prompt.id, PromptAction::answer, "all of it", error));
+    CHECK(error.empty());
+    REQUIRE(rig.finish());
+    REQUIRE(rig.order() == "lead:plan t1:work r1:work t1:fix t1:fix r1:review lead:summary");
+    REQUIRE(rig.turns("t1", P::fix).size() == 2);
+    const TurnRequest& cont = *rig.turns("t1", P::fix)[1];
+    CHECK(cont.purpose == P::fix);
+    CHECK(cont.provider == "claude");
+    CHECK(cont.access == Access::write);
+    CHECK(has(cont.prompt, "\n\n[Nexus user answer]\n{\"id\":\"" + prompt.id +
+                               "\",\"answer\":\"all of it\"}"));
+    CHECK(rig.status("t1") == TaskStatus::done);
+    CHECK(rig.state.status == RunStatus::done);
+  }
+}
+
+TEST_CASE("Q6 user questions time out, respect the question limit and cancel cleanly") {
+  SUBCASE("at 300000 ms the question times out, fails the task and rejects a late answer") {
+    Rig rig;
+    rig.on_plan({task("t1")});
+    rig.on("t1", P::work, ok(report_asking("Use the cache?")));
+    rig.on("t1", P::work, ok(report()));
+    rig.on("lead", P::summary, ok(report()));
+    REQUIRE(rig.start());
+    REQUIRE(rig.run_until([&] { return !rig.state.prompts.empty(); }));
+    const UserPrompt prompt = rig.state.prompts[0];
+    CHECK(prompt.state == PromptState::pending);
+    rig.now = prompt.deadline_ms - 10;
+    rig.tick();  // now_ms == opened_ms + 300000
+    CHECK(rig.state.prompts[0].state == PromptState::timed_out);
+    std::string error;
+    CHECK_FALSE(rig.engine->respond_to_prompt(prompt.id, PromptAction::answer, "yes", error));
+    CHECK(error == "Prompt is no longer pending");
+    REQUIRE(rig.finish());
+    CHECK(rig.status("t1") == TaskStatus::failed);
+    CHECK(rig.summary("t1") == "User answer timed out");
+    CHECK(rig.turns("t1").size() == 1);
+    CHECK(rig.state.status == RunStatus::failed);
+  }
+
+  SUBCASE("max_questions 0 opens no card and fails with Question limit reached") {
+    Rig rig;
+    rig.limits.max_questions = 0;
+    rig.on_plan({task("t1")});
+    rig.on("t1", P::work, ok(report_asking("Use the cache?")));
+    rig.on("t1", P::work, ok(report()));
+    REQUIRE(rig.run());
+    CHECK(rig.count(EventKind::prompt_opened) == 0);
+    CHECK(rig.state.prompts.empty());
+    CHECK(rig.status("t1") == TaskStatus::failed);
+    CHECK(rig.summary("t1") == "Question limit reached");
+    CHECK(rig.turns("t1").size() == 1);
+    CHECK(rig.state.status == RunStatus::failed);
+  }
+
+  SUBCASE("max_questions 0 on a lead plan fails the run without a card") {
+    Rig rig;
+    rig.limits.max_questions = 0;
+    rig.on("lead", P::plan, ok(plan_asking("Which branch?")));
+    REQUIRE(rig.start());
+    REQUIRE(rig.run_until([&] { return rig.finished(); }));
+    CHECK(rig.count(EventKind::prompt_opened) == 0);
+    CHECK(rig.state.prompts.empty());
+    CHECK(rig.status("lead") == TaskStatus::failed);
+    CHECK(rig.state.status == RunStatus::failed);
+  }
+
+  SUBCASE("cancel while questions wait schedules no follow-up provider turn") {
+    Rig rig;
+    rig.on_plan({task("t1")});
+    rig.on("t1", P::work, ok(report_asking("Use the cache?")));
+    rig.on("t1", P::work, ok(report()));
+    REQUIRE(rig.start());
+    REQUIRE(rig.run_until([&] { return !rig.state.prompts.empty(); }));
+    const std::size_t before = rig.turns("t1").size();
+    rig.engine->cancel();
+    REQUIRE(rig.finish());
+    CHECK(rig.state.prompts[0].state == PromptState::cancelled);
+    CHECK(rig.turns("t1").size() == before);
+    CHECK(rig.state.status == RunStatus::cancelled);
+  }
+}
+
+TEST_CASE("Q7 ordinary steering stays queued while the lead waits for a user answer") {
+  Rig rig;
+  rig.on("lead", P::plan, ok(plan_asking("Which branch?")));
+  rig.on("lead", P::plan, ok(plan_reply("main branch is used")));
+  REQUIRE(rig.start());
+  REQUIRE(rig.run_until([&] { return !rig.state.prompts.empty(); }));
+  const UserPrompt prompt = rig.state.prompts[0];
+  std::string steer_id, error;
+  CHECK(rig.engine->steer("Use tabs", steer_id, error));
+  CHECK(error.empty());
+  REQUIRE_FALSE(steer_id.empty());
+  rig.tick();
+  REQUIRE(rig.state.steering.size() == 1);
+  CHECK(rig.state.steering[0].id == steer_id);
+  CHECK(rig.state.steering[0].state == SteeringState::queued);
+  CHECK(rig.state.prompts.size() == 1);
+  CHECK(rig.state.prompts[0].state == PromptState::pending);
+
+  error.clear();
+  CHECK(rig.engine->respond_to_prompt(prompt.id, PromptAction::answer, "main", error));
+  CHECK(error.empty());
+  REQUIRE(rig.run_until([&] { return rig.turns("lead", P::plan).size() == 2; }));
+  const TurnRequest& cont = *rig.turns("lead", P::plan)[1];
+  CHECK(has(cont.prompt, "\n\n[Nexus user answer]\n{\"id\":\"" + prompt.id +
+                             "\",\"answer\":\"main\"}"));
+  CHECK(has(cont.prompt, "[Nexus steering " + steer_id + "]\nUse tabs"));
+  REQUIRE(rig.finish());
+  CHECK(rig.state.messages.empty());
+  CHECK(rig.state.status == RunStatus::done);
+}
+
+TEST_CASE("Q8 configured keys are redacted before display and input and a lost asker does not move the answer") {
+  const std::string secret = "staging-key-0123456789";
+  SUBCASE("a key in the question and the answer is redacted and never logged") {
+    Rig rig;
+    rig.redact = [&](std::string_view text) {
+      std::string out(text);
+      for (std::size_t at; (at = out.find(secret)) != std::string::npos;)
+        out.replace(at, secret.size(), "[redacted]");
+      return out;
+    };
+    rig.on("lead", P::plan, ok(plan_asking("Use " + secret + " for staging?")));
+    rig.on("lead", P::plan, ok(plan_reply("Done")));
+    REQUIRE(rig.start());
+    REQUIRE(rig.run_until([&] { return !rig.state.prompts.empty(); }));
+    const UserPrompt prompt = rig.state.prompts[0];
+    CHECK(prompt.text == "Use [redacted] for staging?");
+    CHECK_FALSE(has(prompt.text, secret));
+    for (const Event& event : rig.events) {
+      const std::string line = to_line(event);
+      CHECK_FALSE(has(line, secret));
+      CHECK_FALSE(has(line, "for staging?"));
+    }
+    std::string error;
+    CHECK(rig.engine->respond_to_prompt(prompt.id, PromptAction::answer,
+                                        "Yes " + secret + " works", error));
+    CHECK(error.empty());
+    REQUIRE(rig.run_until([&] { return rig.turns("lead", P::plan).size() == 2; }));
+    const TurnRequest& cont = *rig.turns("lead", P::plan)[1];
+    CHECK(has(cont.prompt, "\"answer\":\"Yes [redacted] works\""));
+    CHECK_FALSE(has(cont.prompt, secret));
+    REQUIRE(rig.finish());
+    CHECK(rig.state.status == RunStatus::done);
+  }
+
+  SUBCASE("killing the asking provider between question and answer does not move the answer") {
+    Rig rig;
+    rig.on_plan({task("t1")});
+    rig.on("t1", P::work, ok(report_asking("Use the cache?")));
+    rig.on("t1", P::work, ends(TurnOutcome::unavailable, "Provider is out"));
+    REQUIRE(rig.start());
+    REQUIRE(rig.run_until([&] { return !rig.state.prompts.empty(); }));
+    const UserPrompt prompt = rig.state.prompts[0];
+    std::string error;
+    CHECK(rig.engine->respond_to_prompt(prompt.id, PromptAction::answer, "yes", error));
+    CHECK(error.empty());
+    REQUIRE(rig.finish());
+    CHECK(rig.purposes("t1") == "work work");
+    REQUIRE(rig.turns("t1").size() == 2);
+    CHECK(rig.turns("t1")[0]->provider == "claude");
+    CHECK(rig.turns("t1")[1]->provider == "claude");
+    int answer_requests = 0;
+    for (const Call& call : rig.spy.calls) {
+      if (!has(call.request.prompt, "[Nexus user answer]")) continue;
+      ++answer_requests;
+      CHECK(call.request.agent == "t1");
+      CHECK(call.request.provider == "claude");
+    }
+    CHECK(answer_requests == 1);
+    CHECK(rig.status("t1") == TaskStatus::failed);
+    CHECK(rig.summary("t1") == "The asking provider is unavailable");
+    CHECK(rig.state.status == RunStatus::failed);
+  }
+}
+
+// ---- Chat-markdown-chrome design: streaming payloads, approvals and configured models ----
+
+TEST_CASE("D6 the final text replaces the entry and no payload reaches a text_delta") {
+  SUBCASE("a payload after prose is hidden while streaming") {
+    Rig rig;
+    const std::string canonical = "Hello there.\n{\"reply\":\"Hi\",\"tasks\":[]}";
+    rig.on("lead", P::plan,
+           [&] {
+             Steps steps;
+             steps.push_back(step(0, TurnEventKind::text_delta, "i1", "Hello there.\n"));
+             steps.push_back(step(0, TurnEventKind::text_delta, "i1",
+                                  R"({"reply":"Hi","tasks":[]})"));
+             steps.push_back(step(0, TurnEventKind::text, "i1", canonical));
+             Steps end = ok(plan_reply("Hi"));
+             steps.insert(steps.end(), end.begin(), end.end());
+             return steps;
+           }());
+    REQUIRE(rig.run());
+    std::string streamed;
+    for (const Event& event : rig.events) {
+      if (event.kind != EventKind::text_delta) continue;
+      CHECK_FALSE(has(event.text, "\"reply\""));
+      CHECK_FALSE(has(event.text, "tasks"));
+      streamed += event.text;
+    }
+    CHECK(has(streamed, "Hello there."));
+    const AgentState* lead = rig.state.agent("lead");
+    REQUIRE(lead != nullptr);
+    bool found = false;
+    for (const TranscriptEntry& entry : lead->transcript) {
+      if (entry.kind != EntryKind::text) continue;
+      found = true;
+      CHECK(entry.text == canonical);
+    }
+    CHECK(found);
+  }
+  SUBCASE("a turn without a final text emits what was held") {
+    Rig rig;
+    rig.on("lead", P::plan,
+           [&] {
+             Steps steps;
+             steps.push_back(step(0, TurnEventKind::text_delta, "i1", "The answer is `code`\n"));
+             steps.push_back(step(0, TurnEventKind::text_delta, "i1", "{ \"sta"));
+             Steps end = ok(plan_reply("fine"));
+             steps.insert(steps.end(), end.begin(), end.end());
+             return steps;
+           }());
+    REQUIRE(rig.run());
+    bool released = false;
+    for (const Event& event : rig.events)
+      if (event.kind == EventKind::text_delta && has(event.text, "{ \"sta")) released = true;
+    CHECK(released);
+    const AgentState* lead = rig.state.agent("lead");
+    REQUIRE(lead != nullptr);
+    bool found = false;
+    for (const TranscriptEntry& entry : lead->transcript) {
+      if (entry.kind != EntryKind::text) continue;
+      found = true;
+      CHECK(has(entry.text, "The answer is `code`"));
+      CHECK(has(entry.text, "{ \"sta"));
+    }
+    CHECK(found);
+  }
+}
+
+TEST_CASE("PR4 and PR5 an approval that times out closes as timed_out and later requests are denied") {
+  const auto timed_out_close = [](const std::string& handle) {
+    ScriptStep closed = step(0, TurnEventKind::approval_closed);
+    closed.event.ref = handle;
+    UserPrompt prompt;
+    prompt.kind = PromptKind::command;
+    prompt.state = PromptState::timed_out;
+    closed.event.prompt = prompt;
+    return closed;
+  };
+
+  SUBCASE("a timed out approval is never allowed") {
+    Rig rig;
+    rig.on_plan({task("t1")});
+    Steps steps = opens_approval("h1", "echo one", rig.now + 300000);
+    steps.push_back(timed_out_close("h1"));
+    Steps end = ok(report());
+    steps.insert(steps.end(), end.begin(), end.end());
+    rig.on("t1", P::work, steps);
+    REQUIRE(rig.run());
+    REQUIRE(rig.state.prompts.size() == 1);
+    CHECK(rig.state.prompts[0].state == PromptState::timed_out);
+    CHECK(rig.spy.approvals.empty());
+  }
+
+  SUBCASE("after one timeout later requests in that turn are denied at once with the notice") {
+    Rig rig;
+    rig.on_plan({task("t1")});
+    Steps steps = opens_approval("h1", "echo one", rig.now + 300000);
+    steps.push_back(timed_out_close("h1"));
+    steps.push_back(opens_approval("h2", "echo two", rig.now + 300000)[0]);
+    Steps end = ok(report());
+    steps.insert(steps.end(), end.begin(), end.end());
+    rig.on("t1", P::work, steps);
+    REQUIRE(rig.run());
+    // One card only: the second request was denied without one.
+    REQUIRE(rig.state.prompts.size() == 1);
+    CHECK(rig.state.prompts[0].state == PromptState::timed_out);
+    bool denied_second = false;
+    for (const auto& approval : rig.spy.approvals) {
+      CHECK(approval.decision != ApprovalDecision::approve_once);
+      if (approval.handle == "h2" && approval.decision == ApprovalDecision::deny)
+        denied_second = true;
+    }
+    CHECK(denied_second);
+    bool notice = false;
+    for (const Event& event : rig.events)
+      if (event.kind == EventKind::notice &&
+          event.text == "No one answered an earlier request in this turn")
+        notice = true;
+    CHECK(notice);
+  }
+}
+
+TEST_CASE("PR11 a denial because of redaction emits the notice and leaks nothing") {
+  const std::string secret = "staging-key-0123456789";
+  Rig rig;
+  rig.redact = [&](std::string_view text) {
+    std::string out(text);
+    for (std::size_t at; (at = out.find(secret)) != std::string::npos;)
+      out.replace(at, secret.size(), "[redacted]");
+    return out;
+  };
+  rig.on_plan({task("t1")});
+  rig.on("t1", P::work, opens_approval("h1", "echo " + secret, rig.now + 300000));
+  REQUIRE(rig.start());
+  REQUIRE(rig.run_until([&] { return !rig.spy.approvals.empty(); }));
+  REQUIRE(rig.spy.approvals.size() == 1);
+  CHECK(rig.spy.approvals[0].handle == "h1");
+  CHECK(rig.spy.approvals[0].decision == ApprovalDecision::deny);
+  CHECK(rig.state.prompts.empty());
+  bool notice = false;
+  for (const Event& event : rig.events) {
+    CHECK_FALSE(has(to_line(event), secret));
+    if (event.kind == EventKind::notice && event.text.starts_with("Refused without asking: "))
+      notice = true;
+  }
+  CHECK(notice);
+  rig.engine->cancel();
+  rig.tick();
+}
+
+TEST_CASE("PR13 the task prompt states the new permission rule") {
+  Rig rig;
+  rig.on_plan({task("t1")});
+  rig.on("t1", P::work, ok(report()));
+  REQUIRE(rig.run());
+  REQUIRE(rig.turns("t1", P::work).size() == 1);
+  const std::string prompt = rig.turns("t1", P::work)[0]->prompt;
+  CHECK(has(prompt, nexus_test::kTaskPermissionRule));
+  CHECK_FALSE(has(prompt, "Nobody can answer a prompt or a permission request while you work."));
 }

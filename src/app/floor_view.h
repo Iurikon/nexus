@@ -78,6 +78,8 @@ class FloorView {
   bool dragged_ = false;
   std::vector<Desk> slots_, desks_;         // all 17, and those in use
   std::optional<std::string> hovered_;
+  std::string tooltip_label_;
+  double tooltip_label_since_ = 0;
   std::optional<Expansion> expanded_;
   std::int64_t run_started_ms_ = 0;
   bool viewing_history_ = false;

@@ -23,6 +23,8 @@ struct HostEnv {
   static HostEnv system();
 };
 
+inline constexpr int kConfigRevision = 1, kMinAutoCompact = 100'000, kMaxAutoCompact = 1'000'000;
+
 enum class CliKind { claude, codex };
 
 struct ProviderConfig {
@@ -33,6 +35,7 @@ struct ProviderConfig {
   std::string model, effort;               // empty: the CLI's own default
   std::string api_key_env;                 // name of a variable, never a key
   std::string base_url;                    // set: a Claude-compatible service
+  int auto_compact_tokens = 0;
 };
 
 struct Limits {
@@ -44,12 +47,15 @@ struct Limits {
   int turn_minutes = 60;                   // 1 to 480
 };
 
+int effective_auto_compact(const ProviderConfig&);
+
 struct Config {
   std::string lead = "claude";
   std::string last_workspace;
-  bool allow_shell = false;                // Claude-kind writers may run commands
+  bool allow_shell = false;                // Claude-kind writers may run commands without asking
   Limits limits;
   std::vector<ProviderConfig> providers;
+  int revision = kConfigRevision;
   static Config defaults();
 };
 
@@ -62,7 +68,8 @@ struct ProviderStatus {
 };
 
 std::filesystem::path data_dir(const HostEnv&);              // <local_app_data>/Nexus
-Config load_config(const HostEnv&, std::string& error);      // defaults if absent
+Config load_config(const HostEnv&, std::string& error);  // defaults if absent
+Config load_config(const HostEnv&, std::string& error, bool* migrated);
 // keep_old: config.json.bad gets the old file even if it is usable.
 bool save_config(const HostEnv&, const Config&, std::string& error, bool keep_old = false);
 }

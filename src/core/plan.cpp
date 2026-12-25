@@ -110,6 +110,23 @@ json find_json(std::string_view text) {
   return parse_json(text.substr(first, last - first + 1));
 }
 
+void read_user_question(const json& doc, std::string& question, Strings& errors) {
+  const auto field = doc.find("user_question");
+  if (field == doc.end()) return;
+  if (field->is_string()) {
+    const auto& text = field->get_ref<const std::string&>();
+    if (text.empty()) return;
+    if (text.size() <= 4096 && !trim(text).empty() &&
+        std::ranges::none_of(text, [](unsigned char ch) {
+          return ch < 0x20 && ch != '\t' && ch != '\r' && ch != '\n';
+        })) {
+      question = trim(text);
+      return;
+    }
+  }
+  errors.push_back("invalid user_question");
+}
+
 enum class Need { optional, required };
 
 // Reads the fields of one object. What is wrong becomes a line in errors.
@@ -301,9 +318,17 @@ Strings split_path(std::string_view path) {
 
 }  // namespace
 
+bool contains_user_question(std::string_view text) {
+  const json doc = find_json(text);
+  if (!doc.is_object()) return false;
+  const auto question = doc.find("user_question");
+  return question != doc.end() && (!question->is_string() || !question->get_ref<const std::string&>().empty());
+}
+
 const std::string& plan_schema() {
   static const std::string text =
       object_type({{"reply", string_type()},
+                   {"user_question", string_type()},
                    {"tasks", list_type(object_type({{"id", string_type()},
                                                     {"title", string_type()},
                                                     {"role", enum_type(plan_roles())},
@@ -323,6 +348,7 @@ const std::string& report_schema() {
           {{"status", enum_type({"done", "waiting", "failed"})},
            {"summary", string_type()},
            {"report", string_type()},
+           {"user_question", string_type()},
            {"files_changed", list_type(string_type())},
            {"messages", list_type(object_type({{"to", string_type()},
                                                {"kind", enum_type({"info", "question", "answer"})},
@@ -351,6 +377,7 @@ std::optional<Plan> parse_plan(std::string_view text, const PlanRules& rules,
   Plan plan;
   Fields fields(doc, "", found);
   fields.text("reply", plan.reply);
+  read_user_question(doc, plan.user_question, found);
   fields.objects("tasks", [&](Fields& item) {
     PlanTask task;
     item.text("id", task.id, Need::required);
@@ -364,7 +391,10 @@ std::optional<Plan> parse_plan(std::string_view text, const PlanRules& rules,
     item.text("instructions", task.instructions, Need::required);
     plan.tasks.push_back(std::move(task));
   });
-  if (found.empty() && plan.tasks.empty() && trim(plan.reply).empty()) {
+  if (!plan.user_question.empty() && (!plan.tasks.empty() || !trim(plan.reply).empty())) {
+    found.push_back("invalid user_question combination");
+  }
+  if (found.empty() && plan.user_question.empty() && plan.tasks.empty() && trim(plan.reply).empty()) {
     found.push_back("missing field: tasks");
   }
   if (!found.empty()) return refuse();
@@ -395,6 +425,7 @@ std::optional<Report> parse_report(std::string_view text, std::vector<std::strin
                               Need::required);
   fields.text("summary", report.summary);
   fields.text("report", report.report);
+  read_user_question(doc, report.user_question, found);
   fields.list("files_changed", report.files_changed);
   fields.objects("messages", [&](Fields& item) {
     OutMessage message;
@@ -419,7 +450,14 @@ std::optional<Report> parse_report(std::string_view text, std::vector<std::strin
     item.text("body", finding.body, Need::required);
     report.findings.push_back(std::move(finding));
   });
-  if (found.empty() && report.status == ReportStatus::waiting &&
+  if (!report.user_question.empty() &&
+      (report.status != ReportStatus::waiting ||
+       std::ranges::any_of(report.messages, [](const OutMessage& message) {
+         return message.kind == MessageKind::question;
+       }))) {
+    found.push_back("invalid user_question combination");
+  }
+  if (found.empty() && report.user_question.empty() && report.status == ReportStatus::waiting &&
       std::none_of(report.messages.begin(), report.messages.end(), [](const OutMessage& message) {
         return message.kind == MessageKind::question;
       })) {

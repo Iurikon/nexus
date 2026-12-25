@@ -117,6 +117,10 @@ void read_limit(const json& object, const LimitRule& rule, Limits& out) {
   out.*rule.field = static_cast<int>(std::clamp<double>(it->get<double>(), rule.low, rule.high));
 }
 
+bool valid_compaction(int value) {
+  return value == 0 || (value >= kMinAutoCompact && value <= kMaxAutoCompact);
+}
+
 ProviderConfig read_provider(const json& entry, const std::string& id,
                              const std::vector<ProviderConfig>& known) {
   ProviderConfig out;
@@ -136,6 +140,11 @@ ProviderConfig read_provider(const json& entry, const std::string& id,
   read(entry, "effort", out.effort);
   read(entry, "api_key_env", out.api_key_env);
   read(entry, "base_url", out.base_url);
+  if (const auto it = entry.find("auto_compact_tokens");
+      it != entry.end() && it->is_number_integer() && *it >= 0 && *it <= kMaxAutoCompact) {
+    const auto value = it->get<int>();
+    if (valid_compaction(value)) out.auto_compact_tokens = value;
+  }
   return out;
 }
 
@@ -160,7 +169,11 @@ std::string to_text(const Config& config) {
   }
   ordered_json providers = ordered_json::array();
   // Empty values are written too, or loading would fill them from the defaults.
+  const auto defaults = Config::defaults();
   for (const ProviderConfig& p : config.providers) {
+    const auto row = std::ranges::find(defaults.providers, p.id, &ProviderConfig::id);
+    const int compact = valid_compaction(p.auto_compact_tokens) ? p.auto_compact_tokens :
+                        row != defaults.providers.end() ? row->auto_compact_tokens : 0;
     providers.push_back({{"id", p.id},
                          {"label", p.label},
                          {"kind", p.kind == CliKind::codex ? "codex" : "claude"},
@@ -168,10 +181,12 @@ std::string to_text(const Config& config) {
                          {"exe", p.exe},
                          {"model", p.model},
                          {"effort", p.effort},
+                         {"auto_compact_tokens", compact},
                          {"api_key_env", p.api_key_env},
                          {"base_url", p.base_url}});
   }
   const ordered_json doc = {{"schema", 1},
+                            {"revision", config.revision},
                             {"lead", config.lead},
                             {"last_workspace", config.last_workspace},
                             {"allow_shell", config.allow_shell},
@@ -235,14 +250,22 @@ Config Config::defaults() {
   ProviderConfig claude;
   claude.id = "claude";
   claude.label = "Claude";
+  claude.model = "claude-opus-5-6";
+  claude.effort = "medium";
+  claude.auto_compact_tokens = 300'000;
   ProviderConfig codex;
   codex.id = "codex";
   codex.label = "Codex";
   codex.kind = CliKind::codex;
+  codex.model = "gpt-6.2-sol";
+  codex.effort = "medium";
+  codex.auto_compact_tokens = 300'000;
   ProviderConfig deepseek;
   deepseek.id = "deepseek";
   deepseek.label = "DeepSeek";
   deepseek.model = "deepseek-flash";
+  deepseek.effort = "max";
+  deepseek.auto_compact_tokens = kMaxAutoCompact;
   deepseek.api_key_env = "DEEPSEEK_API_KEY";
   deepseek.base_url = "https://api.deepseek.com/anthropic";
   config.providers = {claude, codex, deepseek};
@@ -251,7 +274,16 @@ Config Config::defaults() {
 
 std::filesystem::path data_dir(const HostEnv& host) { return host.local_app_data / "Nexus"; }
 
+int effective_auto_compact(const ProviderConfig& provider) {
+  return provider.id == "deepseek" ? kMaxAutoCompact : provider.auto_compact_tokens;
+}
+
 Config load_config(const HostEnv& host, std::string& error) {
+  return load_config(host, error, nullptr);
+}
+
+Config load_config(const HostEnv& host, std::string& error, bool* migrated) {
+  if (migrated) *migrated = false;
   error.clear();
   Config config = Config::defaults();
   if (host.local_app_data.empty()) return config;
@@ -260,6 +292,11 @@ Config load_config(const HostEnv& host, std::string& error) {
   if (!file.doc.is_object()) return config;
 
   const json& doc = file.doc;
+  int revision = 0;
+  if (const auto it = doc.find("revision"); it != doc.end() && it->is_number_integer()) {
+    if (*it > std::numeric_limits<int>::max()) revision = std::numeric_limits<int>::max();
+    else if (*it > 0) revision = it->get<int>();
+  }
   read(doc, "lead", config.lead);
   read(doc, "last_workspace", config.last_workspace);
   if (const auto it = doc.find("allow_shell"); it != doc.end() && it->is_boolean()) {
@@ -271,6 +308,18 @@ Config load_config(const HostEnv& host, std::string& error) {
   if (const auto it = doc.find("providers"); it != doc.end() && it->is_array()) {
     config.providers = read_providers(*it, config.providers);
   }
+  if (revision < kConfigRevision) {
+    const auto defaults = Config::defaults();
+    for (auto& provider : config.providers) {
+      const auto row = std::ranges::find(defaults.providers, provider.id, &ProviderConfig::id);
+      if (row == defaults.providers.end() || provider.kind != row->kind) continue;
+      provider.model = row->model;
+      provider.effort = row->effort;
+      provider.auto_compact_tokens = row->auto_compact_tokens;
+    }
+    if (migrated) *migrated = true;
+  }
+  config.revision = std::max(revision, kConfigRevision);
   for (ProviderConfig& provider : config.providers) {
     if (valid_variable_name(provider.api_key_env)) continue;
     provider.api_key_env.clear();

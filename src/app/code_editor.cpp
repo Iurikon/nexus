@@ -237,16 +237,16 @@ void draw_buffer(CodeEditor& editor, WorkspaceFiles& files, const EditorDocument
       ImGui::SetKeyboardFocusHere();
       editor.search_focus = false;
     }
-    ImGui::SetNextItemWidth(std::max(px(64), ImGui::GetContentRegionAvail().x - px(184)));
+    ImGui::SetNextItemWidth(std::max(px(64), ImGui::GetContentRegionAvail().x - px(262)));
     const bool entered = ImGui::InputTextWithHint("##find", "Find in file", &editor.search,
                                                  ImGuiInputTextFlags_EnterReturnsTrue);
     if (ImGui::IsItemEdited()) editor.search_offset = -1;
     ImGui::SameLine();
-    previous |= ImGui::Button("Previous");
+    previous |= cut_button("Previous", ButtonKind::normal);
     ImGui::SameLine();
-    next |= ImGui::Button("Next") || entered;
+    next |= cut_button("Next", ButtonKind::normal) || entered;
     ImGui::SameLine();
-    if (ImGui::Button("Close##find")) {
+    if (cut_button("Close##find", ButtonKind::normal)) {
       editor.search_open = false;
       editor.search.clear();
       editor.search_offset = -1;
@@ -328,7 +328,7 @@ void CodeEditor::draw(WorkspaceFiles& files, bool& open, bool enabled) {
       const float tree_width = std::clamp(width * 0.28f, px(66), px(255));
       if (ImGui::BeginChild("Workspace files", {tree_width, 0}, ImGuiChildFlags_Borders |
                                                                ImGuiChildFlags_ResizeX)) {
-        if (ImGui::Button("Refresh files")) folders.clear();
+        if (cut_button("Refresh files", ButtonKind::normal)) folders.clear();
         file_tree(*this, files, "");
       }
       ImGui::EndChild();
@@ -336,11 +336,11 @@ void CodeEditor::draw(WorkspaceFiles& files, bool& open, bool enabled) {
       if (ImGui::BeginChild("Edit buffers", {0, 0})) {
         const auto current = files.find_document(selected);
         ImGui::BeginDisabled(!current || !files.documents()[*current].dirty);
-        if (ImGui::Button("Save")) files.save_file(selected, error);
+        if (cut_button("Save", ButtonKind::normal)) files.save_file(selected, error);
         ImGui::EndDisabled();
         ImGui::SameLine();
         ImGui::BeginDisabled(!current);
-        if (ImGui::Button("Reload")) {
+        if (cut_button("Reload", ButtonKind::normal)) {
           if (current && files.documents()[*current].dirty) {
             reload_tab = selected;
             ImGui::OpenPopup("Reload file?");
@@ -355,7 +355,7 @@ void CodeEditor::draw(WorkspaceFiles& files, bool& open, bool enabled) {
           ImGui::TextDisabled("Open a workspace file");
         }
         std::string closed;
-        if (ImGui::BeginTabBar("Documents", ImGuiTabBarFlags_FittingPolicyScroll)) {
+        if (begin_tabs("Documents", ImGuiTabBarFlags_FittingPolicyScroll)) {
           for (const auto& doc : files.documents()) {
             bool tab_open = true;
             ImGuiTabItemFlags flags = doc.dirty ? ImGuiTabItemFlags_NoAssumedClosure : ImGuiTabItemFlags_None;
@@ -374,7 +374,7 @@ void CodeEditor::draw(WorkspaceFiles& files, bool& open, bool enabled) {
             }
             if (!tab_open) closed = doc.path;
           }
-          ImGui::EndTabBar();
+          end_tabs();
         }
         select_next.clear();
         if (!closed.empty() && files.close_file(closed, std::nullopt, error) == ToolResult::needs_decision) {
@@ -384,15 +384,15 @@ void CodeEditor::draw(WorkspaceFiles& files, bool& open, bool enabled) {
         if (ImGui::BeginPopupModal("Save unsaved file?", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
           ImGui::TextWrapped("Save changes to %s?", close_tab.c_str());
           if (!error.empty()) ImGui::TextColored(rgba(palette::error), "%s", error.c_str());
-          if (ImGui::Button("Save") && files.close_file(close_tab, DirtyChoice::save_all, error) == ToolResult::ok)
+          if (cut_button("Save", ButtonKind::normal) && files.close_file(close_tab, DirtyChoice::save_all, error) == ToolResult::ok)
             ImGui::CloseCurrentPopup();
           ImGui::SameLine();
-          if (ImGui::Button("Discard")) {
+          if (cut_button("Discard", ButtonKind::normal)) {
             files.close_file(close_tab, DirtyChoice::discard, error);
             ImGui::CloseCurrentPopup();
           }
           ImGui::SameLine();
-          if (ImGui::Button("Cancel") || ImGui::IsKeyPressed(ImGuiKey_Escape)) {
+          if (cut_button("Cancel", ButtonKind::normal) || ImGui::IsKeyPressed(ImGuiKey_Escape)) {
             select_next = close_tab;
             ImGui::CloseCurrentPopup();
           }
@@ -401,10 +401,10 @@ void CodeEditor::draw(WorkspaceFiles& files, bool& open, bool enabled) {
         if (ImGui::BeginPopupModal("Reload file?", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
           ImGui::TextWrapped("Discard unsaved changes and reload %s?", reload_tab.c_str());
           if (!error.empty()) ImGui::TextColored(rgba(palette::error), "%s", error.c_str());
-          if (ImGui::Button("Discard and reload") && files.reload_file(reload_tab, error) == ToolResult::ok)
+          if (cut_button("Discard and reload", ButtonKind::normal) && files.reload_file(reload_tab, error) == ToolResult::ok)
             ImGui::CloseCurrentPopup();
           ImGui::SameLine();
-          if (ImGui::Button("Cancel") || ImGui::IsKeyPressed(ImGuiKey_Escape)) ImGui::CloseCurrentPopup();
+          if (cut_button("Cancel", ButtonKind::normal) || ImGui::IsKeyPressed(ImGuiKey_Escape)) ImGui::CloseCurrentPopup();
           ImGui::EndPopup();
         }
       }
@@ -417,11 +417,11 @@ void CodeEditor::draw(WorkspaceFiles& files, bool& open, bool enabled) {
     ImGui::TextUnformatted("Save changes before closing the editor?");
     if (!error.empty()) ImGui::TextColored(rgba(palette::error), "%s", error.c_str());
     std::optional<DirtyChoice> choice;
-    if (ImGui::Button("Save All")) choice = DirtyChoice::save_all;
+    if (cut_button("Save All", ButtonKind::normal)) choice = DirtyChoice::save_all;
     ImGui::SameLine();
-    if (ImGui::Button("Discard")) choice = DirtyChoice::discard;
+    if (cut_button("Discard", ButtonKind::normal)) choice = DirtyChoice::discard;
     ImGui::SameLine();
-    if (ImGui::Button("Cancel") || ImGui::IsKeyPressed(ImGuiKey_Escape)) choice = DirtyChoice::cancel;
+    if (cut_button("Cancel", ButtonKind::normal) || ImGui::IsKeyPressed(ImGuiKey_Escape)) choice = DirtyChoice::cancel;
     if (choice && files.resolve_dirty(*choice, error) != ToolResult::error) {
       if (*choice != DirtyChoice::cancel) {
         close_buffers(files);

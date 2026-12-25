@@ -3,6 +3,8 @@
 #include <string>
 #include <string_view>
 
+#include <app/row_heights.h>
+
 namespace nexus {
 struct Config;
 struct RunState;
@@ -26,6 +28,7 @@ class AgentWindows {
   bool follow_ = true, reset_scroll_ = true;
   std::int64_t started_ms_ = 0;
   std::string filter_;
+  RowHeights heights_;
 };
 }
 }

@@ -11,6 +11,7 @@ namespace nexus {
 std::string cut_text(std::string text, std::size_t limit);
 
 std::string_view trim(std::string_view);         // without ASCII white space at both ends
+bool contains_user_question(std::string_view);  // structured plan or report in provider text
 std::string_view first_line(std::string_view);   // without its line ending
 
 // Never fail: broken input becomes U+FFFD.

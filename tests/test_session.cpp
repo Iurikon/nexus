@@ -134,11 +134,15 @@ struct Machine {
     return out;
   }
 
-  // What the fakes were given, as fake_cli.cpp describes it.
+  // What the fakes were given, as fake_cli.cpp describes it. A poll can overlap a write,
+  // so only complete JSON objects count.
   std::vector<json> calls() const {
     std::vector<json> out;
-    for (const fs::path& path : files_below(log))
-      if (path.extension() == ".json") out.push_back(json::parse(read(path)));
+    for (const fs::path& path : files_below(log)) {
+      if (path.extension() != ".json") continue;
+      json parsed = json::parse(read(path), nullptr, false);
+      if (parsed.is_object()) out.push_back(std::move(parsed));
+    }
     return out;
   }
 };
@@ -634,9 +638,10 @@ TEST_CASE("S8: a conversation goes on in the session of its lead, and only there
     CHECK(agent(session, "lead").provider == "claude");
 
     const std::vector<RunInfo> history = session.history();
-    REQUIRE(history.size() == 2);
-    CHECK(history[0].prompt == "The second question");
-    CHECK(history[1].prompt == "The first question");
+    REQUIRE(history.size() == 1);
+    CHECK(history[0].prompt == "The first question");
+    CHECK(history[0].latest_prompt == "The second question");
+    CHECK(history[0].runs == 2);
   }
 
   const std::vector<json> calls = machine.calls();
@@ -661,7 +666,7 @@ TEST_CASE("S8: a conversation goes on in the session of its lead, and only there
   CHECK_FALSE(session.submit(request, error));
   CHECK(error == "This conversation cannot be continued");
   CHECK_FALSE(session.busy());
-  CHECK(session.history().size() == 2);
+  CHECK(session.history().size() == 1);
   CHECK(machine.calls().size() == 2);
 }
 

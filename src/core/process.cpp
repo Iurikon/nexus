@@ -500,7 +500,8 @@ ProcessExit ProcessInput::run(const ProcessSpec& spec, std::stop_token stop,
   const auto deadline = [](Clock::time_point from, milliseconds limit) {
     return limit.count() > 0 ? from + limit : Clock::time_point::max();
   };
-  const auto total_until = deadline(started, spec.total_timeout);
+  auto total_until = deadline(started, spec.total_timeout);
+  std::optional<Clock::time_point> paused;
 
   for (;;) {
     if (const auto bytes = child.in.take_result()) {
@@ -569,11 +570,22 @@ ProcessExit ProcessInput::run(const ProcessSpec& spec, std::stop_token stop,
       until = *drain_until;
       if (now >= until || (!child.out.is_open() && !child.err.is_open())) break;
     } else {
+      const bool waiting = spec.waiting && spec.waiting();
+      if (waiting || paused) {
+        const auto began = paused.value_or(now);
+        if (spec.total_timeout.count() > 0) total_until += now - began;
+        last_output = now;
+      }
+      paused = waiting ? std::optional(now) : std::nullopt;
       const auto idle_until = deadline(last_output, spec.idle_timeout);
       until = std::min(total_until, idle_until);
-      if (now >= until) {
+      if (!waiting && now >= until) {
         result.reason = now >= total_until ? Reason::total_timeout : Reason::idle_timeout;
         break;
+      }
+      if (spec.waiting) {
+        const auto next_check = now + milliseconds(50);
+        until = waiting ? next_check : std::min(until, next_check);
       }
     }
 

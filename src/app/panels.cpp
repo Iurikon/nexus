@@ -2,8 +2,6 @@
 
 #include <algorithm>
 #include <cmath>
-#include <cstdio>
-#include <ctime>
 #include <filesystem>
 #include <utility>
 
@@ -12,8 +10,10 @@
 #include <imgui_internal.h>
 #include <misc/cpp/imgui_stdlib.h>
 
-#include <app/theme.h>
 #include <app/agent_windows.h>
+#include <app/chrome.h>
+#include <app/markdown_view.h>
+#include <app/theme.h>
 
 namespace nexus::app {
 namespace {
@@ -22,6 +22,36 @@ using namespace palette;
 
 bool ended(RunStatus status) {
   return status == RunStatus::done || status == RunStatus::failed || status == RunStatus::cancelled;
+}
+
+std::string_view prompt_kind_text(PromptKind kind) {
+  switch (kind) {
+    case PromptKind::command: return "Run a command";
+    case PromptKind::file_change: return "Change files";
+    case PromptKind::read: return "Read outside the workspace";
+    case PromptKind::question: return "Question";
+  }
+  return "User prompt";
+}
+
+std::string_view prompt_state_text(PromptState state) {
+  switch (state) {
+    case PromptState::pending: return "Pending";
+    case PromptState::submitted: return "Submitted";
+    case PromptState::approved: return "Approved";
+    case PromptState::denied: return "Denied";
+    case PromptState::answered: return "Answered";
+    case PromptState::timed_out: return "Timed out";
+    case PromptState::cancelled: return "Cancelled";
+    case PromptState::withdrawn: return "Withdrawn";
+    case PromptState::uncertain: return "Delivery uncertain";
+    case PromptState::interrupted: return "Interrupted";
+  }
+  return "";
+}
+
+bool prompt_expired(const UserPrompt& prompt, std::int64_t now_ms) {
+  return prompt.deadline_ms > 0 && prompt.deadline_ms <= now_ms;
 }
 
 // "Running" from "running".
@@ -105,58 +135,47 @@ void status_icon(TaskStatus status, std::int64_t now_ms, float radius = 7) {
   ImGui::SameLine();
 }
 
-void provider_tag(const Config& config, const std::string& id) {
+void lead_preview(const ProviderIdentity& provider, const std::string& label) {
+  if (!ImGui::BeginComboPreview()) return;
   const float line = ImGui::GetTextLineHeight();
-  const ImVec2 at = ImGui::GetCursorScreenPos();
-  draw_gem(ImGui::GetWindowDrawList(), {at.x + px(5), at.y + line / 2 + 1}, px(6),
-           packed(provider_colour(config, id)));
-  ImGui::Dummy({px(10), line});
-  ImGui::SameLine(0, px(5));
-}
-
-std::string local_time(std::int64_t ms) {
-  const std::time_t seconds = static_cast<std::time_t>(ms / 1000);
-  std::tm local{};
-  if (localtime_s(&local, &seconds) != 0) return "";
-  char text[32];
-  std::strftime(text, sizeof text, "%Y-%m-%d %H:%M", &local);
-  return text;
-}
-
-bool meter_stale(MeterState state, std::int64_t observed_ms, std::int64_t now_ms) {
-  return state == MeterState::stale ||
-         (observed_ms > 0 && now_ms > observed_ms && now_ms - observed_ms > 5 * 60 * 1000);
-}
-
-void meter_freshness(std::int64_t observed_ms, bool stale) {
-  const std::string observed = observed_ms > 0 ? local_time(observed_ms) : "";
-  if (stale) small_text(gold_light, observed.empty() ? "Stale" : "Stale · " + observed, true);
-  else if (!observed.empty()) small_text(ivory_shade, "Updated " + observed, true);
-}
-
-void usage_meter(const std::optional<UsageWindow>& window, std::string_view fallback, std::int64_t now_ms) {
-  if (!window) {
-    small_text(ivory_shade, std::string(fallback) + " usage unavailable", true);
-    return;
+  ImVec2 at = ImGui::GetCursorScreenPos();
+  const float right = at.x + ImGui::GetContentRegionAvail().x;
+  if (right - at.x >= px(20)) {
+    draw_provider_mark(ImGui::GetWindowDrawList(), {at.x + px(7.5f), at.y + line / 2}, px(14), provider);
+    at.x += px(20);
   }
-  const bool stale = meter_stale(window->state, window->observed_ms, now_ms) ||
-                     (window->resets_ms && *window->resets_ms <= now_ms);
-  wrapped(ivory, window->label.empty() ? fallback : std::string_view(window->label));
-  if (window->used_percent) {
-    char percent[32];
-    std::snprintf(percent, sizeof percent, "%.1f%% used", *window->used_percent);
-    ImGui::ProgressBar(static_cast<float>(*window->used_percent / 100), {-1, 0}, percent);
-  } else {
-    small_text(ivory_shade, "Usage unavailable", true);
+  if (right > at.x) {
+    ImGui::RenderTextClipped(at, {right, at.y + line}, label.c_str(), nullptr, nullptr);
   }
-  small_text(ivory_shade, usage_reset_text(*window, now_ms), true);
-  meter_freshness(window->observed_ms, stale);
+  ImGui::EndComboPreview();
+}
+
+void draw_account(const AccountView& account) {
+  if (!account.heading.empty()) small_text(gold, account.heading);
+  for (const UsageMeterView& meter : account.meters) {
+    if (!meter.title.empty()) wrapped(ivory, meter.title);
+    if (meter.fraction) {
+      ImVec4 fill = meter.over_limit ? rgba(palette::error) : ImGui::GetStyleColorVec4(ImGuiCol_PlotHistogram);
+      if (meter.stale) fill.w *= 0.5f;
+      ImGui::PushStyleColor(ImGuiCol_PlotHistogram, fill);
+      ImGui::ProgressBar(*meter.fraction, {-1, 0}, meter.value.c_str());
+      ImGui::PopStyleColor();
+    } else if (!meter.value.empty()) {
+      small_text(ivory_shade, meter.value, true);
+    }
+    if (!meter.reset.empty()) small_text(ivory_shade, meter.reset, true);
+    if (!meter.freshness.empty()) small_text(meter.stale ? gold_light : ivory_shade, meter.freshness, true);
+  }
+  for (const std::string& balance : account.balances) wrapped(ivory, balance);
+  if (!account.freshness.empty()) small_text(ivory_shade, account.freshness, true);
+  for (const std::string& message : account.messages) small_text(ivory_shade, message, true);
 }
 
 bool same(const ProviderConfig& a, const ProviderConfig& b) {
   return a.id == b.id && a.label == b.label && a.kind == b.kind && a.enabled == b.enabled &&
          a.exe == b.exe && a.model == b.model && a.effort == b.effort &&
-         a.api_key_env == b.api_key_env && a.base_url == b.base_url;
+         a.api_key_env == b.api_key_env && a.base_url == b.base_url &&
+         a.auto_compact_tokens == b.auto_compact_tokens;
 }
 
 bool same_settings(const Config& a, const Config& b) {   // last_workspace is not a setting
@@ -208,6 +227,61 @@ void sync_centre_flags(ImGuiDockNode* centre, bool show_tab_bar) {
   centre->SetLocalFlags(flags);
 }
 
+std::string name_in(const RunState& run, const std::string& id) {
+  const AgentState* const agent = run.agent(id);
+  return agent && !agent->title.empty() ? agent->title : id;
+}
+
+bool waits_for_user(const RunState& run, std::string_view agent) {
+  return run.live && !run.viewing_history && std::ranges::any_of(run.prompts, [&](const UserPrompt& prompt) {
+    return prompt.agent == agent && prompt.state == PromptState::pending;
+  });
+}
+
+const char* report_status(ReportStatus value) {
+  switch (value) {
+    case ReportStatus::done: return "Done";
+    case ReportStatus::waiting: return "Waiting";
+    case ReportStatus::failed: return "Failed";
+  }
+  return "";
+}
+
+void draw_report(const RunState& run, const Report& report) {
+  small_text(gold, report_status(report.status));
+  if (report.verdict == Verdict::approved) small_text(success, "Approved");
+  if (report.verdict == Verdict::changes_requested) small_text(gold_light, "Changes requested");
+  draw_markdown("summary", report.summary);
+  if (!report.report.empty()) {
+    draw_markdown("report", report.report, {.colour = ivory_shade});
+    if (cut_button("Copy report", ButtonKind::normal)) ImGui::SetClipboardText(report.report.c_str());
+  }
+  if (!report.files_changed.empty()) {
+    section("FILES CHANGED");
+    for (const std::string& path : report.files_changed) wrapped(ivory_shade, path);
+  }
+  int id = 0;
+  if (!report.findings.empty()) {
+    section("FINDINGS");
+    for (const Finding& finding : report.findings) {
+      ImGui::PushID(id++);
+      small_text(finding.blocker ? palette::error : gold,
+                 (finding.blocker ? "Blocker · " : "Note · ") + finding.task, true);
+      draw_markdown("finding", finding.body, {.colour = ivory_shade});
+      ImGui::PopID();
+    }
+  }
+  if (!report.messages.empty()) {
+    section("MESSAGES");
+    for (const OutMessage& message : report.messages) {
+      ImGui::PushID(id++);
+      small_text(cyan, title_case(to_string(message.kind)) + " to " + name_in(run, message.to), true);
+      draw_markdown("message", message.body, {.colour = ivory_shade});
+      ImGui::PopID();
+    }
+  }
+}
+
 }  // namespace
 
 Panels::Panels(Session& session, FloorView& floor, void* window, std::string selected, bool demo)
@@ -217,12 +291,25 @@ Panels::Panels(Session& session, FloorView& floor, void* window, std::string sel
 }
 
 std::string Panels::agent_name(const std::string& id) const {
-  const AgentState* const agent = session_.run().agent(id);
-  return agent && !agent->title.empty() ? agent->title : id;
+  return name_in(session_.run(), id);
+}
+
+void Panels::call_for_attention() {
+  const RunState& run = session_.run();
+  if (!session_.busy()) announced_.clear();
+  if (!session_.busy() || !run.live) return;
+  for (const UserPrompt& prompt : run.prompts) {
+    if (prompt.state == PromptState::pending && announced_.insert(prompt.id).second) ask_attention(window_);
+  }
 }
 
 void Panels::draw(std::int64_t now_ms) {
   now_ms_ = now_ms;
+  if (shown_run_ != session_.run().id || shown_scale_ != px(1)) {
+    shown_run_ = session_.run().id;
+    shown_scale_ = px(1);
+    clear_markdown_cache();
+  }
   const bool busy = session_.busy();
   if (busy != was_busy_) {
     history_loaded_ = false;
@@ -250,10 +337,15 @@ void Panels::draw(std::int64_t now_ms) {
   ImGui::PushStyleColor(ImGuiCol_Border, rgba(void_blue));   // the gaps between the panels
   ImGui::DockSpace(dockspace, {0, 0}, ImGuiDockNodeFlags_NoWindowMenuButton);
   ImGui::PopStyleColor();
+  decorate_dock_tabs();
   ImGui::End();
 
   // --select names an agent before the plan exists, so wait for it during planning.
   const RunState& run = session_.run();
+  std::erase_if(prompt_responses_, [&](const auto& entry) {
+    return run.viewing_history || std::ranges::find(run.prompts, entry.first, &UserPrompt::id) ==
+                                      run.prompts.end();
+  });
   if (!selected_.empty() && run.status != RunStatus::idle && run.status != RunStatus::planning &&
       !run.agent(selected_)) {
     selected_.clear();
@@ -342,7 +434,12 @@ void Panels::floor_panel() {
   ImGui::PopStyleColor();
   ImGui::PopStyleVar();
   if (visible) {
+    ImGui::PushStyleColor(ImGuiCol_Header, rgba(chrome::hover));
+    ImGui::PushStyleColor(ImGuiCol_HeaderHovered, rgba(chrome::hover));
     if (ImGui::BeginMenuBar()) {
+      const ImRect bar = ImGui::GetCurrentWindow()->MenuBarRect();   // on a shelf, like the tabs
+      ImGui::GetWindowDrawList()->AddRectFilled({bar.Min.x, bar.Max.y - std::round(px(chrome::kShelf))},
+                                                bar.Max, packed(navy));
       agent_windows_.menu();
       if (ImGui::BeginMenu("View")) {
         if (ImGui::MenuItem("Code Editor")) request_editor_open(editor_state_);
@@ -350,6 +447,7 @@ void Panels::floor_panel() {
       }
       ImGui::EndMenuBar();
     }
+    ImGui::PopStyleColor(2);
     const ImVec2 origin = ImGui::GetCursorScreenPos(), size = ImGui::GetContentRegionAvail();
     const FloorAction action = floor_.draw(session_.run(), session_.config(), now_ms_, selected_);
     if (action.kind == FloorAction::Kind::bubble) {
@@ -391,7 +489,6 @@ void Panels::commit_workspace(const std::string& path) {
   workspace_draft_ = session_.workspace();
   if (previous != session_.workspace()) {
     tools_.set_workspace(path_from_utf8(session_.workspace()));
-    continue_ = false;
     clear_attachment_state();
   }
 }
@@ -414,7 +511,33 @@ void Panels::request_workspace(std::string path) {
   commit_workspace(path);
 }
 
-void Panels::submit(bool steering) {
+std::string Panels::composer_provider(const Continuation& chat) const {
+  const std::string& usual = chat.mode == ContinueMode::none || chat.provider.empty()
+                                 ? session_.config().lead : chat.provider;
+  // A chat goes on with the provider that holds its session, unless its text is sent again.
+  return lead_.empty() || chat.mode == ContinueMode::resume ? usual : lead_;
+}
+
+ComposerView Panels::composer() const {
+  const Continuation chat = session_.continuation();
+  return composer_view(chat, session_.run().status, session_.busy(),
+                       draft_sendable(prompt_, prompt_attachments_),
+                       provider_label(session_.config(), composer_provider(chat)),
+                       session_.target_workspace());
+}
+
+void Panels::start_new_chat() {
+  submit_error_.clear();
+  history_error_.clear();
+  if (!session_.new_chat(submit_error_)) return;
+  lead_.clear();
+  selected_.clear();
+  last_steering_id_.clear();
+  history_loaded_ = false;
+  focus_prompt_ = true;
+}
+
+void Panels::submit(bool steering, bool fresh_session) {
   submit_error_.clear();
   attachment_error_.clear();
   attachment_note_.clear();
@@ -434,8 +557,11 @@ void Panels::submit(bool steering) {
   }
   SubmitRequest request;
   request.prompt = compose_message(prompt_, prompt_attachments_);
-  request.lead = lead_;
-  request.continue_conversation = continue_ && session_.can_continue();
+  if (composer().blocked) return;            // never a new chat in place of the shown one
+  const Continuation chat = session_.continuation();
+  request.lead = chat.mode == ContinueMode::resume ? "" : lead_;
+  request.continue_conversation = chat.mode != ContinueMode::none;
+  request.fresh_session = fresh_session;
   if (session_.submit(request, submit_error_)) {
     prompt_.clear();
     clear_attachments(prompt_attachments_);
@@ -481,7 +607,7 @@ void Panels::paste_attachment(bool steering) {
   }
   std::string save_error;
   const std::optional<Attachment> saved =
-      save_screenshot(path_from_utf8(session_.workspace()), result.image, now_ms_, save_error);
+      save_screenshot(path_from_utf8(session_.target_workspace()), result.image, now_ms_, save_error);
   if (!saved) {
     attachment_error_ = save_error;
     attachment_note_.clear();
@@ -609,7 +735,7 @@ bool Panels::prompt_field(std::string& draft, float height, bool steering) {
                 typing ? px(1.6f) : 1);
   if (draft.empty()) {
     const char* const invitation = steering ? "Send an instruction to the lead."
-                                   : continue_ && session_.can_continue()
+                                   : session_.can_continue()
                                        ? "What should happen next?"
                                        : "What shall we build? Describe it here, and the lead will share "
                                          "the work out.";
@@ -626,7 +752,7 @@ void Panels::command_panel() {
     request_workspace(*folder);
   }
   if (begin_panel("Command")) {
-    if (ImGui::BeginTabBar("command_tabs")) {
+    if (begin_tabs("command_tabs")) {
       if (ImGui::BeginTabItem("Prompt")) {
         prompt_tab();
         ImGui::EndTabItem();
@@ -635,18 +761,157 @@ void Panels::command_panel() {
         tools_.draw_terminal();
         ImGui::EndTabItem();
       }
-      ImGui::EndTabBar();
+      const RunState& run = session_.run();
+      const auto pending = session_.busy() && !stopping_ && !run.viewing_history
+          ? std::ranges::count_if(run.prompts, [&](const UserPrompt& prompt) {
+              return prompt.state == PromptState::pending && !prompt_expired(prompt, now_ms_);
+            })
+          : 0;
+      const std::string label = pending > 0 ? "User prompts (" + std::to_string(pending) + ")"
+                                            : "User prompts";
+      if (ImGui::BeginTabItem((label + "###user_prompts").c_str())) {
+        user_prompts_tab();
+        ImGui::EndTabItem();
+      }
+      end_tabs();
     }
   }
   ImGui::End();
 }
 
+bool Panels::command_modal_active() const {
+  return closing_ || pending_workspace_.has_value() || folder_dialog_.active() ||
+         ImGui::GetTopMostPopupModal() != nullptr;
+}
+
+void Panels::stop_button(bool modal, float width, float height) {
+  ImGui::BeginDisabled(stopping_ || modal);
+  if (cut_button(stopping_ ? "Stopping...###stop" : "Stop###stop", ButtonKind::danger, {width, height})) {
+    session_.cancel();
+    stopping_ = true;
+  }
+  ImGui::EndDisabled();
+}
+
+void Panels::user_prompts_tab() {
+  const bool modal = command_modal_active();
+  if (session_.busy()) stop_button(modal, px(100), px(26));
+
+  const RunState& run = session_.run();
+  const bool live = session_.busy() && run.live && !run.viewing_history;
+  // Session can pump and change the prompt list when it consumes a response.
+  std::optional<std::pair<std::string, PromptAction>> submission;
+  if (ImGui::BeginChild("##user_prompt_cards", {0, 0})) {
+    if (run.prompts.empty()) {
+      wrapped(ivory_shade, live ? "No requests or questions yet." : "No user prompts for this run.");
+    }
+
+    // Those that wait for an answer first, each group with the oldest on top.
+    std::vector<const UserPrompt*> cards;
+    for (const UserPrompt& prompt : run.prompts) cards.push_back(&prompt);
+    std::ranges::stable_partition(cards, [live](const UserPrompt* prompt) {
+      return live && prompt->state == PromptState::pending;
+    });
+    for (const UserPrompt* const card : cards) {
+      const UserPrompt& prompt = *card;
+      ImGui::PushID(prompt.id.c_str());
+      ImGui::Separator();
+      const std::string name = agent_name(prompt.agent);
+      const std::string agent = name == prompt.agent ? name : name + " (" + prompt.agent + ")";
+      const bool pending = live && prompt.state == PromptState::pending;
+      const bool expired = pending && prompt_expired(prompt, now_ms_);
+      const bool question = prompt.kind == PromptKind::question;
+      // The live contract supplies the complete, bounded and redacted preview.
+      const bool has_preview = !prompt.text.empty() &&
+                               (prompt.kind != PromptKind::command || !prompt.cwd.empty());
+      std::string state(prompt_state_text(prompt.state));
+      if (expired) {
+        state = "Deadline reached";
+      } else if (pending && prompt.deadline_ms > 0) {
+        const auto seconds = 1 + (prompt.deadline_ms - now_ms_ - 1) / 1000;
+        state = (question ? "" : "About ") + std::to_string(seconds) + " s remaining";
+      }
+      // The answer to a request stands beside its title: the panel is low, and buttons under a
+      // long request would be out of sight.
+      const bool decides = pending && !expired && !question;
+      const float allow_w = px(104), deny_w = px(76);
+      const float buttons_w = decides ? allow_w + deny_w + ImGui::GetStyle().ItemSpacing.x : 0;
+      const float row_x = ImGui::GetCursorPosX(), row_w = ImGui::GetContentRegionAvail().x;
+      const bool beside = decides && row_w - buttons_w >= px(220);
+      ImGui::BeginGroup();
+      ImGui::PushTextWrapPos(beside ? row_x + row_w - buttons_w - px(12) : 0);
+      ImGui::TextColored(rgba(gold_light), "%s", (std::string(prompt_kind_text(prompt.kind)) + " · " + agent).c_str());
+      ImGui::PopTextWrapPos();
+      small_text(ivory_shade, provider_label(session_.config(), prompt.provider) + " · " + state);
+      ImGui::EndGroup();
+      if (decides) {
+        if (beside) ImGui::SameLine(row_x + row_w - buttons_w);
+        ImGui::BeginDisabled(stopping_ || modal || submission.has_value());
+        ImGui::BeginDisabled(!has_preview);
+        if (cut_button("Allow once", ButtonKind::normal, {allow_w, px(32)})) {
+          submission.emplace(prompt.id, PromptAction::approve_once);
+        }
+        ImGui::EndDisabled();
+        ImGui::SameLine();
+        if (cut_button("Deny", ButtonKind::normal, {deny_w, px(32)})) {
+          submission.emplace(prompt.id, PromptAction::deny);
+        }
+        ImGui::EndDisabled();
+      }
+
+      if (pending && !expired) {
+        if (has_preview) {
+          if (question) {
+            wrapped(ivory, prompt.text);
+          } else {
+            draw_code("request", prompt.text);   // literal, so that formatting hides nothing
+          }
+          if (!prompt.cwd.empty()) small_text(ivory_shade, ICON_FA_FOLDER_OPEN "  " + prompt.cwd, true);
+          if (prompt.kind == PromptKind::command) {
+            small_text(gold_light, "Commands are not limited to the task's folders", true);
+          }
+        } else {
+          wrapped(palette::error, "Request details unavailable");
+        }
+
+        ImGui::BeginDisabled(stopping_ || modal || submission.has_value());
+        if (question) {
+          auto& response = prompt_responses_[prompt.id];
+          ImGui::BeginDisabled(!has_preview);
+          wrapped(ivory_shade, "Reply");
+          ImGui::InputTextMultiline("##reply", &response.reply, {-1, px(70)}, ImGuiInputTextFlags_WordWrap);
+          if (ImGui::IsItemEdited()) response.error.clear();
+          ImGui::BeginDisabled(response.reply.find_first_not_of(" \t\r\n") == std::string::npos);
+          if (cut_button("Send reply", ButtonKind::main)) submission.emplace(prompt.id, PromptAction::answer);
+          ImGui::EndDisabled();
+          ImGui::EndDisabled();
+        }
+        ImGui::EndDisabled();
+      }
+      const auto response = prompt_responses_.find(prompt.id);
+      if (!run.viewing_history && response != prompt_responses_.end() && !response->second.error.empty()) {
+        wrapped(palette::error, response->second.error);
+      }
+      ImGui::PopID();
+    }
+  }
+  ImGui::EndChild();
+
+  if (submission) {
+    const auto& [id, action] = *submission;
+    auto& response = prompt_responses_[id];
+    const std::string_view answer = action == PromptAction::answer ? response.reply : std::string_view{};
+    if (session_.respond_to_prompt(id, action, answer, response.error)) prompt_responses_.erase(id);
+  }
+}
+
 void Panels::prompt_tab() {
   const bool steering = session_.busy();  // This is the displayed intent for both input paths.
-  const bool can_continue = !steering && session_.can_continue();
-  const bool continuing = can_continue && continue_;
-  const bool modal = closing_ || pending_workspace_.has_value() || folder_dialog_.active() ||
-                     ImGui::GetTopMostPopupModal() != nullptr;
+  const Continuation chat = session_.continuation();
+  const ComposerView view = composer();
+  const bool has_chat = !steering && (view.blocked || chat.mode != ContinueMode::none);
+  const bool resuming = chat.mode == ContinueMode::resume;
+  const bool modal = command_modal_active();
   const bool workspace_locked = steering || modal || demo_;
   std::string& draft = steering ? steering_ : prompt_;
   AttachmentDraft& active_attachments = steering ? steering_attachments_ : prompt_attachments_;
@@ -656,9 +921,11 @@ void Panels::prompt_tab() {
   const float send_w = steering ? px(138) : px(98);
   const float stop_w = steering ? px(100) : 0;
   const float open_w = px(54);
-  const char* const continue_text = "Continue conversation";
-  const float continue_w = can_continue ? ImGui::CalcTextSize(continue_text).x + row + 2 * space : 0;
-  const float action_width = lead_w + send_w + stop_w + continue_w + space * 4;
+  const char* const fresh_text = "Send with a fresh session";
+  const float new_w = has_chat ? px(92) : 0;
+  const float fresh_w = view.offer_fresh ? ImGui::CalcTextSize(fresh_text).x + px(26) : 0;
+  const float extra_w = (has_chat ? new_w + space : 0) + (view.offer_fresh ? fresh_w + space : 0);
+  const float action_width = lead_w + send_w + stop_w + extra_w + space * 4;
   const float available_path = total - row - open_w - action_width - space * 3;
   const bool wrap_controls = available_path < px(100);
   const float path_w = wrap_controls ? std::max(px(40), total - row - open_w - 2 * space) : available_path;
@@ -687,7 +954,8 @@ void Panels::prompt_tab() {
   const float control_height = (wrap_controls ? 2 * row + gap : row);
   float draft_height = ImGui::GetContentRegionAvail().y - control_height - gap;
   if (!status.empty()) {
-    draft_height -= ImGui::CalcTextSize(status.c_str(), nullptr, false, total).y + gap;
+    draft_height -= (receipt_status ? ImGui::GetFrameHeight()
+                                    : ImGui::CalcTextSize(status.c_str(), nullptr, false, total).y) + gap;
   }
   const float chips = !demo_ && !active_attachments.items.empty()
                           ? attachment_chips_height(active_attachments, total)
@@ -696,13 +964,32 @@ void Panels::prompt_tab() {
   if (!steering && (!steering_.empty() || !steering_attachments_.items.empty())) {
     draft_height -= ImGui::GetFrameHeightWithSpacing();
   }
+  ImGui::PushFont(nullptr, kSmallSize);
+  draft_height -= ImGui::GetTextLineHeight() + gap;
+  if (!view.note.empty()) {
+    draft_height -= ImGui::CalcTextSize(view.note.c_str(), nullptr, false, total).y + gap;
+  }
+  std::string target = view.target;
+  if (const float over = ImGui::CalcTextSize(target.c_str()).x - total; over > 0) {
+    // Shorten the title, not the provider and the folder behind it.
+    const std::size_t at = target.find(chat.title);
+    if (!chat.title.empty() && at != std::string::npos) {
+      const float room = ImGui::CalcTextSize(chat.title.c_str()).x - over;
+      target.replace(at, chat.title.size(), fit_text(chat.title, std::max(room, px(60))));
+    }
+    target = fit_text(target, total);
+  }
+  ImGui::PopFont();
+  small_text(view.blocked ? palette::error : has_chat ? gold_light : ivory_shade, target);
+  if (target != view.target) ImGui::SetItemTooltip("%s", view.target.c_str());
   ImGui::BeginDisabled(modal);
   const bool enter = prompt_field(draft, std::max(px(40), draft_height), steering);
   ImGui::EndDisabled();
+  if (!view.note.empty()) small_text(view.blocked ? palette::error : ivory_shade, view.note, true);
   if (chips > 0) attachment_chips(active_attachments, total, true);
   if (!status.empty()) {
     if (receipt_status) {
-      if (ImGui::SmallButton((status + " · View activity###steering_receipt").c_str())) {
+      if (cut_button((status + " · View activity###steering_receipt").c_str(), ButtonKind::normal)) {
         agent_windows_.open_activity(session_.run(), "lead");
       }
       ImGui::SetItemTooltip("%s", last->detail.empty() ? last->body.c_str() : last->detail.c_str());
@@ -718,11 +1005,11 @@ void Panels::prompt_tab() {
     if (!demo_ && !steering_attachments_.items.empty()) {
       attachment_chips(steering_attachments_, ImGui::GetContentRegionAvail().x, false);
     }
-    if (ImGui::SmallButton("Copy draft")) {
+    if (cut_button("Copy draft", ButtonKind::normal)) {
       ImGui::SetClipboardText(compose_message(steering_, steering_attachments_).c_str());
     }
     ImGui::SameLine();
-    if (ImGui::SmallButton("Discard draft")) {
+    if (cut_button("Discard draft", ButtonKind::normal)) {
       steering_.clear();
       clear_attachments(steering_attachments_);
     }
@@ -758,11 +1045,12 @@ void Panels::prompt_tab() {
   const Config& config = session_.config();
   const std::string lead = steering && !session_.run().agents.empty()
                               ? session_.run().agents.front().provider
-                              : lead_.empty() ? config.lead : lead_;
-  const std::string lead_label = continuing ? "Lead (conversation)" : "Lead: " + provider_label(config, lead);
-  ImGui::BeginDisabled(steering || continuing || modal);
+                              : composer_provider(chat);
+  const std::string lead_label = "Lead: " + provider_label(config, lead);
+  const ProviderIdentity lead_provider = provider_identity(config, lead);
+  ImGui::BeginDisabled(steering || resuming || modal);
   ImGui::SetNextItemWidth(lead_w);
-  if (ImGui::BeginCombo("##lead", lead_label.c_str())) {
+  if (ImGui::BeginCombo("##lead", nullptr)) {
     for (const ProviderStatus& provider : session_.providers()) {
       ImGui::PushID(provider.id.c_str());
       provider_tag(config, provider.id);
@@ -770,46 +1058,63 @@ void Panels::prompt_tab() {
         lead_ = provider.id;
         submit_error_.clear();
       }
+      if (provider.id == lead) ImGui::SetItemDefaultFocus();
       if (!provider.available) small_text(ivory_shade, provider.reason, true);
       ImGui::PopID();
     }
     ImGui::EndCombo();
+  } else {
+    lead_preview(lead_provider, lead_label);
   }
-  ImGui::SetItemTooltip("The provider that plans the work and answers you");
+  if (ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip | ImGuiHoveredFlags_AllowWhenDisabled)) {
+    ImGui::SetTooltip("%s\n%s",
+                      resuming ? "This chat goes on with the provider that holds its session"
+                               : "The provider that plans the work and answers you",
+                      lead_provider.accessible_name.c_str());
+  }
   ImGui::EndDisabled();
 
-  if (can_continue) {
-    ImGui::SameLine();
-    ImGui::BeginDisabled(modal);
-    if (ImGui::Checkbox(continue_text, &continue_)) submit_error_.clear();
-    ImGui::EndDisabled();
-  }
-
   const bool can_send = !stopping_ && !modal && !pending_workspace_ && !folder_dialog_.active() &&
-                        draft_sendable(draft, active_attachments);
+                        (steering ? draft_sendable(draft, active_attachments) : view.can_send);
   const bool prompt_focus = ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows);
   const bool shortcut = can_send && prompt_focus && !path_active && !ImGui::GetIO().WantTextInput &&
                         (ImGui::Shortcut(ImGuiMod_Ctrl | ImGuiKey_Enter) ||
                          ImGui::Shortcut(ImGuiMod_Ctrl | ImGuiKey_KeypadEnter));
   ImGui::SameLine();
-  const float action_right = send_w + (steering ? stop_w + space : 0);
+  const float action_right = send_w + (steering ? stop_w + space : 0) + extra_w;
   if (ImGui::GetContentRegionAvail().x < action_right) ImGui::NewLine();
   ImGui::SetCursorPosX(ImGui::GetCursorPosX() + std::max(0.0f, ImGui::GetContentRegionAvail().x - action_right));
+  bool new_chat = false, fresh = false;
+  if (has_chat) {
+    ImGui::BeginDisabled(modal || !view.can_start_new);
+    new_chat = cut_button("New chat", ButtonKind::normal, {new_w, row});
+    ImGui::SetItemTooltip("Leave this chat and start another. This one stays in History.");
+    ImGui::EndDisabled();
+    ImGui::SameLine();
+  }
+  if (view.offer_fresh) {
+    ImGui::BeginDisabled(!can_send);
+    fresh = cut_button(fresh_text, ButtonKind::normal, {fresh_w, row});
+    ImGui::SetItemTooltip("The provider starts again and gets the earlier messages as text.");
+    ImGui::EndDisabled();
+    ImGui::SameLine();
+  }
   ImGui::BeginDisabled(!can_send);
-  const bool pressed = cut_button(steering ? "Send to lead" : ICON_FA_PLAY "  Start",
+  const bool pressed = cut_button(steering ? "Send to lead" : has_chat ? "Send" : ICON_FA_PLAY "  Start",
                                   ButtonKind::main, {send_w, row});
   ImGui::SetItemTooltip("Ctrl+Enter");
   ImGui::EndDisabled();
   if (steering) {
     ImGui::SameLine();
-    ImGui::BeginDisabled(stopping_ || modal || closing_ || pending_workspace_.has_value());
-    if (cut_button(stopping_ ? "Stopping...##stop" : "Stop##stop", ButtonKind::danger, {stop_w, row})) {
-      session_.cancel();
-      stopping_ = true;
-    }
-    ImGui::EndDisabled();
+    stop_button(modal, stop_w, row);
   }
-  if (can_send && !stopping_ && (pressed || (prompt_focus && (enter || shortcut)))) submit(steering);
+  if (can_send && !stopping_ && (pressed || (prompt_focus && (enter || shortcut)))) {
+    submit(steering);
+  } else if (can_send && fresh) {
+    submit(false, true);
+  } else if (new_chat) {
+    start_new_chat();
+  }
   ImGui::PopStyleVar();
 }
 
@@ -879,27 +1184,37 @@ void Panels::tasks_panel() {
                   is_selected ? packed(violet) : 0);
 
     const bool dim = agent.status == TaskStatus::skipped || agent.status == TaskStatus::cancelled;
-    draw_status(list, {at.x + px(17), at.y + px(8) + line / 2}, px(7), agent.status, now_ms_);
+    draw_status(list, {at.x + px(17), at.y + px(8) + line / 2}, px(7),
+                waits_for_user(run, agent.id) ? TaskStatus::waiting : agent.status, now_ms_);
     const float x = at.x + px(33), room = width - px(43);
     list->AddText({x, at.y + px(6)}, packed(ivory, dim ? 0.6f : 1),
                   fit_text(agent.title.empty() ? agent.id : agent.title, room).c_str());
     ImGui::PushFont(nullptr, kSmallSize);
     float y = at.y + px(6) + line;
-    list->AddText({x, y}, packed(status_colour(agent.status), dim ? 0.7f : 1),
-                  title_case(to_string(agent.status)).c_str());
+    const bool waits = waits_for_user(run, agent.id);
+    const std::string status = waits ? "Waiting for you" : title_case(to_string(agent.status));
+    list->AddText({x, y}, packed(waits ? gold : status_colour(agent.status), dim ? 0.7f : 1), status.c_str());
+    std::string tooltip = first_line(agent.activity);
     if (!agent.provider.empty()) {
-      const std::string provider = provider_label(config, agent.provider);
-      const float text = ImGui::CalcTextSize(provider.c_str()).x, right = at.x + width - px(10);
-      list->AddText({right - text, y}, packed(ivory_shade), provider.c_str());
-      draw_gem(list, {right - text - px(10), y + small / 2}, px(5.5f),
-               packed(provider_colour(config, agent.provider)));
+      const ProviderIdentity provider = provider_identity(config, agent.provider);
+      const float right = at.x + width - px(10);
+      const float text_room = right - x - ImGui::CalcTextSize(status.c_str()).x - px(25);
+      if (text_room >= ImGui::CalcTextSize("...").x) {
+        const std::string label = fit_text(provider_label(config, agent.provider), text_room);
+        const float left = right - ImGui::CalcTextSize(label.c_str()).x;
+        list->AddText({left, y}, packed(ivory_shade), label.c_str());
+        draw_provider_mark(list, {left - px(10), y + ImGui::GetTextLineHeight() / 2}, px(13),
+                           provider, dim ? 0.45f : 1.0f);
+      }
+      if (!tooltip.empty()) tooltip += "\n";
+      tooltip += provider.accessible_name;
     }
     if (!needs.empty()) {
       y += small;
       list->AddText({x, y}, packed(ivory_shade, 0.65f), fit_text(needs, room).c_str());
     }
     ImGui::PopFont();
-    if (!agent.activity.empty()) ImGui::SetItemTooltip("%s", first_line(agent.activity).c_str());
+    if (!tooltip.empty()) ImGui::SetItemTooltip("%s", tooltip.c_str());
     ImGui::PopID();
   }
   ImGui::End();
@@ -914,10 +1229,11 @@ void Panels::providers_panel() {
   }
   if (cut_button(ICON_FA_ROTATE "  Refresh", ButtonKind::normal)) session_.refresh_providers();
   const RunState& run = session_.run();
+  const Config& config = session_.config();
   const auto& accounts = session_.account_telemetry();
   for (const ProviderStatus& provider : session_.providers()) {
     ImGui::PushID(provider.id.c_str());
-    provider_tag(session_.config(), provider.id);
+    provider_tag(config, provider.id);
     ImGui::PushFont(fonts().strong, 0);
     ImGui::TextUnformatted(provider.label.c_str());
     ImGui::PopFont();
@@ -930,28 +1246,12 @@ void Panels::providers_panel() {
       small_text(gold_light, provider.reason, true);
     }
     small_text(ivory_shade, "Run tokens: " + provider_tokens_text(run, provider.id), true);
-    const auto account = std::ranges::find(accounts, provider.id, &AccountTelemetry::provider);
-    if (provider.id == "claude" || provider.id == "codex") {
-      small_text(gold, "Account usage");
-      usage_meter(account == accounts.end() ? std::nullopt : account->short_window, "Short-window", now_ms_);
-      usage_meter(account == accounts.end() ? std::nullopt : account->weekly_window, "Weekly", now_ms_);
-      if (provider.id == "claude" && provider.available &&
-          (account == accounts.end() || (!account->short_window && !account->weekly_window))) {
-        small_text(ivory_shade, "Updates when Claude reports usage", true);
-      }
-    } else if (provider.id == "deepseek") {
-      small_text(gold, "Remaining balance");
-      if (account == accounts.end() || account->balances.empty()) small_text(ivory_shade, "Unavailable");
-      if (account != accounts.end()) {
-        for (const BalanceAmount& balance : account->balances) {
-          wrapped(ivory, balance.currency + " " + balance.total);
-        }
-        if (account->balance_available == false) small_text(gold_light, "Balance insufficient for API calls", true);
-        meter_freshness(account->balance_observed_ms,
-                        meter_stale(account->balance_state, account->balance_observed_ms, now_ms_));
-      }
+    const auto settings = std::ranges::find(config.providers, provider.id, &ProviderConfig::id);
+    if (settings != config.providers.end()) {
+      const auto account = std::ranges::find(accounts, provider.id, &AccountTelemetry::provider);
+      draw_account(account_view(*settings, provider.available,
+                                account == accounts.end() ? nullptr : &*account, now_ms_));
     }
-    if (account != accounts.end() && !account->note.empty()) small_text(ivory_shade, account->note, true);
     ImGui::Dummy({0, px(3)});
     ImGui::PopID();
   }
@@ -982,9 +1282,13 @@ void Panels::overview() {
             "agent does.");
     return;
   }
+  if (!session_.earlier_runs().empty()) {
+    section("EARLIER IN THIS CHAT");
+    for (const auto& earlier : session_.earlier_runs()) earlier_run(*earlier);
+  }
   section("SUMMARY");
   if (!run.summary.empty()) {
-    wrapped(ivory, run.summary);
+    draw_markdown("run summary", run.summary);
     if (cut_button(ICON_FA_COPY "  Copy", ButtonKind::normal)) ImGui::SetClipboardText(run.summary.c_str());
   } else {
     wrapped(ivory_shade, ended(run.status) ? "This run ended without a summary."
@@ -1015,6 +1319,41 @@ void Panels::overview() {
   }
 }
 
+void Panels::earlier_run(const RunState& run) {
+  ImGui::PushID(run.id.c_str());
+  small_text(gold_light, "You  " + local_time(run.started_ms));
+  wrapped(ivory_shade, run.prompt);
+  small_text(status_colour(run.status), "Answer");
+  if (run.summary.empty()) {
+    wrapped(ivory_shade, "This run ended without a summary.");
+  } else {
+    draw_markdown("answer", run.summary);
+  }
+  if (run.agents.size() > 1 && ImGui::TreeNodeEx("Tasks", ImGuiTreeNodeFlags_SpanAvailWidth)) {
+    for (std::size_t i = 1; i < run.agents.size(); ++i) {
+      const AgentState& agent = run.agents[i];
+      ImGui::PushID(static_cast<int>(i));
+      status_icon(agent.status, now_ms_, 6);
+      wrapped(ivory, agent.title.empty() ? agent.id : agent.title);
+      small_text(status_colour(agent.status), title_case(to_string(agent.status)));
+      if (!agent.summary.empty()) wrapped(ivory_shade, agent.summary);
+      for (std::size_t version = 0; version < agent.reports.size(); ++version) {
+        ImGui::PushID(static_cast<int>(version));
+        const std::string label = agent.reports.size() == 1 ? "Report" : "Report " + std::to_string(version + 1);
+        if (ImGui::TreeNodeEx("report", ImGuiTreeNodeFlags_SpanAvailWidth, "%s", label.c_str())) {
+          draw_report(run, agent.reports[version].report);
+          ImGui::TreePop();
+        }
+        ImGui::PopID();
+      }
+      ImGui::PopID();
+    }
+    ImGui::TreePop();
+  }
+  ImGui::Dummy({0, px(4)});
+  ImGui::PopID();
+}
+
 void Panels::message_row(const MessageState& state) {
   const Message& message = state.message;
   const std::uint32_t tint = message_colour(message.kind);
@@ -1024,7 +1363,7 @@ void Panels::message_row(const MessageState& state) {
   right_text(ivory_shade, time_text(state.sent_ms - session_.run().started_ms));
   small_text(ivory_shade, agent_name(message.from) + "  " ICON_FA_ARROW_RIGHT "  " + agent_name(message.to),
              true);
-  wrapped(ivory, message.body);
+  draw_markdown("body", message.body);
   if (state.state == MessageState::State::dropped) {
     small_text(gold_light, "Not delivered: " + state.reason, true);
   }
@@ -1065,6 +1404,11 @@ void Panels::agent_details(const AgentState& agent) {
     fact("Provider");
     if (!agent.provider.empty()) provider_tag(config, agent.provider);
     ImGui::TextUnformatted(provider_label(config, agent.provider).c_str());
+    const ModelText model = model_text(current_model(run, agent));
+    fact("Model");
+    wrapped(ivory, model.model);
+    fact("Reasoning");
+    wrapped(ivory, model.effort);
     fact("Run tokens");
     wrapped(ivory, agent_tokens_text(agent));
     ImGui::EndTable();
@@ -1084,15 +1428,19 @@ void Panels::agent_details(const AgentState& agent) {
     ImGui::PopStyleColor();
     if (open) {
       const float room = std::max(ImGui::GetContentRegionAvail().y * 0.4f, px(80));
-      const float need = ImGui::CalcTextSize(instructions->c_str(), nullptr, false,
-                                             ImGui::GetContentRegionAvail().x - px(12)).y;
-      ImGui::BeginChild("instructions", {0, std::min(need + px(4), room)});
-      wrapped(ivory_shade, *instructions);
+      ImGui::SetNextWindowSizeConstraints({0, 0}, {FLT_MAX, room});
+      if (ImGui::BeginChild("instructions", {0, 0}, ImGuiChildFlags_AutoResizeY)) {
+        if (agent.id == "lead") {
+          wrapped(ivory_shade, *instructions);   // what the user typed, as typed
+        } else {
+          draw_markdown("instructions", *instructions, {.colour = ivory_shade});
+        }
+      }
       ImGui::EndChild();
       ImGui::TreePop();
     }
   }
-  if (ImGui::BeginTabBar("agent_tabs")) {
+  if (begin_tabs("agent_tabs")) {
     if (ImGui::BeginTabItem("Transcript")) {
       transcript(agent);
       ImGui::EndTabItem();
@@ -1102,7 +1450,7 @@ void Panels::agent_details(const AgentState& agent) {
       reports(agent);
       ImGui::EndTabItem();
     }
-    ImGui::EndTabBar();
+    end_tabs();
   }
   if (back) selected_.clear();
 }
@@ -1128,49 +1476,17 @@ void Panels::reports(const AgentState& agent) {
   ImGui::SetNextItemWidth(-1);
   if (ImGui::BeginCombo("##report_version", label(report_version_).c_str())) {
     for (std::size_t i = agent.reports.size(); i-- > 0;) {
+      provider_tag(session_.config(), agent.reports[i].provider);
       if (ImGui::Selectable(label(i).c_str(), i == report_version_)) report_version_ = i;
       if (i == report_version_) ImGui::SetItemDefaultFocus();
     }
     ImGui::EndCombo();
   }
-  const auto status = [](ReportStatus value) {
-    switch (value) {
-      case ReportStatus::done: return "Done";
-      case ReportStatus::waiting: return "Waiting";
-      case ReportStatus::failed: return "Failed";
-    }
-    return "";
-  };
   const Report& report = agent.reports[report_version_].report;
   const std::string source = agent.id + "/" + std::to_string(started) + "/" + std::to_string(report_version_);
   ImGui::PushID(source.c_str());
   if (ImGui::BeginChild("report", {0, 0})) {
-    small_text(gold, status(report.status));
-    if (report.verdict == Verdict::approved) small_text(success, "Approved");
-    if (report.verdict == Verdict::changes_requested) small_text(gold_light, "Changes requested");
-    if (!report.summary.empty()) wrapped(ivory, report.summary);
-    if (!report.report.empty()) {
-      wrapped(ivory_shade, report.report);
-      if (ImGui::SmallButton("Copy report")) ImGui::SetClipboardText(report.report.c_str());
-    }
-    if (!report.files_changed.empty()) {
-      section("FILES CHANGED");
-      for (const std::string& path : report.files_changed) wrapped(ivory_shade, path);
-    }
-    if (!report.findings.empty()) {
-      section("FINDINGS");
-      for (const Finding& finding : report.findings) {
-        small_text(finding.blocker ? palette::error : gold, (finding.blocker ? "Blocker · " : "Note · ") + finding.task, true);
-        wrapped(ivory_shade, finding.body);
-      }
-    }
-    if (!report.messages.empty()) {
-      section("MESSAGES");
-      for (const OutMessage& message : report.messages) {
-        small_text(cyan, title_case(to_string(message.kind)) + " to " + agent_name(message.to), true);
-        wrapped(ivory_shade, message.body);
-      }
-    }
+    draw_report(session_.run(), report);
   }
   ImGui::EndChild();
   ImGui::PopID();
@@ -1178,53 +1494,43 @@ void Panels::reports(const AgentState& agent) {
 
 void Panels::transcript(const AgentState& agent) {
   ImGui::BeginChild("transcript", {0, 0});
-  const float width = ImGui::GetContentRegionAvail().x;
-  const bool other_agent = shown_agent_ != agent.id || heights_.size() > agent.transcript.size();
+  const RunState& run = session_.run();
+  const std::string shown = run.id + "/" + std::to_string(run.started_ms) + "/" + agent.id;
+  const bool other_agent = shown_agent_ != shown;
   if (other_agent) {
-    shown_agent_ = agent.id;
+    shown_agent_ = shown;
     clicked_.clear();
     follow_ = true;
   } else {
     // At the end it follows; scrolling up by any means leaves the end.
     follow_ = ImGui::GetScrollY() >= ImGui::GetScrollMaxY() - 1;
   }
-  if (other_agent || shown_width_ != width) heights_.clear();
-  shown_width_ = width;
-
   if (agent.transcript.empty()) {
     wrapped(ivory_shade, agent.status == TaskStatus::pending ? "Waiting for its turn." : "Nothing yet.");
   }
-  ImGui::PushFont(fonts().mono, kMonoSize);
+  ImGui::PushID(shown.c_str());
+  heights_.begin(follow_);
   for (std::size_t i = 0; i < agent.transcript.size(); ++i) {
     const TranscriptEntry& item = agent.transcript[i];
-    // Finished entries out of sight keep the height they had and are not laid out.
-    const float top = ImGui::GetCursorPosY();
-    if (i < heights_.size() && item.finished) {
-      const float y = top - ImGui::GetScrollY();
-      if (y + heights_[i] < -px(50) || y > ImGui::GetWindowHeight() + px(50)) {
-        ImGui::Dummy({0, heights_[i] - ImGui::GetStyle().ItemSpacing.y});
-        continue;
-      }
-    }
+    const bool clicked = std::ranges::find(clicked_, i) != clicked_.end();
+    const std::uint64_t signature = row_signature(
+        {shown}, {i, item.text.size(), item.detail.size(), item.finished, item.error, clicked});
+    if (heights_.skip(signature, item.finished)) continue;
     ImGui::PushID(static_cast<int>(i));
-    entry(item, i);
+    entry(agent, item, i);
     ImGui::PopID();
-    const float height = ImGui::GetCursorPosY() - top;
-    if (i < heights_.size()) {
-      heights_[i] = height;
-    } else {
-      heights_.push_back(height);
-    }
+    heights_.done();
   }
-  ImGui::PopFont();
+  heights_.end(agent.transcript.size());
+  ImGui::PopID();
   if (follow_) ImGui::SetScrollHereY(1);
   ImGui::EndChild();
 }
 
-void Panels::entry(const TranscriptEntry& item, std::size_t index) {
+void Panels::entry(const AgentState& agent, const TranscriptEntry& item, std::size_t index) {
   std::uint32_t tint = ivory_shade;
   std::string head, body = item.text;
-  const SteeringEntry* steer = steering_for_entry(session_.run(), shown_agent_, item);
+  const SteeringEntry* steer = steering_for_entry(session_.run(), agent.id, item);
   if (item.kind == EntryKind::message_in || item.kind == EntryKind::message_out) {
     const bool out = item.kind == EntryKind::message_out;
     head = out ? "Message sent" : "Message received";
@@ -1250,6 +1556,9 @@ void Panels::entry(const TranscriptEntry& item, std::size_t index) {
     tint = item.error ? palette::error : item.finished ? slate_light : cyan;
   }
 
+  // What a model wrote is markdown and brings its own copy menu. The rest is literal.
+  const bool written = !steer && (item.kind == EntryKind::text || item.kind == EntryKind::message_in ||
+                                  item.kind == EntryKind::message_out);
   const ImVec2 at = ImGui::GetCursorScreenPos();
   const std::string time = time_text(item.time_ms - session_.run().started_ms);
   ImGui::BeginGroup();
@@ -1259,9 +1568,11 @@ void Panels::entry(const TranscriptEntry& item, std::size_t index) {
                 : item.finished ? TaskStatus::done
                                 : TaskStatus::running,
                 now_ms_, 5.5f);
+    ImGui::PushFont(fonts().mono, kMonoSize);
     ImGui::PushStyleColor(ImGuiCol_Text, rgba(cyan_core));
-    ImGui::TextUnformatted(fit_text(item.text, ImGui::GetContentRegionAvail().x - px(46)).c_str());
+    ImGui::TextUnformatted(fit_text(first_line(item.text), ImGui::GetContentRegionAvail().x - px(46)).c_str());
     ImGui::PopStyleColor();
+    ImGui::PopFont();
     if (!item.detail.empty()) {
       if (ImGui::IsItemHovered()) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
       ImGui::SetItemTooltip("%s\nClick to show or hide the result", item.text.c_str());
@@ -1277,11 +1588,7 @@ void Panels::entry(const TranscriptEntry& item, std::size_t index) {
     right_text(ivory_shade, time);
     // A failed tool shows its result from the start, the others after a click.
     const bool clicked = std::find(clicked_.begin(), clicked_.end(), index) != clicked_.end();
-    if (!item.detail.empty() && clicked != item.error) {
-      ImGui::PushFont(nullptr, kMonoSize - 1);
-      wrapped(ivory_shade, item.detail);
-      ImGui::PopFont();
-    }
+    if (!item.detail.empty() && clicked != item.error) draw_code("result", item.detail, {}, px(240));
   } else {
     if (!head.empty()) {
       ImGui::PushFont(fonts().text, kSmallSize);
@@ -1289,7 +1596,11 @@ void Panels::entry(const TranscriptEntry& item, std::size_t index) {
       ImGui::PopFont();
       right_text(ivory_shade, time);
     }
-    wrapped(ivory, body);
+    if (written) {
+      draw_markdown("body", body);
+    } else {
+      wrapped(ivory, body);
+    }
     if (steer && !item.detail.empty()) wrapped(ivory_shade, item.detail);
   }
   ImGui::Unindent(px(12));
@@ -1297,7 +1608,7 @@ void Panels::entry(const TranscriptEntry& item, std::size_t index) {
   ImGui::GetWindowDrawList()->AddRectFilled({at.x + px(2), at.y + px(1)},
                                             {at.x + px(4.5f), ImGui::GetItemRectMax().y},
                                             packed(tint, item.kind == EntryKind::text ? 0.35f : 0.9f));
-  if (ImGui::BeginPopupContextItem("copy")) {
+  if (!written && ImGui::BeginPopupContextItem("copy")) {
     ImGui::PushFont(fonts().text, kTextSize);
     if (ImGui::MenuItem("Copy")) {
       ImGui::SetClipboardText((item.detail.empty() ? body : body + "\n" + item.detail).c_str());
@@ -1324,21 +1635,26 @@ void Panels::settings_panel() {
   if (!session_.config_error().empty()) wrapped(palette::error, session_.config_error());
 
   section("LEAD");
+  const ProviderIdentity lead_provider = provider_identity(draft_, draft_.lead);
   ImGui::SetNextItemWidth(-1);
-  if (ImGui::BeginCombo("##lead", provider_label(draft_, draft_.lead).c_str())) {
+  if (ImGui::BeginCombo("##lead", nullptr)) {
     for (const ProviderConfig& provider : draft_.providers) {
       ImGui::PushID(provider.id.c_str());
       provider_tag(draft_, provider.id);
       if (ImGui::Selectable(provider.label.c_str(), provider.id == draft_.lead)) draft_.lead = provider.id;
+      if (provider.id == draft_.lead) ImGui::SetItemDefaultFocus();
       ImGui::PopID();
     }
     ImGui::EndCombo();
+  } else {
+    lead_preview(lead_provider, provider_label(draft_, draft_.lead));
+    ImGui::SetItemTooltip("%s", lead_provider.accessible_name.c_str());
   }
 
   section("SHELL ACCESS");
   ImGui::Checkbox("Allow commands", &draft_.allow_shell);
   small_text(draft_.allow_shell ? gold_light : ivory_shade,
-             "Claude and DeepSeek agents may run any command in the workspace without asking.", true);
+             "Claude and DeepSeek agents may run commands without asking. Off: every command asks.", true);
 
   section("LIMITS");
   const auto limit = [](const char* name, int& value, int low, int high) {
@@ -1416,6 +1732,19 @@ void Panels::provider_settings(ProviderConfig& provider, std::size_t index) {
     field("Path", "Found automatically", provider.exe);
     field("Model", "The program's own default", provider.model);
     field("Effort", "The program's own default", provider.effort);
+    small_text(ivory_shade, "Compact context at (tokens)");
+    if (provider.id == "deepseek") {
+      ImGui::TextUnformatted("1,000,000 (fixed)");
+    } else {
+      ImGui::SetNextItemWidth(-1);
+      ImGui::InputInt("##compact", &provider.auto_compact_tokens, 10'000, 100'000);
+      if (ImGui::IsItemDeactivatedAfterEdit() && provider.auto_compact_tokens != 0) {
+        provider.auto_compact_tokens =
+            provider.auto_compact_tokens < 0
+                ? 0 : std::clamp(provider.auto_compact_tokens, kMinAutoCompact, kMaxAutoCompact);
+      }
+      small_text(ivory_shade, "0 uses the CLI's own rule");
+    }
     field("Key variable", "Name of an environment variable", provider.api_key_env);
     if (status && !status->key_source.empty()) {
       small_text(success, status->key_source == "process"
@@ -1442,12 +1771,15 @@ void Panels::history_panel() {
     history_loaded_ = true;
   }
   const bool busy = session_.busy();
+  ImGui::BeginDisabled(busy);
+  if (cut_button(ICON_FA_PLUS "  New chat", ButtonKind::normal)) start_new_chat();
+  ImGui::EndDisabled();
   if (!history_error_.empty()) wrapped(palette::error, history_error_);
   if (history_.empty()) {
-    section("NO SAVED RUNS");
-    wrapped(ivory_shade, "Finished runs are kept here. Opening one shows it on the floor.");
+    section("NO SAVED CHATS");
+    wrapped(ivory_shade, "Chats are kept here. Open one to see it and to go on with it.");
   } else if (busy) {
-    small_text(ivory_shade, "Saved runs can be opened when this run has ended.", true);
+    small_text(ivory_shade, "Chats can be opened when this run has ended.", true);
   }
   ImGui::BeginDisabled(busy);
   for (const RunInfo& run : history_) {
@@ -1461,6 +1793,9 @@ void Panels::history_panel() {
         history_error_.clear();
         last_steering_id_.clear();
         selected_.clear();
+        lead_.clear();
+        submit_error_.clear();
+        focus_prompt_ = true;
       }
     }
     const bool hot = row_is_hot();
@@ -1470,7 +1805,7 @@ void Panels::history_panel() {
     const float x = at.x + px(33), room = width - px(43);
     list->AddText({x, at.y + px(5)}, ImGui::GetColorU32(rgba(ivory)), fit_text(run.prompt, room).c_str());
     ImGui::PushFont(nullptr, kSmallSize);
-    const std::string when = local_time(run.started_ms) + "  " + title_case(to_string(run.status));
+    const std::string when = local_time(run.started_ms) + "  " + title_case(history_detail(run, session_.workspace()));
     list->AddText({x, at.y + px(5) + line}, ImGui::GetColorU32(rgba(ivory_shade)), fit_text(when, room).c_str());
     ImGui::PopFont();
     ImGui::SetItemTooltip("%s\n%s", run.prompt.c_str(), run.workspace.c_str());

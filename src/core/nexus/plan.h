@@ -19,6 +19,7 @@ struct PlanTask {
 struct Plan {
   std::string reply;
   std::vector<PlanTask> tasks;
+  std::string user_question;
 };
 struct PlanRules {
   std::vector<std::string> providers;      // known ids, available or not
@@ -34,6 +35,7 @@ struct Report {
   std::vector<OutMessage> messages;
   Verdict verdict = Verdict::none;
   std::vector<Finding> findings;
+  std::string user_question;
 };
 
 const std::string& plan_schema();          // JSON Schema text of section 5

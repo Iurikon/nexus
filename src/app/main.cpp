@@ -141,6 +141,7 @@ void run_window(const AppArgs& args, Session& session, Panels& panels) {
   int rate = 0;
   while (!panels.may_close()) {
     session.update();
+    panels.call_for_attention();
     const bool close = WindowShouldClose();
     if (close) panels.ask_to_close();
     if (IsWindowMinimized()) {

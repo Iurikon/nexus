@@ -11,6 +11,7 @@
 #include <raymath.h>
 #include <rlgl.h>
 
+#include <app/agent_windows.h>
 #include <app/theme.h>
 
 namespace nexus::app {
@@ -579,8 +580,13 @@ void FloorView::draw_labels(const RunState& run, const Config& config, std::int6
   const float s = camera_.zoom;
   const float usual = std::clamp(300 * s, px(118), px(250));
   const bool with_activity = s >= 0.6f;
-  const float pad = px(7), icon = px(5), text_x = pad * 2 + icon * 2;
+  const float pad = px(7), icon = px(5), mark_size = px(13);
+  const float mark_x = pad + icon * 2 + px(4);
+  const float marked_text_x = mark_x + mark_size + px(5);
   const float label_height = px(kSmallSize + 6 + (with_activity ? kSmallSize : 0));
+  const bool floor_hovered = ImGui::IsItemHovered();
+  const AgentState* hovered_label = nullptr;
+  std::string label_tooltip, desk_tooltip;
   for (std::size_t i = 0; i < desks_.size(); ++i) {
     const AgentState& agent = run.agents[i];
     const bool is_selected = agent.id == selected;
@@ -594,6 +600,9 @@ void FloorView::draw_labels(const RunState& run, const Config& config, std::int6
     }
     const bool dim = agent.status == TaskStatus::skipped || agent.status == TaskStatus::cancelled;
     const Vec2 at = screen({desks_[i].centre.x + 28, desks_[i].centre.y - 166});
+    const ProviderIdentity provider = provider_identity(config, agent.provider);
+    const bool with_mark = !agent.provider.empty() && widest >= marked_text_x + pad;
+    const float text_x = with_mark ? marked_text_x : pad * 2 + icon * 2;
 
     std::string full_title = first_line(agent.title);
     if (full_title.empty()) full_title = agent.id;
@@ -612,24 +621,58 @@ void FloorView::draw_labels(const RunState& run, const Config& config, std::int6
       activity_size = ImGui::CalcTextSize(activity.c_str());
       ImGui::PopFont();
     }
-    const float w = std::round(text_x + (title.empty() ? 0 : std::max(title_size.x, activity_size.x) + pad));
+    const float content_width = title.empty() ? (with_mark ? marked_text_x + pad : text_x)
+                                              : text_x + std::max(title_size.x, activity_size.x) + pad;
+    const float w = std::round(content_width);
     const float h = std::round(title_size.y + activity_size.y + px(5));
     const ImVec2 min{std::round(left + at.x - w / 2), std::round(top + at.y - h + title_size.y / 2)};
     const ImVec2 max{min.x + w, min.y + h};
     const float alpha = dim ? 0.65f : 1.0f;
     draw_cut_rect(list, min, max, px(5), packed(palette::obsidian, 0.88f * alpha),
                   is_selected ? packed(palette::ivory)
-                              : packed(provider_colour(config, agent.provider), 0.6f * alpha));
-    draw_status(list, {min.x + pad + icon, min.y + px(2.5f) + title_size.y / 2}, icon, agent.status, now_ms);
+                              : packed(provider.colour, 0.6f * alpha));
+    const float line_centre = min.y + px(2.5f) + title_size.y / 2;
+    draw_status(list, {min.x + pad + icon, line_centre}, icon, agent.status, now_ms);
+    if (with_mark) {
+      draw_provider_mark(list, {min.x + mark_x + mark_size / 2, line_centre}, mark_size, provider,
+                         dim ? 0.45f : 1.0f);
+    }
     list->AddText(fonts().strong, px(kSmallSize), {min.x + text_x, min.y + px(2)},
                   packed(palette::ivory, alpha), title.c_str());
     if (!activity.empty()) {
       list->AddText(fonts().text, px(kSmallSize - 1), {min.x + text_x, min.y + px(2) + title_size.y},
                     packed(palette::ivory_shade, 0.9f * alpha), activity.c_str());
     }
-    if (is_hovered && (title != full_title || activity != full_activity) &&
-        ImGui::IsItemHovered(ImGuiHoveredFlags_DelayNormal)) {
-      ImGui::SetTooltip("%s%s%s", full_title.c_str(), full_activity.empty() ? "" : "\n", full_activity.c_str());
+    if (floor_hovered) {
+      const bool over_label = ImGui::IsMouseHoveringRect(min, max);
+      const bool truncated = title != full_title || activity != full_activity;
+      if (over_label) {
+        hovered_label = &agent;
+        label_tooltip.clear();
+      }
+      if ((over_label && !agent.provider.empty()) || ((over_label || is_hovered) && truncated)) {
+        std::string& tooltip = over_label ? label_tooltip : desk_tooltip;
+        tooltip = full_title;
+        if (!full_activity.empty()) tooltip += "\n" + full_activity;
+        if (!agent.provider.empty()) tooltip += "\n" + provider.accessible_name;
+        const ModelText model = model_text(current_model(agent));
+        tooltip += "\nModel: " + model.model + "\nReasoning: " + model.effort;
+      }
+    }
+  }
+  if (hovered_label) {
+    const double now = ImGui::GetTime();
+    if (tooltip_label_ != hovered_label->id) {
+      tooltip_label_ = hovered_label->id;
+      tooltip_label_since_ = now;
+    }
+    if (!label_tooltip.empty() && now - tooltip_label_since_ >= ImGui::GetStyle().HoverDelayNormal) {
+      ImGui::SetTooltip("%s", label_tooltip.c_str());
+    }
+  } else {
+    tooltip_label_.clear();
+    if (!desk_tooltip.empty() && ImGui::IsItemHovered(ImGuiHoveredFlags_DelayNormal)) {
+      ImGui::SetTooltip("%s", desk_tooltip.c_str());
     }
   }
 }

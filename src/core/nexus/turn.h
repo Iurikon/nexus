@@ -21,13 +21,15 @@ struct TurnRequest {
   Access access = Access::read;
   std::filesystem::path workspace;
   bool live_lead = false;
+  std::vector<std::string> paths;
 };
 
 enum class TurnOutcome { ok, failed, cancelled, timed_out, unavailable, limited };
 enum class TurnEventKind {
   session, text, tool_started, tool_finished, usage, notice, finished,
-  steer_accepted, steer_retry, steer_uncertain, text_delta, tokens
+  steer_accepted, steer_retry, steer_uncertain, text_delta, tokens, approval_opened, approval_closed, model
 };
+enum class ApprovalDecision { approve_once, deny };
 enum class SteerOffer { submitted, unsupported, not_ready };
 
 struct TurnEvent {
@@ -40,6 +42,9 @@ struct TurnEvent {
   TurnOutcome outcome = TurnOutcome::ok;   // finished only
   std::string result;                      // finished and ok: the final answer
   TokenSnapshot tokens;
+  std::optional<UserPrompt> prompt;
+  ModelInfo model;
+  bool session_lost = false;
 };
 
 // Used from one thread. start and cancel return at once and do not throw.
@@ -51,6 +56,7 @@ class TurnRunner {
   virtual void start(std::uint64_t id, const TurnRequest&) = 0;
   virtual void cancel(std::uint64_t id) = 0;
   virtual std::vector<TurnEvent> poll() = 0;
+  virtual bool respond_to_approval(std::uint64_t turn, std::string_view handle, ApprovalDecision);
   virtual SteerOffer steer(std::uint64_t turn, std::string_view id, std::string_view text);
   virtual void refresh_account(std::string_view provider);
   virtual std::vector<AccountTelemetry> poll_account();

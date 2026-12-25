@@ -19,6 +19,7 @@ struct ProcessSpec {
   std::string stdin_text;                  // written, then the pipe is closed
   std::chrono::milliseconds idle_timeout{0};    // no output for this long; 0: none
   std::chrono::milliseconds total_timeout{0};   // 0: none
+  std::function<bool()> waiting;                 // pauses limits while a permission prompt is open
 };
 
 struct ProcessExit {

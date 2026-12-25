@@ -1,5 +1,6 @@
 // Done checks E1 to E6 of docs/design/nexus.md. Expected values come from the
-// tables under nexus/events.h in section 4 and the roles of section 3.
+// tables under nexus/events.h in section 4 and the roles of section 3. The model of a turn
+// follows docs/design/provider-usage-and-marks.md, section 3 and checks M1, M6 and M7.
 #include <doctest/doctest.h>
 
 #include <cstdint>
@@ -112,6 +113,13 @@ void check_same(const Event& a, const Event& b) {
     CHECK(a.usage->input_tokens == b.usage->input_tokens);
     CHECK(a.usage->output_tokens == b.usage->output_tokens);
     CHECK(a.usage->cost_usd == b.usage->cost_usd);
+  }
+  REQUIRE(a.model.has_value() == b.model.has_value());
+  if (a.model) {
+    CHECK(a.model->model == b.model->model);
+    CHECK(a.model->effort == b.model->effort);
+    CHECK(a.model->model_reported == b.model->model_reported);
+    CHECK(a.model->effort_reported == b.model->effort_reported);
   }
   REQUIRE(a.message.has_value() == b.message.has_value());
   if (a.message) {
@@ -1091,4 +1099,297 @@ TEST_CASE("E6 the names of statuses and message kinds") {
       {MessageKind::findings, "findings"},
   };
   for (const auto& [kind, name] : kinds) CHECK(std::string(to_string(kind)) == name);
+}
+
+// ---- M1, M6, M7: the model and reasoning level of a turn -------------------------------
+
+namespace {
+
+Event turn_started(const std::string& id, const std::string& provider, std::uint64_t turn) {
+  Event e = on(EventKind::turn_started, id, "", "work");
+  e.provider = provider;
+  e.turn = turn;
+  return e;
+}
+
+Event model_event(const std::string& id, std::uint64_t turn, const std::string& model,
+                  bool model_reported, const std::string& effort = "",
+                  bool effort_reported = false) {
+  Event e = on(EventKind::model, id);
+  e.turn = turn;
+  ModelInfo info;
+  info.model = model;
+  info.effort = effort;
+  info.model_reported = model_reported;
+  info.effort_reported = effort_reported;
+  e.model = info;
+  return e;
+}
+
+void check_model(const RunState& run, const std::string& model, bool model_reported,
+                 const std::string& effort, bool effort_reported) {
+  const std::optional<ModelInfo> info = current_model(agent(run, "t1"));
+  REQUIRE(info.has_value());
+  CHECK(info->model == model);
+  CHECK(info->model_reported == model_reported);
+  CHECK(info->effort == effort);
+  CHECK(info->effort_reported == effort_reported);
+}
+
+}  // namespace
+
+TEST_CASE("M1 a model event survives as a line, and a wrong type makes the line invalid") {
+  Event event = model_event("t1", 3, "claude-haiku-5-5", true, "high", false);
+  event.seq = 7;
+  event.time_ms = 1;
+  event.provider = "claude";
+  CHECK(line_as_json(event) == json::parse(R"({"seq":7,"time_ms":1,"kind":"model","agent":"t1",
+      "provider":"claude","turn":3,"model":{"model":"claude-haiku-5-5","model_reported":true,
+      "effort":"high","effort_reported":false}})"));
+  check_round_trip(event);
+
+  // Empty and false fields are written too.
+  event.model = ModelInfo{};
+  CHECK(line_as_json(event)["model"] == json::parse(
+      R"({"model":"","model_reported":false,"effort":"","effort_reported":false})"));
+  check_round_trip(event);
+
+  CHECK_FALSE(event_from_line(
+      R"({"seq":7,"time_ms":1,"kind":"model","agent":"t1","turn":3,"model":"x"})").has_value());
+  CHECK_FALSE(event_from_line(
+      R"({"seq":7,"time_ms":1,"kind":"model","agent":"t1","turn":3,"model":{"model":5}})")
+                  .has_value());
+}
+
+TEST_CASE("M1 a run saved without model events has no current model") {
+  RunState run = planned();
+  CHECK_FALSE(current_model(agent(run, "t1")).has_value());
+  apply(run, turn_started("t1", "codex", 1));
+  apply(run, on(EventKind::text, "t1", "Working"));
+  CHECK_FALSE(current_model(agent(run, "t1")).has_value());
+
+  // An event of this kind without the value changes nothing.
+  Event empty = model_event("t1", 1, "", false);
+  empty.model.reset();
+  apply(run, empty);
+  CHECK_FALSE(current_model(agent(run, "t1")).has_value());
+}
+
+TEST_CASE("M6 a reported value beats a setting, the latest report wins, for each field") {
+  RunState run = planned();
+  apply(run, turn_started("t1", "codex", 1));
+  apply(run, model_event("t1", 1, "setting-a", false, "high"));
+  check_model(run, "setting-a", false, "high", false);
+  apply(run, model_event("t1", 1, "model-a", true, "high"));
+  check_model(run, "model-a", true, "high", false);
+  apply(run, model_event("t1", 1, "setting-s", false, "low"));
+  check_model(run, "model-a", true, "low", false);
+  apply(run, model_event("t1", 1, "model-b", true));
+  check_model(run, "model-b", true, "low", false);
+  apply(run, model_event("t1", 1, "", false, "medium", true));
+  check_model(run, "model-b", true, "medium", true);
+  // An empty value clears nothing, even when it is marked as reported.
+  apply(run, model_event("t1", 1, "", true, "", true));
+  check_model(run, "model-b", true, "medium", true);
+
+  apply(run, turn_started("t1", "codex", 2));
+  apply(run, model_event("t1", 2, "model-c", true));
+  apply(run, model_event("t1", 1, "model-late", true));
+  check_model(run, "model-c", true, "", false);
+  CHECK(agent(run, "t1").turn_models.at(1).model == "model-late");
+
+  // A turn that never started is ignored.
+  apply(run, model_event("t1", 9, "model-x", true));
+  CHECK(agent(run, "t1").turn_models.count(9) == 0);
+  check_model(run, "model-c", true, "", false);
+}
+
+TEST_CASE("M7 a new turn or a new provider starts without a model") {
+  RunState run = planned();
+  apply(run, turn_started("t1", "claude", 1));
+  apply(run, task_status("t1", TaskStatus::running, 300, "claude"));
+  apply(run, model_event("t1", 1, "model-a", true, "high"));
+  check_model(run, "model-a", true, "high", false);
+
+  RunState next = run;
+  apply(next, turn_started("t1", "claude", 2));
+  CHECK_FALSE(current_model(agent(next, "t1")).has_value());
+
+  apply(run, task_status("t1", TaskStatus::running, 400, "codex"));
+  REQUIRE(agent(run, "t1").provider == "codex");
+  CHECK_FALSE(current_model(agent(run, "t1")).has_value());
+  apply(run, turn_started("t1", "codex", 2));
+  CHECK_FALSE(current_model(agent(run, "t1")).has_value());
+  apply(run, model_event("t1", 2, "gpt-x", false));
+  check_model(run, "gpt-x", false, "", false);
+}
+
+// ---- PromptKind::read, parent and models on run_started (chat-markdown-chrome design) ------
+
+TEST_CASE("E1 the prompt kinds include read and survive a line") {
+  const std::vector<std::pair<PromptKind, std::string>> kinds = {
+      {PromptKind::command, "command"},
+      {PromptKind::file_change, "file_change"},
+      {PromptKind::question, "question"},
+      {PromptKind::read, "read"},
+  };
+  for (const auto& [kind, name] : kinds) {
+    CAPTURE(name);
+    Event event = make(EventKind::prompt_opened, 1);
+    event.agent = "t1";
+    event.provider = "claude";
+    event.turn = 1;
+    UserPrompt prompt;
+    prompt.id = "p1";
+    prompt.kind = kind;
+    prompt.state = PromptState::pending;
+    event.prompt = prompt;
+    const json line = line_as_json(event);
+    CHECK(line["prompt"].value("kind", "") == name);
+    const auto back = event_from_line(to_line(event));
+    REQUIRE(back.has_value());
+    REQUIRE(back->prompt.has_value());
+    CHECK(back->prompt->kind == kind);
+  }
+}
+
+TEST_CASE("E1 run_started carries parent and models, and leaves them out when empty") {
+  Event event = run_started();
+  event.parent = "20261224-010000-0001";
+  event.models = {{"claude", ModelInfo{"claude-x", "high", false, false}},
+                  {"codex", ModelInfo{"gpt-x", "medium", true, false}}};
+  const json line = line_as_json(event);
+  CHECK(line.value("parent", "") == "20261224-010000-0001");
+  REQUIRE(line.contains("models"));
+  CHECK(line["models"]["claude"].value("model", "") == "claude-x");
+  CHECK(line["models"]["claude"].value("effort", "") == "high");
+  CHECK(line["models"]["claude"].value("model_reported", true) == false);
+  CHECK(line["models"]["codex"].value("model_reported", true) == true);
+
+  const auto back = event_from_line(to_line(event));
+  REQUIRE(back.has_value());
+  CHECK(back->parent == event.parent);
+  REQUIRE(back->models.size() == 2);
+  CHECK(back->models.at("claude").model == "claude-x");
+  CHECK(back->models.at("claude").effort == "high");
+  CHECK(back->models.at("claude").model_reported == false);
+  CHECK(back->models.at("codex").model == "gpt-x");
+  CHECK(back->models.at("codex").model_reported == true);
+  CHECK(back->models.at("codex").effort_reported == false);
+
+  Event empty = run_started();
+  const json plain = line_as_json(empty);
+  CHECK_FALSE(plain.contains("parent"));
+  CHECK_FALSE(plain.contains("models"));
+  const auto plain_back = event_from_line(to_line(empty));
+  REQUIRE(plain_back.has_value());
+  CHECK(plain_back->parent.empty());
+  CHECK(plain_back->models.empty());
+
+  // The wrong type of either new field makes the line invalid.
+  json broken = line;
+  broken["parent"] = 7;
+  CHECK_FALSE(event_from_line(broken.dump()).has_value());
+  broken = line;
+  broken["models"] = "x";
+  CHECK_FALSE(event_from_line(broken.dump()).has_value());
+}
+
+// ---- V1 to V3: visible configured models -------------------------------------------------
+
+TEST_CASE("V1 before the first model event a running agent has the configured values, unconfirmed") {
+  RunState run;
+  Event start = run_started();
+  start.models = {{"claude", ModelInfo{"claude-config", "high", false, false}},
+                  {"codex", ModelInfo{"gpt-config", "medium", false, false}}};
+  apply(run, start);
+  apply(run, plan_ready());
+  apply(run, turn_started("lead", "claude", 1));
+
+  const std::optional<ModelInfo> lead = current_model(run, agent(run, "lead"));
+  REQUIRE(lead.has_value());
+  CHECK(lead->model == "claude-config");
+  CHECK(lead->model_reported == false);
+  CHECK(lead->effort == "high");
+  CHECK(lead->effort_reported == false);
+
+  // A pending task gets its own provider's values.
+  const std::optional<ModelInfo> t1 = current_model(run, agent(run, "t1"));
+  REQUIRE(t1.has_value());
+  CHECK(t1->model == "gpt-config");
+  CHECK(t1->model_reported == false);
+  CHECK(t1->effort == "medium");
+  CHECK(t1->effort_reported == false);
+}
+
+TEST_CASE("V2 a reported model replaces only the model; the effort stays configured") {
+  RunState run;
+  Event start = run_started();
+  start.models = {{"codex", ModelInfo{"gpt-config", "high", false, false}}};
+  apply(run, start);
+  apply(run, plan_ready());
+  apply(run, turn_started("t1", "codex", 1));
+  apply(run, model_event("t1", 1, "reported-model", true));
+  std::optional<ModelInfo> info = current_model(run, agent(run, "t1"));
+  REQUIRE(info.has_value());
+  CHECK(info->model == "reported-model");
+  CHECK(info->model_reported);
+  CHECK(info->effort == "high");
+  CHECK(info->effort_reported == false);
+
+  // A reported effort then replaces the effort, and the model stays reported.
+  apply(run, model_event("t1", 1, "", false, "max", true));
+  info = current_model(run, agent(run, "t1"));
+  REQUIRE(info.has_value());
+  CHECK(info->model == "reported-model");
+  CHECK(info->model_reported);
+  CHECK(info->effort == "max");
+  CHECK(info->effort_reported);
+
+  // A configured (unreported) event also fills only its own field.
+  apply(run, model_event("t1", 1, "settings-model", false));
+  info = current_model(run, agent(run, "t1"));
+  REQUIRE(info.has_value());
+  CHECK(info->model == "reported-model");
+  CHECK(info->model_reported);
+  CHECK(info->effort == "max");
+  CHECK(info->effort_reported);
+}
+
+TEST_CASE("V3 a pending agent and a changed provider use that provider's values; an old log has none") {
+  SUBCASE("pending agent and changed provider") {
+    RunState run;
+    Event start = run_started();
+    start.models = {{"claude", ModelInfo{"claude-config", "high", false, false}},
+                    {"codex", ModelInfo{"gpt-config", "medium", false, false}}};
+    apply(run, start);
+    apply(run, plan_ready());
+    apply(run, turn_started("t1", "codex", 1));
+    apply(run, model_event("t1", 1, "gpt-reported", true));
+    const std::optional<ModelInfo> before = current_model(run, agent(run, "t1"));
+    REQUIRE(before.has_value());
+    CHECK(before->model == "gpt-reported");
+
+    // The agent moves to Claude: it gets Claude's configured values, unreported.
+    apply(run, task_status("t1", TaskStatus::running, 300, "claude"));
+    const std::optional<ModelInfo> after = current_model(run, agent(run, "t1"));
+    REQUIRE(after.has_value());
+    CHECK(after->model == "claude-config");
+    CHECK(after->model_reported == false);
+    CHECK(after->effort == "high");
+    CHECK(after->effort_reported == false);
+  }
+  SUBCASE("an old log without configured models has nothing before a report") {
+    RunState run;
+    apply(run, run_started());
+    apply(run, plan_ready());
+    apply(run, turn_started("t1", "codex", 1));
+    CHECK_FALSE(current_model(run, agent(run, "t1")).has_value());
+    // A report still works.
+    apply(run, model_event("t1", 1, "gpt-reported", true));
+    const std::optional<ModelInfo> info = current_model(run, agent(run, "t1"));
+    REQUIRE(info.has_value());
+    CHECK(info->model == "gpt-reported");
+    CHECK(info->model_reported);
+  }
 }

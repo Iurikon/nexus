@@ -28,13 +28,18 @@ constexpr std::array<std::string_view, 6> kArchetype = {
 constexpr std::array<std::string_view, 4> kMessageKind = {"info", "question", "answer",
                                                           "findings"};
 constexpr std::array<std::string_view, 2> kAccess = {"read", "write"};
-constexpr std::array<std::string_view, 25> kEventKind = {
+constexpr std::array<std::string_view, 28> kEventKind = {
     "run_started",   "run_status",   "plan_ready",        "task_status",
     "turn_started",  "turn_finished", "session",          "text",
     "tool_started",  "tool_finished", "message_sent",     "message_delivered",
     "message_dropped", "usage",      "notice",            "run_finished",
     "steering_queued", "steering_delivered", "steering_acknowledged", "steering_dropped",
-    "steering_uncertain", "steering_unacknowledged", "agent_report", "text_delta", "tokens"};
+    "steering_uncertain", "steering_unacknowledged", "agent_report", "text_delta", "tokens",
+    "prompt_opened", "prompt_changed", "model"};
+constexpr std::array<std::string_view, 4> kPromptKind = {"command", "file_change", "question", "read"};
+constexpr std::array<std::string_view, 10> kPromptState = {
+    "pending", "submitted", "approved", "denied", "answered", "timed_out", "cancelled",
+    "withdrawn", "uncertain", "interrupted"};
 constexpr std::array<std::string_view, 3> kReportStatus = {"done", "waiting", "failed"};
 constexpr std::array<std::string_view, 3> kVerdict = {"none", "approved", "changes_requested"};
 
@@ -92,6 +97,7 @@ bool read_value(const json& value, std::optional<std::int64_t>& out) {
   return true;
 }
 
+bool read_value(const json&, ModelInfo&);
 bool read_value(const json&, TokenSnapshot&);
 bool read_value(const json&, Report&);
 bool read_value(const json&, Usage&);
@@ -141,6 +147,12 @@ bool read_value(const json& value, Plan& out) {
     if (!read_value(task, out.tasks.emplace_back())) return false;
   }
   return true;
+}
+
+bool read_value(const json& value, ModelInfo& out) {
+  return value.is_object() && read(value, "model", out.model) &&
+      read(value, "effort", out.effort) && read(value, "model_reported", out.model_reported) &&
+      read(value, "effort_reported", out.effort_reported);
 }
 
 bool read_value(const json& value, TokenSnapshot& out) {
@@ -262,12 +274,14 @@ void apply_to_agent(AgentState& agent, const Event& event) {
       agent.latest_turn = event.turn ? event.turn
                                      : std::numeric_limits<std::uint64_t>::max() - agent.legacy_turns++;
       agent.turn_providers[agent.latest_turn] = event.provider.empty() ? agent.provider : event.provider;
+      agent.activity_before_permission.reset();
       agent.activity = event.ref;
       if (!event.provider.empty()) agent.provider = event.provider;
       break;
     case EventKind::turn_finished:
       if (event.turn && (!agent.turn_active || event.turn != agent.latest_turn)) break;
       agent.turn_active = false;
+      agent.activity_before_permission.reset();
       agent.activity.clear();
       for (TranscriptEntry& entry : agent.transcript) entry.finished = true;
       if (event.error) add_entry(agent, EntryKind::error, event, event.text).error = true;
@@ -301,6 +315,21 @@ void apply_to_agent(AgentState& agent, const Event& event) {
     case EventKind::agent_report:
       if (event.report) agent.reports.push_back({event.turn, event.provider, *event.report});
       break;
+    case EventKind::model: {
+      if (!event.model || !agent.turn_providers.contains(event.turn) ||
+          (!event.provider.empty() && agent.turn_providers.at(event.turn) != event.provider)) break;
+      auto& known = agent.turn_models[event.turn];
+      const auto merge = [](std::string& value, bool& reported,
+                            const std::string& next, bool next_reported) {
+        if (!next.empty() && (!reported || next_reported)) {
+          value = next;
+          reported = next_reported;
+        }
+      };
+      merge(known.model, known.model_reported, event.model->model, event.model->model_reported);
+      merge(known.effort, known.effort_reported, event.model->effort, event.model->effort_reported);
+      break;
+    }
     case EventKind::tokens:
       if (event.tokens && agent.turn_providers.contains(event.turn)) {
         auto& snapshot = agent.turn_tokens[event.turn];
@@ -394,10 +423,28 @@ std::string to_line(const Event& event) {
   };
   text("agent", event.agent);
   text("provider", event.provider);
+  if (event.kind == EventKind::prompt_opened || event.kind == EventKind::prompt_changed) {
+    if (event.turn) line["turn"] = event.turn;
+    if (event.prompt) {
+      line["prompt"] = {{"id", event.prompt->id},
+                        {"kind", name_of(kPromptKind, event.prompt->kind)},
+                        {"state", name_of(kPromptState, event.prompt->state)}};
+    }
+    return line.dump(-1, ' ', false, ordered_json::error_handler_t::replace);
+  }
   text("text", event.text);
   text("ref", event.ref);
   if (event.error) line["error"] = true;
   if (event.turn) line["turn"] = event.turn;
+  const auto model_json = [](const ModelInfo& model) -> ordered_json {
+    return {{"model", model.model}, {"model_reported", model.model_reported},
+            {"effort", model.effort}, {"effort_reported", model.effort_reported}};
+  };
+  if (event.model) line["model"] = model_json(*event.model);
+  if (event.kind == EventKind::run_started) {
+    text("parent", event.parent);
+    for (const auto& [id, model] : event.models) line["models"][id] = model_json(model);
+  }
   if (event.tokens) {
     const auto count = [](const std::optional<std::int64_t>& value) -> ordered_json {
       return value ? ordered_json(*value) : ordered_json(nullptr);
@@ -474,14 +521,68 @@ std::optional<Event> event_from_line(std::string_view line) {
                     read_optional(object, "plan", event.plan) &&
                     read(object, "turn", event.turn) &&
                     read_optional(object, "tokens", event.tokens) &&
-                    read_optional(object, "report", event.report);
+                    read_optional(object, "report", event.report) &&
+                    read_optional(object, "model", event.model);
   if (!good) return std::nullopt;
+  if (event.kind == EventKind::run_started) {
+    if (!read(object, "parent", event.parent)) return std::nullopt;
+    if (const auto models = object.find("models"); models != object.end()) {
+      if (!models->is_object()) return std::nullopt;
+      for (const auto& [id, value] : models->items()) {
+        ModelInfo model;
+        if (!read_value(value, model)) return std::nullopt;
+        event.models.emplace(id, std::move(model));
+      }
+    }
+  }
+  const bool opened = event.kind == EventKind::prompt_opened;
+  if (opened || event.kind == EventKind::prompt_changed) {
+    const auto value = object.find("prompt");
+    UserPrompt prompt;
+    if (value == object.end() || !value->is_object() ||
+        !value->contains("kind") || !value->contains("state") ||
+        !read(*value, "id", prompt.id) || prompt.id.empty() ||
+        !read_name(*value, "kind", kPromptKind, prompt.kind) ||
+        !read_name(*value, "state", kPromptState, prompt.state) ||
+        opened != (prompt.state == PromptState::pending) ||
+        event.agent.empty() || event.provider.empty() || !event.turn) return std::nullopt;
+    prompt.agent = event.agent;
+    prompt.provider = event.provider;
+    prompt.turn = event.turn;
+    event.prompt = std::move(prompt);
+    event.text.clear();
+    event.ref.clear();
+  }
   return event;
 }
 
-const AgentState* RunState::agent(std::string_view id) const {
+std::optional<ModelInfo> current_model(const AgentState& agent) {
+  const auto provider = agent.turn_providers.find(agent.latest_turn);
+  const auto model = agent.turn_models.find(agent.latest_turn);
+  if (provider == agent.turn_providers.end() || provider->second != agent.provider ||
+      model == agent.turn_models.end()) return {};
+  return model->second;
+}
+
+std::optional<ModelInfo> current_model(const RunState& run, const AgentState& agent) {
+  auto model = current_model(agent);
+  const auto configured = run.configured_models.find(agent.provider);
+  if (configured == run.configured_models.end()) return model;
+  if (!model) return configured->second;
+  if (model->model.empty()) {
+    model->model = configured->second.model;
+    model->model_reported = false;
+  }
+  if (model->effort.empty()) {
+    model->effort = configured->second.effort;
+    model->effort_reported = false;
+  }
+  return model;
+}
+
+const AgentState* RunState::agent(std::string_view agent_id) const {
   for (const AgentState& agent : agents) {
-    if (agent.id == id) return &agent;
+    if (agent.id == agent_id) return &agent;
   }
   return nullptr;
 }
@@ -561,6 +662,8 @@ void apply(RunState& run, const Event& event) {
       run.live = true;
       run.started_ms = event.time_ms;
       run.prompt = event.text;
+      run.parent = event.parent;
+      run.configured_models = event.models;
       run.workspace = event.ref;
       AgentState& lead = run.agents.emplace_back();
       lead.id = "lead";
@@ -610,6 +713,46 @@ void apply(RunState& run, const Event& event) {
     case EventKind::steering_dropped: return apply_steering(run, event, SteeringState::dropped);
     case EventKind::steering_uncertain: return apply_steering(run, event, SteeringState::uncertain);
     case EventKind::steering_unacknowledged: return apply_steering(run, event, SteeringState::unacknowledged);
+    case EventKind::prompt_opened:
+    case EventKind::prompt_changed: {
+      if (!event.prompt || event.prompt->id.empty() || event.agent.empty() ||
+          event.provider.empty() || !event.turn) return;
+      UserPrompt prompt = *event.prompt;
+      prompt.agent = event.agent;
+      prompt.provider = event.provider;
+      prompt.turn = event.turn;
+      const auto prior = std::ranges::find(run.prompts, prompt.id, &UserPrompt::id);
+      if (event.kind == EventKind::prompt_opened) {
+        if (prior == run.prompts.end() && prompt.state == PromptState::pending)
+          run.prompts.push_back(std::move(prompt));
+      } else if (prior != run.prompts.end() && prior->agent == prompt.agent &&
+                 prior->provider == prompt.provider && prior->turn == prompt.turn &&
+                 prior->kind == prompt.kind && prompt.state != PromptState::pending &&
+                 (prior->state == PromptState::pending ||
+                  (prior->state == PromptState::submitted && prompt.state != PromptState::submitted))) {
+        prior->state = prompt.state;
+        if (prompt.state != PromptState::submitted) {
+          prior->text.clear();
+          prior->cwd.clear();
+          prior->deadline_ms = 0;
+        }
+      }
+      if (auto* agent = find_agent(run, event.agent);
+          agent && agent->turn_active && agent->latest_turn == event.turn) {
+        const bool waiting = std::ranges::any_of(run.prompts, [&](const UserPrompt& open) {
+          return open.agent == event.agent && open.turn == event.turn &&
+                 open.kind != PromptKind::question && open.state == PromptState::pending;
+        });
+        if (waiting && !agent->activity_before_permission) {
+          agent->activity_before_permission = std::move(agent->activity);
+          agent->activity = "Waiting for your permission";
+        } else if (!waiting && agent->activity_before_permission) {
+          agent->activity = std::move(*agent->activity_before_permission);
+          agent->activity_before_permission.reset();
+        }
+      }
+      return;
+    }
     case EventKind::run_finished:
       run.live = false;
       if (event.run_status) run.status = *event.run_status;
@@ -618,7 +761,16 @@ void apply(RunState& run, const Event& event) {
       return;
     default:
       if (AgentState* agent = find_agent(run, event.agent)) {
-        apply_to_agent(*agent, event);
+        if (agent->activity_before_permission) {
+          agent->activity = std::move(*agent->activity_before_permission);
+          apply_to_agent(*agent, event);
+          if (agent->activity_before_permission) {
+            agent->activity_before_permission = std::move(agent->activity);
+            agent->activity = "Waiting for your permission";
+          }
+        } else {
+          apply_to_agent(*agent, event);
+        }
       } else if (event.kind == EventKind::notice) {
         run.notices.push_back(event.text);
       }

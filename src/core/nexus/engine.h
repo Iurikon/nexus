@@ -10,6 +10,9 @@ struct RunRequest {
   std::filesystem::path workspace;
   std::string lead_provider;
   std::string lead_session;                // empty: a new conversation
+  std::string parent, context, resume_note;
+  std::map<std::string, ModelInfo> models;
+  std::string replay_notice;
 };
 
 struct EngineDeps {
@@ -27,6 +30,8 @@ class Engine {
   bool start(const RunRequest&, const std::vector<ProviderStatus>&, const Limits&,
              std::string& error);
   void cancel();
+  bool respond_to_prompt(std::string_view id, PromptAction action, std::string_view answer,
+                         std::string& error);
   bool steer(std::string_view text, std::string& id, std::string& error);
   std::vector<Event> pump();               // call often; new events, oldest first
   bool active() const;                     // false once run_finished was returned

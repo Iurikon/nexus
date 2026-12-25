@@ -107,10 +107,10 @@ void TerminalView::draw(const std::filesystem::path& workspace) {
   bool restart = false;
   if (started && status.phase == TerminalPhase::failed) {
     ImGui::TextColored(rgba(palette::error), "%s", status.error.c_str());
-    restart = ImGui::Button("Restart terminal");
+    restart = cut_button("Restart terminal", ButtonKind::normal);
   } else if (started && status.phase == TerminalPhase::exited) {
     ImGui::Text("Terminal exited (code %d)", status.exit_code.value_or(1));
-    restart = ImGui::Button("Restart terminal");
+    restart = cut_button("Restart terminal", ButtonKind::normal);
   } else if (!input_error.empty()) {
     ImGui::TextColored(rgba(palette::error), "%s", input_error.c_str());
   }

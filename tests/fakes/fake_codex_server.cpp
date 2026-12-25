@@ -9,14 +9,52 @@
 //   hold                complete only after a turn/steer arrives
 //   steer accept|stale|disconnect   what turn/steer does (default accept)
 //   approval            send an approval request and an unsupported request
+//   consent-command [opts]   send a matching item/started and command approval request
+//   consent-file [opts]      the same for a one-file update patch
+//       opts: id=int:17 | id=str:17 | id=obj
+//             early          request before the turn/start ACK, item after it
+//             no-item        omit item/started
+//             wrong-turn     use another turnId in both item and request
+//             no-cwd         command item/request without cwd
+//             outside-cwd    command item/request with a cwd outside the workspace
+//             no-diff        file change without diff
+//             escape         file path outside the workspace
+//             move-outside   file update with a move_path outside the workspace
+//             grant-root     file request with a nonnull grantRoot
+//             no-accept      availableDecisions without accept
+//             withdraw       send serverRequest/resolved after 150 ms
+//             disconnect-accept  exit after receiving an accept response
+//             resolve-fail   resolve an accept, then fail the operation item
+//             large          a command longer than the 16 KiB preview
+//             cmd=WORD       command "echo WORD" (default "echo test")
+//             secretfile=P   command with the file's secret across 16 KiB
+//       Each request waits for its response, sends serverRequest/resolved with the
+//       original typed requestId, and then lets the turn complete. Several lines may
+//       be given in one prompt.
 //   deltas              emit item/agentMessage/delta "he", "llo", canonical "hello"
 //   tokens A/B,C/D      emit thread/tokenUsage/updated totals in order
 //   tokens-bad          emit a total with missing inputTokens and explicit outputTokens 0
 //   answer <file>       final structured answer (JSON object text)
 //   hang                wait until killed
 //   interrupt           nothing special; turn/interrupt is always honoured
+//   reroute <model>     send model/rerouted for this turn
+//   reroute-other <model>    the same with another turnId
+//   settings <model> <effort>        send thread/settings/updated for this thread
+//   settings-other <model> <effort>  the same with another threadId
+//   limits <json>       send account/rateLimits/updated with this rateLimits object (no spaces);
+//                       several are sent in order, 20 ms apart, before the turn completes
+// $NEXUS_FAKE_THREAD_MODEL is the model in the reply to thread/start and thread/resume (default
+// "fake"). $NEXUS_FAKE_THREAD_EFFORT is the raw JSON of its reasoningEffort; unset: left out.
+// account/rateLimits/read answers with the result in $NEXUS_FAKE_RATE_LIMITS, or with a default.
+// If $NEXUS_FAKE_RATE_LIMITS_FILE names a file, it is read for every request instead and holds
+// the member of the reply, "result":... or "error":..., or one of these words:
+//   close               exit without an answer
+//   silent              never answer
+// $NEXUS_FAKE_ACCOUNT_APPROVAL=command|question sends that request before the account
+// reply, so a probe has to decline or answer it.
 // Every request and response is appended to $NEXUS_FAKE_LOG/appserver-<pid>.jsonl.
 #include "fake_util.h"
+#include "../nexus_spec_constants.h"
 
 #include <atomic>
 #include <chrono>
@@ -25,6 +63,7 @@
 #include <iostream>
 #include <mutex>
 #include <optional>
+#include <share.h>
 #include <string>
 #include <thread>
 #include <utility>
@@ -265,23 +304,41 @@ std::vector<std::vector<std::string>> directive_lines(const std::string& prompt)
   return out;
 }
 
+struct ConsentRequest {
+  std::string id_json;                 // typed JSON token, used verbatim in replies
+  std::string method;
+  std::string item_id;
+  std::string item_type;
+  std::string item_start_json, item_fail_json, params_json;
+  std::string thread, turn_id;
+  bool early = false, no_item = false;
+  bool withdraw = false, disconnect_accept = false, resolve_fail = false;
+  bool answered = false, withdraw_sent = false, sent = false;
+  Clock::time_point withdraw_at{};
+};
+
 struct TurnState {
   std::string id, thread, prompt, answer;
   std::string steer_mode = "accept";
   bool hold = false, deltas = false, approval = false, hang = false, tokens_bad = false;
   bool deltas_sent = false;
   std::vector<std::pair<std::string, std::string>> tokens;
+  std::vector<std::vector<std::string>> model_changes;
   std::size_t token_index = 0;
+  std::deque<std::string> limits;
   int approval_pending = 0;
+  std::vector<ConsentRequest> consents;
+  int consent_pending = 0;
   Clock::time_point next{};
   Clock::time_point next_token{};
+  Clock::time_point next_limits{};
   bool active = false;
 };
 
 struct Log {
   std::FILE* file = nullptr;
   explicit Log(const std::string& path) {
-    if (!path.empty()) _wfopen_s(&file, fake::widen(path).c_str(), L"ab");
+    if (!path.empty()) file = _wfsopen(fake::widen(path).c_str(), L"ab", _SH_DENYNO);
   }
   ~Log() {
     if (file) std::fclose(file);
@@ -303,6 +360,9 @@ struct Server {
   int next_turn = 7;
   std::optional<TurnState> turn;
   int server_request = 0;
+  std::string approval_policy = "never";
+  std::string approvals_reviewer = "user";
+  std::string sandbox_json = "{\"type\":\"readOnly\",\"networkAccess\":false}";
 
   explicit Server(std::string log_path) : log(std::move(log_path)) {}
 
@@ -325,11 +385,152 @@ struct Server {
   }
 
   std::string thread_result() const {
+    const std::string model = fake::env(L"NEXUS_FAKE_THREAD_MODEL");
+    const std::string effort = fake::env(L"NEXUS_FAKE_THREAD_EFFORT");
     return "{\"thread\":{\"id\":" + json_escape(thread) +
-           ",\"cliVersion\":\"0.180.0\"},\"approvalPolicy\":\"never\","
-           "\"approvalsReviewer\":\"user\",\"cwd\":\"C:/\",\"model\":\"fake\","
-           "\"modelProvider\":\"fake\",\"sandbox\":{\"type\":\"readOnly\","
-           "\"networkAccess\":false}}";
+           ",\"cliVersion\":\"0.180.0\"},\"approvalPolicy\":" +
+           json_escape(approval_policy) + ",\"approvalsReviewer\":" +
+           json_escape(approvals_reviewer) + ",\"cwd\":\"C:/\",\"model\":" +
+           json_escape(model.empty() ? "fake" : model) +
+           (effort.empty() ? "" : ",\"reasoningEffort\":" + effort) +
+           ",\"modelProvider\":\"fake\",\"sandbox\":" + sandbox_json + "}";
+  }
+
+  void apply_thread_settings(const std::string& params) {
+    if (const auto policy = string_field(params, "approvalPolicy")) approval_policy = *policy;
+    if (const auto reviewer = string_field(params, "approvalsReviewer"))
+      approvals_reviewer = *reviewer;
+    if (const auto sandbox = string_field(params, "sandbox")) {
+      if (*sandbox == "workspace-write")
+        sandbox_json = "{\"type\":\"workspaceWrite\",\"networkAccess\":false}";
+      else
+        sandbox_json = "{\"type\":\"readOnly\",\"networkAccess\":false}";
+    }
+    if (const auto object = top_field(params, "sandboxPolicy")) {
+      if (!object->empty() && object->front() == '{') sandbox_json = *object;
+    }
+  }
+
+  static std::string join_path(const std::string& base, const std::string& child) {
+    if (base.empty()) return child;
+    const char last = base.back();
+    return base + (last == '\\' || last == '/' ? "" : "\\") + child;
+  }
+
+  // Builds one consent fixture from a `consent-command`/`consent-file` directive.
+  ConsentRequest build_consent(TurnState& state, bool command,
+                               const std::vector<std::string>& words) {
+    ConsentRequest c;
+    c.thread = state.thread;
+    c.method = command ? "item/commandExecution/requestApproval"
+                       : "item/fileChange/requestApproval";
+    c.item_type = command ? "commandExecution" : "fileChange";
+    int same = 0;
+    for (const ConsentRequest& earlier : state.consents)
+      if (earlier.item_type == c.item_type) ++same;
+    c.item_id = std::string(command ? "c" : "f") + std::to_string(same + 1);
+
+    // Defaults: command integer 17, file string "17" (A2).
+    c.id_json = command ? "17" : "\"17\"";
+    bool early = false, no_item = false, wrong_turn = false, no_cwd = false, no_diff = false;
+    bool outside_cwd = false, escape = false, move_outside = false, grant_root = false;
+    bool no_accept = false, large = false;
+    std::string command_word, secret_file;
+    for (std::size_t i = 1; i < words.size(); ++i) {
+      const std::string& word = words[i];
+      const auto eq = word.find('=');
+      const std::string name = word.substr(0, eq == std::string::npos ? word.size() : eq);
+      const std::string value = eq == std::string::npos ? "" : word.substr(eq + 1);
+      if (name == "id") {
+        if (value == "obj") c.id_json = "{}";
+        else if (value.starts_with("str:")) c.id_json = json_escape(value.substr(4));
+        else if (value.starts_with("int:")) c.id_json = value.substr(4);
+      } else if (name == "cmd" && !value.empty()) {
+        command_word = value;
+      } else if (name == "secretfile" && !value.empty()) {
+        secret_file = value;
+      } else if (word == "early") early = true;
+      else if (word == "no-item") no_item = true;
+      else if (word == "wrong-turn") wrong_turn = true;
+      else if (word == "no-cwd") no_cwd = true;
+      else if (word == "outside-cwd") outside_cwd = true;
+      else if (word == "no-diff") no_diff = true;
+      else if (word == "escape") escape = true;
+      else if (word == "move-outside") move_outside = true;
+      else if (word == "grant-root") grant_root = true;
+      else if (word == "no-accept") no_accept = true;
+      else if (word == "large") large = true;
+      else if (word == "withdraw") c.withdraw = true;
+      else if (word == "disconnect-accept") c.disconnect_accept = true;
+      else if (word == "resolve-fail") c.resolve_fail = true;
+    }
+    c.early = early;
+    c.no_item = no_item;
+    const std::string turn_id = wrong_turn ? "other-turn" : state.id;
+    c.turn_id = turn_id;
+    const std::string base = "\"threadId\":" + json_escape(state.thread) + ",\"turnId\":" +
+                             json_escape(turn_id);
+    const std::string decisions = no_accept ? "[\"decline\"]" : "[\"accept\",\"decline\"]";
+    const std::string cwd = fake::current_directory();
+    if (command) {
+      const std::string command_cwd = outside_cwd ? join_path(cwd, "..\\outside") : cwd;
+      std::string text = "echo test";
+      if (!command_word.empty()) text = "echo " + command_word;
+      if (large) text = std::string(17000, 'A');
+      if (!secret_file.empty()) {
+        const std::string secret = fake::read_file(secret_file);
+        const std::size_t lead = secret.size() < 16384 ? 16384 - secret.size() / 2 : 1;
+        text = std::string(lead, 'A') + secret + std::string(64, 'B');
+      }
+      std::string fields = ",\"command\":" + json_escape(text);
+      if (!no_cwd) fields += ",\"cwd\":" + json_escape(command_cwd);
+      c.item_start_json = "{\"id\":" + json_escape(c.item_id) +
+                          ",\"type\":\"commandExecution\"" + fields + "}";
+      c.item_fail_json = "{\"id\":" + json_escape(c.item_id) +
+                         ",\"type\":\"commandExecution\"" + fields +
+                         ",\"status\":\"failed\",\"error\":{\"message\":\"fake command failed\"},"
+                         "\"aggregatedOutput\":\"boom\"}";
+      c.params_json = "{" + base + ",\"itemId\":" + json_escape(c.item_id) + fields +
+                      ",\"availableDecisions\":" + decisions + ",\"reason\":\"fake command\"}";
+    } else {
+      const std::string path = escape ? join_path(cwd, "..\\outside.txt")
+                                      : join_path(join_path(cwd, "src"), "a.txt");
+      std::string change = "{\"path\":" + json_escape(path) +
+                           ",\"kind\":{\"type\":\"update\"" +
+                           (move_outside ? ",\"move_path\":" + json_escape(join_path(cwd, "..\\outside.txt"))
+                                         : std::string()) +
+                           "}";
+      if (!no_diff) change += ",\"diff\":" + json_escape("@@ -1 +1 @@\n-old\n+new\n");
+      change += "}";
+      const std::string changes = "[" + change + "]";
+      c.item_start_json = "{\"id\":" + json_escape(c.item_id) +
+                          ",\"type\":\"fileChange\",\"changes\":" + changes + "}";
+      c.item_fail_json = "{\"id\":" + json_escape(c.item_id) +
+                         ",\"type\":\"fileChange\",\"changes\":" + changes +
+                         ",\"status\":\"failed\",\"error\":{\"message\":\"fake patch failed\"}}";
+      c.params_json = "{" + base + ",\"itemId\":" + json_escape(c.item_id) +
+                      ",\"availableDecisions\":" + decisions +
+                      (grant_root ? ",\"grantRoot\":\"C:/\"" : "") +
+                      ",\"reason\":\"fake file change\"}";
+    }
+    c.withdraw_at = Clock::now() + std::chrono::milliseconds(500);
+    return c;
+  }
+
+  void send_consent_item(const ConsentRequest& c) {
+    if (c.no_item) return;
+    send_notification("item/started",
+                      "{" + consent_base(c) + ",\"item\":" + c.item_start_json + "}");
+  }
+
+  static std::string consent_base(const ConsentRequest& c) {
+    return "\"threadId\":" + json_escape(c.thread) + ",\"turnId\":" +
+           json_escape(c.turn_id);
+  }
+
+  void send_consent_request(const ConsentRequest& c) {
+    send("{\"id\":" + c.id_json + ",\"method\":" + json_escape(c.method) +
+         ",\"params\":" + c.params_json + "}");
   }
 
   void emit_tokens(const TurnState& state, const std::string& in, const std::string& out) {
@@ -401,6 +602,9 @@ struct Server {
       if (name == "approval") state.approval = true;
       if (name == "deltas") state.deltas = true;
       if (name == "tokens-bad") state.tokens_bad = true;
+      if (name.starts_with("reroute") || name.starts_with("settings"))
+        state.model_changes.push_back(words);
+      if (name == "limits" && !value.empty()) state.limits.push_back(value);
       if (name == "tokens") {
         std::size_t start = 0;
         while (start < value.size()) {
@@ -415,7 +619,12 @@ struct Server {
         }
       }
       if (name == "answer" && !value.empty()) state.answer = fake::read_file(value);
+      if (name == "consent-command")
+        state.consents.push_back(build_consent(state, true, words));
+      if (name == "consent-file")
+        state.consents.push_back(build_consent(state, false, words));
     }
+    state.consent_pending = static_cast<int>(state.consents.size());
     state.active = true;
     state.next = Clock::now() + std::chrono::milliseconds(30);
     state.next_token = Clock::now();
@@ -429,12 +638,37 @@ struct Server {
       send("{\"id\":\"srv-" + std::to_string(++server_request) + "\","
            "\"method\":\"item/tool/requestUserInput\",\"params\":{" + base + "}}");
     }
+    for (const ConsentRequest& c : state.consents)
+      if (c.early) send_consent_request(c);
     turn = std::move(state);
     respond(id, "{\"turn\":{\"id\":" + json_escape(turn->id) +
                     ",\"status\":\"inProgress\",\"items\":[]}}");
     send_notification("turn/started", "{\"threadId\":" + json_escape(turn->thread) +
                                           ",\"turn\":{\"id\":" + json_escape(turn->id) +
                                           ",\"status\":\"inProgress\",\"items\":[]}}");
+    for (const auto& words : turn->model_changes) send_model_change(*turn, words);
+    for (ConsentRequest& c : turn->consents) {
+      send_consent_item(c);
+      if (!c.early) send_consent_request(c);
+    }
+  }
+
+  void send_model_change(const TurnState& state, const std::vector<std::string>& words) {
+    const bool other = words[0].ends_with("-other");
+    const std::string model = words.size() > 1 ? words[1] : "";
+    const std::string effort = words.size() > 2 ? words[2] : "";
+    if (words[0].starts_with("reroute")) {
+      send_notification("model/rerouted",
+                        "{\"threadId\":" + json_escape(state.thread) +
+                            ",\"turnId\":" + json_escape(other ? "other-turn" : state.id) +
+                            ",\"fromModel\":\"fake\",\"toModel\":" + json_escape(model) +
+                            ",\"reason\":\"highRiskCyberActivity\"}");
+    } else {
+      send_notification("thread/settings/updated",
+                        "{\"threadId\":" + json_escape(other ? "other-thread" : state.thread) +
+                            ",\"threadSettings\":{\"model\":" + json_escape(model) +
+                            ",\"effort\":" + (effort.empty() ? "null" : json_escape(effort)) + "}}");
+    }
   }
 
   void on_steer(const std::string& id, const std::string& params) {
@@ -487,10 +721,38 @@ struct Server {
     const auto params = top_field(line, "params");
     if (!method) {
       // A response to one of the server's requests (approval etc.).
-      if (id && turn && turn->active && turn->approval_pending > 0) {
-        --turn->approval_pending;
-        if (turn->approval_pending == 0)
-          turn->next = Clock::now() + std::chrono::milliseconds(20);
+      if (id && turn && turn->active) {
+        const std::string raw_id = trim(*id);
+        for (ConsentRequest& c : turn->consents) {
+          if (c.answered || raw_id != c.id_json) continue;
+          c.answered = true;
+          std::string decision;
+          if (const auto result = top_field(line, "result"))
+            decision = string_field(*result, "decision").value_or("");
+          if (c.disconnect_accept && decision == "accept") {
+            std::fflush(stdout);
+            ExitProcess(0);
+          }
+          send_notification("serverRequest/resolved",
+                            "{\"threadId\":" + json_escape(turn->thread) +
+                                ",\"requestId\":" + c.id_json + "}");
+          if (c.resolve_fail && decision == "accept") {
+            const std::string base = "\"threadId\":" + json_escape(turn->thread) +
+                                     ",\"turnId\":" + json_escape(turn->id);
+            send_notification("item/completed",
+                              "{" + base + ",\"completedAtMs\":0,\"item\":" +
+                                  c.item_fail_json + "}");
+          }
+          --turn->consent_pending;
+          if (turn->consent_pending == 0 && turn->approval_pending == 0)
+            turn->next = Clock::now() + std::chrono::milliseconds(20);
+          return;
+        }
+        if (turn->approval_pending > 0) {
+          --turn->approval_pending;
+          if (turn->approval_pending == 0)
+            turn->next = Clock::now() + std::chrono::milliseconds(20);
+        }
       }
       return;
     }
@@ -498,10 +760,16 @@ struct Server {
     if (*method == "initialize") {
       respond(*id, "{\"userAgent\":\"nexus-fake/0.180.0\",\"codexHome\":\"C:/fake\"}");
     } else if (*method == "thread/start") {
+      if (params) apply_thread_settings(*params);
       respond(*id, thread_result());
     } else if (*method == "thread/resume") {
+      if (!fake::env(L"NEXUS_FAKE_CODEX_THREAD_MISSING").empty()) {
+        fail(*id, -32000, std::string(nexus_test::kCodexUnknownThread) + ": missing");
+        return;
+      }
       if (params) {
         if (const auto requested = string_field(*params, "threadId")) thread = *requested;
+        apply_thread_settings(*params);
       }
       respond(*id, thread_result());
     } else if (*method == "turn/start") {
@@ -511,6 +779,23 @@ struct Server {
     } else if (*method == "turn/interrupt") {
       on_interrupt(*id, params.value_or(""));
     } else if (*method == "account/rateLimits/read") {
+      const std::string kind = fake::env(L"NEXUS_FAKE_ACCOUNT_APPROVAL");
+      if (kind == "command")
+        send("{\"id\":\"acct-1\",\"method\":\"item/commandExecution/requestApproval\","
+             "\"params\":{\"threadId\":\"T\",\"turnId\":\"0\",\"itemId\":\"acct\"}}");
+      else if (kind == "question")
+        send("{\"id\":\"acct-1\",\"method\":\"item/tool/requestUserInput\","
+             "\"params\":{\"threadId\":\"T\",\"turnId\":\"0\"}}");
+      if (const std::string file = fake::env(L"NEXUS_FAKE_RATE_LIMITS_FILE"); !file.empty()) {
+        const std::string reply = trim(fake::read_file(file));
+        if (reply == "silent") return;
+        if (reply == "close") {
+          std::fflush(stdout);
+          ExitProcess(0);
+        }
+        send("{\"id\":" + *id + "," + reply + "}");
+        return;
+      }
       const std::string env = fake::env(L"NEXUS_FAKE_RATE_LIMITS");
       const std::string result =
           env.empty()
@@ -550,8 +835,19 @@ struct Server {
       for (const std::string& line : lines) handle(line);
       if (turn && turn->active) {
         auto now = Clock::now();
-        if (turn->approval_pending == 0 && turn->deltas && !turn->deltas_sent &&
-            now >= turn->next) {
+        for (ConsentRequest& c : turn->consents) {
+          if (!c.withdraw || c.withdraw_sent || c.answered || now < c.withdraw_at) continue;
+          c.withdraw_sent = true;
+          c.answered = true;
+          send_notification("serverRequest/resolved",
+                            "{\"threadId\":" + json_escape(turn->thread) +
+                                ",\"requestId\":" + c.id_json + "}");
+          --turn->consent_pending;
+          if (turn->consent_pending == 0 && turn->approval_pending == 0)
+            turn->next = now + std::chrono::milliseconds(20);
+        }
+        const bool waiting = turn->approval_pending > 0 || turn->consent_pending > 0;
+        if (!waiting && turn->deltas && !turn->deltas_sent && now >= turn->next) {
           const std::string base = "\"threadId\":" + json_escape(turn->thread) +
                                    ",\"turnId\":" + json_escape(turn->id);
           send_notification("item/agentMessage/delta",
@@ -563,15 +859,21 @@ struct Server {
                              "\"agentMessage\",\"id\":\"i1\",\"text\":\"hello\"}}");
           turn->deltas_sent = true;
         }
-        if (turn->approval_pending == 0 && turn->token_index < turn->tokens.size() &&
-            now >= turn->next_token) {
+        if (!waiting && turn->token_index < turn->tokens.size() && now >= turn->next_token) {
           emit_tokens(*turn, turn->tokens[turn->token_index].first,
                       turn->tokens[turn->token_index].second);
           ++turn->token_index;
           turn->next_token = now + std::chrono::milliseconds(10);
         }
+        if (!turn->limits.empty() && now >= turn->next_limits) {
+          send_notification("account/rateLimits/updated",
+                            "{\"rateLimits\":" + turn->limits.front() + "}");
+          turn->limits.pop_front();
+          turn->next_limits = now + std::chrono::milliseconds(20);
+        }
         const bool tokens_done = turn->tokens_bad ? true : turn->token_index >= turn->tokens.size();
-        if (tokens_done && !turn->hold && !turn->hang && now >= turn->next) {
+        if (!waiting && tokens_done && turn->limits.empty() && !turn->hold && !turn->hang &&
+            now >= turn->next) {
           complete_turn();
           continue;
         }
@@ -649,6 +951,11 @@ int main() {
         folder.empty() ? std::string() : folder + "/appserver-" +
                                                std::to_string(GetCurrentProcessId()) + ".jsonl";
     Server server(path);
+    std::string args_json = "[";
+    for (std::size_t i = 0; i < args.size(); ++i)
+      args_json += (i ? "," : "") + json_escape(args[i]);
+    args_json += "]";
+    server.log.line("args", args_json);
     return server.run();
   }
   fake::err("unknown mode\n");

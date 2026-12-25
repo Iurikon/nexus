@@ -2,9 +2,40 @@
 
 #include <algorithm>
 #include <iterator>
+#include <nlohmann/json.hpp>
 #include <utility>
 
+#include "turn_schema.h"
+
 namespace nexus {
+
+const std::string& turn_schema(TurnPurpose task, bool lead) {
+  using nlohmann::json;
+  const auto with_steering = [](const std::string& schema) {
+    json doc = json::parse(schema);
+    const json string = {{"type", "string"}};
+    const json body = {{"type", "string"}, {"minLength", 1}};
+    const auto object = [](json fields, json required) {
+      return json{{"type", "object"}, {"properties", fields}, {"required", required},
+                  {"additionalProperties", false}};
+    };
+    const auto array = [](json items) { return json{{"type", "array"}, {"items", items}}; };
+    const json forward = array(object({{"to", string}, {"body", body}}, {"to", "body"}));
+    doc["properties"]["steering"] =
+        array(object({{"id", string}, {"ack", body}, {"forward", forward}}, {"id", "ack", "forward"}));
+    doc["required"].push_back("steering");
+    return doc.dump();
+  };
+  if (!lead) return task == TurnPurpose::plan ? plan_schema() : report_schema();
+  static const std::string plan = with_steering(plan_schema());
+  static const std::string report = with_steering(report_schema());
+  return task == TurnPurpose::plan ? plan : report;
+}
+
+bool TurnRunner::respond_to_approval(std::uint64_t, std::string_view, ApprovalDecision) {
+  return false;
+}
+
 SteerOffer TurnRunner::steer(std::uint64_t, std::string_view, std::string_view) {
   return SteerOffer::unsupported;
 }

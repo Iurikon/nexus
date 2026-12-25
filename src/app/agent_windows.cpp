@@ -3,7 +3,10 @@
 #include <algorithm>
 #include <array>
 #include <cstdio>
+#include <ctime>
 #include <tuple>
+
+#include <nexus/cli_runner.h>
 
 namespace nexus::app {
 namespace {
@@ -38,6 +41,52 @@ std::string tokens_text(const TokenTotals& totals) {
          (totals.awaiting ? " · Updates on completion" : "");
 }
 
+bool meter_stale(MeterState state, std::int64_t observed_ms, std::int64_t now_ms) {
+  return state == MeterState::stale ||
+         (observed_ms > 0 && now_ms > observed_ms && now_ms - observed_ms > usage_fresh_ms);
+}
+
+std::string meter_freshness(std::int64_t observed_ms, bool stale) {
+  const std::string observed = observed_ms > 0 ? local_time(observed_ms) : "";
+  if (stale) return observed.empty() ? "Stale" : "Stale · " + observed;
+  return observed.empty() ? "" : "Updated " + observed;
+}
+
+UsageMeterView meter_view(const std::optional<UsageWindow>& window, std::string_view fallback,
+                          std::int64_t now_ms, bool read_failed) {
+  UsageMeterView view;
+  if (!window) {
+    view.title = std::string(fallback) + " usage unavailable";
+    return view;
+  }
+  view.title = window->label;
+  view.stale = read_failed || usage_stale(*window, now_ms);
+  view.reset = usage_reset_text(*window, now_ms);
+  view.freshness = meter_freshness(window->observed_ms, view.stale);
+  if (window->used_percent) {
+    const double percent = *window->used_percent;
+    char value[32];
+    std::snprintf(value, sizeof value, "%.1f%% used", percent);
+    view.value = value;
+    view.fraction = static_cast<float>(std::clamp(percent / 100, 0.0, 1.0));
+    view.over_limit = percent >= 100;
+  } else {
+    view.value = "Usage unavailable";
+  }
+  return view;
+}
+
+}
+
+std::string_view provider_mark_glyph(ProviderMark mark) {
+  switch (mark) {
+    case ProviderMark::claude: return "\xEE\x80\x81";
+    case ProviderMark::codex: return "\xEE\x80\x82";
+    case ProviderMark::deepseek: return "\xEE\x80\x83";
+    case ProviderMark::other:
+    case ProviderMark::unassigned: return {};
+  }
+  return {};
 }
 
 ProviderIdentity provider_identity(const Config& config, std::string_view id) {
@@ -89,6 +138,15 @@ std::string provider_work_text(const RunState& run, std::string_view provider) {
   }) ? "Working" : "";
 }
 
+std::string local_time(std::int64_t ms) {
+  const auto seconds = static_cast<std::time_t>(ms / 1000);
+  std::tm local{};
+  if (localtime_s(&local, &seconds) != 0) return "";
+  char text[32];
+  if (!std::strftime(text, sizeof text, "%Y-%m-%d %H:%M", &local)) return "";
+  return text;
+}
+
 std::string usage_reset_text(const UsageWindow& window, std::int64_t now_ms) {
   if (!window.resets_ms) return "Reset unavailable";
   if (*window.resets_ms <= now_ms) return "Awaiting reset update";
@@ -100,6 +158,57 @@ std::string usage_reset_text(const UsageWindow& window, std::int64_t now_ms) {
                 static_cast<unsigned long long>(seconds / 3600),
                 static_cast<unsigned>(seconds / 60 % 60), static_cast<unsigned>(seconds % 60));
   return text;
+}
+
+AccountView account_view(const ProviderConfig& provider, bool available, const AccountTelemetry* account,
+                         std::int64_t now_ms) {
+  AccountView view;
+  if (!provider.enabled) return view;
+  const AccountMeter meter = account_meter(provider);
+  if (meter == AccountMeter::none) {
+    view.messages.emplace_back("Account usage is not available for this provider");
+    return view;
+  }
+  if (meter == AccountMeter::deepseek_balance) {
+    view.heading = "Remaining balance";
+    if (account) {
+      for (const BalanceAmount& balance : account->balances) {
+        view.balances.push_back(balance.currency + " " + balance.total);
+      }
+      if (!view.balances.empty()) {
+        view.freshness = meter_freshness(account->balance_observed_ms,
+            account->probe_failed || meter_stale(account->balance_state, account->balance_observed_ms, now_ms));
+      }
+    }
+    if (view.balances.empty()) view.messages.emplace_back("Unavailable");
+    if (account && !account->note.empty()) view.messages.push_back(account->note);
+  } else {
+    view.heading = "Account usage";
+    if (account && (account->short_window || account->weekly_window)) {
+      view.meters.push_back(meter_view(account->short_window, "Short-window", now_ms, account->probe_failed));
+      view.meters.push_back(meter_view(account->weekly_window, "Weekly", now_ms, account->probe_failed));
+    } else if (!account || account->problem.empty()) {
+      view.messages.emplace_back(meter == AccountMeter::codex_limits ? "Reading usage..."
+          : available ? "Updates when Claude reports usage" : "Unavailable");
+    }
+  }
+  if (account && !account->problem.empty()) view.messages.push_back(account->problem);
+  return view;
+}
+
+ModelText model_text(const std::optional<ModelInfo>& info) {
+  if (!info) return {"Unknown", "Unknown"};
+  const auto field = [](const std::string& value, bool reported) {
+    if (value.empty()) return std::string("Provider default");
+    return reported ? value : value + " (configured)";
+  };
+  return {field(info->model, info->model_reported), field(info->effort, info->effort_reported)};
+}
+
+std::optional<ModelInfo> turn_model(const AgentState& agent, std::uint64_t turn) {
+  const auto found = agent.turn_models.find(turn);
+  if (found == agent.turn_models.end()) return std::nullopt;
+  return found->second;
 }
 
 std::string agent_tokens_text(const AgentState& agent) {

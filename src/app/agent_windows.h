@@ -1,6 +1,7 @@
 #pragma once
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -10,6 +11,9 @@
 namespace nexus::app {
 
 enum class ProviderMark { unassigned, claude, codex, deepseek, other };
+
+// UTF-8 of the glyph in the marks font; empty for other and unassigned.
+std::string_view provider_mark_glyph(ProviderMark);
 
 struct ProviderIdentity {
   ProviderMark mark = ProviderMark::other;
@@ -21,7 +25,27 @@ struct ProviderIdentity {
 
 ProviderIdentity provider_identity(const Config&, std::string_view provider_id);
 std::string provider_work_text(const RunState&, std::string_view provider);
+std::string local_time(std::int64_t ms);
 std::string usage_reset_text(const UsageWindow&, std::int64_t now_ms);
+struct UsageMeterView {
+  std::string title, value, reset, freshness;
+  std::optional<float> fraction;
+  bool over_limit = false;
+  bool stale = false;
+};
+struct AccountView {
+  std::string heading;
+  std::vector<UsageMeterView> meters;
+  std::vector<std::string> balances;
+  std::string freshness;
+  std::vector<std::string> messages;
+};
+AccountView account_view(const ProviderConfig&, bool available, const AccountTelemetry*, std::int64_t now_ms);
+
+struct ModelText { std::string model, effort; };
+ModelText model_text(const std::optional<ModelInfo>&);
+std::optional<ModelInfo> turn_model(const AgentState&, std::uint64_t turn);
+
 std::string agent_tokens_text(const AgentState&);
 std::string provider_tokens_text(const RunState&, std::string_view provider);
 bool select_activity_view(std::string_view agent, const RunState&, std::string& selected);

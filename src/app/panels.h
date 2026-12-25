@@ -1,11 +1,15 @@
 #pragma once
 #include <cstdint>
 #include <optional>
+#include <set>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include <app/editor_tab.h>
+#include <app/chat_view.h>
 #include <app/floor_view.h>
+#include <app/row_heights.h>
 #include <app/screenshot_paste.h>
 #include <app/win_shell.h>
 #include <app/windows.h>
@@ -21,6 +25,7 @@ class Panels {
   Panels(Session&, FloorView&, void* window, std::string selected, bool demo);
 
   void draw(std::int64_t now_ms);           // one frame, between NewFrame and Render
+  void call_for_attention();                // once per new request, also while minimized
   void ask_to_close() { closing_ = true; }  // the window's close button
   bool may_close() const { return may_close_; }
  private:
@@ -28,6 +33,9 @@ class Panels {
   void floor_panel();
   void command_panel();
   void prompt_tab();
+  void user_prompts_tab();
+  bool command_modal_active() const;
+  void stop_button(bool modal, float width, float height);
   void tasks_panel();
   void providers_panel();
   void agent_panel();
@@ -45,13 +53,17 @@ class Panels {
   void clear_attachment_feedback();
   void clear_attachment_state();
   void overview();
+  void earlier_run(const RunState&);
   void message_row(const MessageState&);
   void agent_details(const AgentState&);
   void reports(const AgentState&);
   void transcript(const AgentState&);
-  void entry(const TranscriptEntry&, std::size_t index);
+  void entry(const AgentState&, const TranscriptEntry&, std::size_t index);
   void provider_settings(ProviderConfig&, std::size_t index);
-  void submit(bool steering);
+  void submit(bool steering, bool fresh_session = false);
+  void start_new_chat();
+  ComposerView composer() const;
+  std::string composer_provider(const Continuation&) const;
   std::string agent_name(const std::string& id) const;
 
   Session& session_;
@@ -70,19 +82,26 @@ class Panels {
   // Command
   std::string prompt_, steering_, workspace_draft_, lead_, submit_error_, workspace_error_;
   std::string last_steering_id_, dirty_error_;
+  struct PromptResponse {
+    std::string reply, error;
+  };
+  std::unordered_map<std::string, PromptResponse> prompt_responses_;
   std::string attachment_error_, attachment_note_;
   std::int64_t attachment_note_until_ms_ = 0;
   AttachmentDraft prompt_attachments_, steering_attachments_;
   std::optional<std::string> pending_workspace_;
   bool exit_confirmed_ = false;
-  bool focus_prompt_ = false, continue_ = false, stopping_ = false;
+  bool focus_prompt_ = false, stopping_ = false;
   FolderDialog folder_dialog_;
+
+  std::set<std::string> announced_;         // requests the window has asked attention for
+  std::string shown_run_;                   // whose texts the caches hold
+  float shown_scale_ = 0;
 
   // Agent
   std::string shown_agent_;                 // whose transcript the fields below describe
-  std::vector<float> heights_;
+  RowHeights heights_;
   std::vector<std::size_t> clicked_;        // tool entries whose result was opened or closed
-  float shown_width_ = 0;
   bool follow_ = true;
   std::string report_agent_;
   std::int64_t report_run_ms_ = 0;

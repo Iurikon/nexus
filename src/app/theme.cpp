@@ -1,7 +1,10 @@
 #include <app/theme.h>
 #include <app/agent_windows.h>
+#include <app/chrome.h>
+#include <app/provider_marks_font.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <filesystem>
@@ -16,6 +19,12 @@ namespace {
 
 Fonts g_fonts;
 float g_scale = 1;
+struct MarkGlyph {
+  ProviderMark mark;
+  bool present = false;
+};
+std::array g_mark_glyphs{MarkGlyph{ProviderMark::claude}, MarkGlyph{ProviderMark::codex},
+                         MarkGlyph{ProviderMark::deepseek}};
 
 ImFont* load_font(const char* path, float size) {
   std::error_code ignored;
@@ -49,6 +58,40 @@ void cut_path(ImDrawList* list, ImVec2 min, ImVec2 max, float cut) {
   list->PathLineTo({min.x, min.y + cut});
 }
 
+// ImGui has drawn the tabs. This cuts their upper corners and gives the selected and the
+// hovered one an edge.
+void draw_tab_edges(ImDrawList* list, const ImGuiTabBar& bar, bool focused) {
+  const ImGuiContext& g = *ImGui::GetCurrentContext();
+  list->PushClipRect(bar.BarRect.Min, bar.BarRect.Max, false);
+  for (const ImGuiTabItem& tab : bar.Tabs) {
+    if (tab.LastFrameVisible < g.FrameCount || tab.Width < 2) continue;
+    const bool fixed = (tab.Flags & (ImGuiTabItemFlags_Leading | ImGuiTabItemFlags_Trailing)) != 0;
+    const float left = std::floor(bar.BarRect.Min.x + std::trunc(tab.Offset - (fixed ? 0 : bar.ScrollingAnim)));
+    const float right = std::floor(left + tab.Width);
+    const float top = std::floor(bar.BarRect.Min.y + 1);
+    const float bottom = std::floor(bar.BarRect.Max.y - g.Style.TabBarBorderSize);
+    if (!fixed) {
+      list->PushClipRect({bar.ScrollingRectMinX, bar.BarRect.Min.y},
+                         {bar.ScrollingRectMaxX, bar.BarRect.Max.y}, true);
+    }
+    const float cut = std::round(chrome::tab_cut(right - left, bottom - top, g_scale));
+    const ImU32 strip = packed(chrome::strip);
+    list->AddTriangleFilled({left, top}, {left + cut, top}, {left, top + cut}, strip);
+    list->AddTriangleFilled({right - cut, top}, {right, top}, {right, top + cut}, strip);
+    const bool selected = bar.VisibleTabContentsId == tab.ID;
+    if (selected || g.HoveredId == tab.ID || g.ActiveId == tab.ID) {
+      const float line = std::max(1.0f, chrome::kEdge * g_scale), half = line / 2;
+      list->PathLineTo({left + half, top + cut});
+      list->PathLineTo({left + cut, top + half});
+      list->PathLineTo({right - cut, top + half});
+      list->PathLineTo({right - half, top + cut});
+      list->PathStroke(packed(selected && focused ? palette::gold : palette::gold_deep), 0, line);
+    }
+    if (!fixed) list->PopClipRect();
+  }
+  list->PopClipRect();
+}
+
 }  // namespace
 
 ImVec4 rgba(std::uint32_t rgb, float alpha) {
@@ -72,6 +115,17 @@ void load_fonts() {
   if (g_fonts.strong != g_fonts.text) add_icons(g_fonts.strong);
   g_fonts.mono = load_font("C:/Windows/Fonts/consola.ttf", kMonoSize);
   if (!g_fonts.mono) g_fonts.mono = g_fonts.text;
+  ImFontConfig marks_config;
+  marks_config.FontDataOwnedByAtlas = false;
+  marks_config.Flags = ImFontFlags_NoLoadError;
+  g_fonts.marks = ImGui::GetIO().Fonts->AddFontFromMemoryTTF(
+      const_cast<unsigned char*>(provider_marks_ttf), sizeof provider_marks_ttf, 14, &marks_config);
+  for (MarkGlyph& mark : g_mark_glyphs) {
+    const std::string_view glyph = provider_mark_glyph(mark.mark);
+    unsigned int codepoint = 0;
+    ImTextCharFromUtf8(&codepoint, glyph.data(), glyph.data() + glyph.size());
+    mark.present = g_fonts.marks && g_fonts.marks->IsGlyphInFont(static_cast<ImWchar>(codepoint));
+  }
   ImGui::GetIO().FontDefault = g_fonts.text;
 }
 
@@ -95,8 +149,9 @@ void apply_theme(float scale) {
   style.ChildBorderSize = 0;
   style.PopupBorderSize = 1;
   style.FrameBorderSize = 1;
-  style.TabBarBorderSize = 1;
-  style.TabBarOverlineSize = 2;
+  style.TabBarBorderSize = chrome::kShelf;
+  style.TabBarOverlineSize = 0;   // draw_tab_edges draws one that follows the cut corners
+  style.TabMinWidthShrink = 72;
   style.DockingSeparatorSize = 8;
   style.WindowMenuButtonPosition = ImGuiDir_None;
   style.SeparatorTextBorderSize = 1;
@@ -117,10 +172,10 @@ void apply_theme(float scale) {
   set(ImGuiCol_FrameBg, navy, 0.75f);
   set(ImGuiCol_FrameBgHovered, navy);
   set(ImGuiCol_FrameBgActive, slate, 0.7f);
-  set(ImGuiCol_TitleBg, void_blue);
-  set(ImGuiCol_TitleBgActive, navy);
-  set(ImGuiCol_TitleBgCollapsed, void_blue);
-  set(ImGuiCol_MenuBarBg, obsidian);
+  set(ImGuiCol_TitleBg, chrome::strip);
+  set(ImGuiCol_TitleBgActive, chrome::strip);
+  set(ImGuiCol_TitleBgCollapsed, chrome::strip);
+  set(ImGuiCol_MenuBarBg, chrome::strip);
   set(ImGuiCol_ScrollbarBg, void_blue, 0.35f);
   set(ImGuiCol_ScrollbarGrab, slate, 0.7f);
   set(ImGuiCol_ScrollbarGrabHovered, slate_light);
@@ -128,9 +183,9 @@ void apply_theme(float scale) {
   set(ImGuiCol_CheckMark, cyan);
   set(ImGuiCol_SliderGrab, slate_light);
   set(ImGuiCol_SliderGrabActive, cyan);
-  set(ImGuiCol_Button, slate, 0.75f);
-  set(ImGuiCol_ButtonHovered, slate);
-  set(ImGuiCol_ButtonActive, slate_light);
+  set(ImGuiCol_Button, navy);
+  set(ImGuiCol_ButtonHovered, chrome::hover);
+  set(ImGuiCol_ButtonActive, slate);
   set(ImGuiCol_Header, slate, 0.45f);
   set(ImGuiCol_HeaderHovered, navy);
   set(ImGuiCol_HeaderActive, slate);
@@ -141,12 +196,12 @@ void apply_theme(float scale) {
   set(ImGuiCol_ResizeGripHovered, gold, 0.7f);
   set(ImGuiCol_ResizeGripActive, gold);
   set(ImGuiCol_InputTextCursor, cyan);
-  set(ImGuiCol_Tab, navy, 0.6f);
-  set(ImGuiCol_TabHovered, slate_light);
-  set(ImGuiCol_TabSelected, slate);
+  set(ImGuiCol_Tab, chrome::tab);
+  set(ImGuiCol_TabHovered, chrome::hover);
+  set(ImGuiCol_TabSelected, navy);
   set(ImGuiCol_TabSelectedOverline, gold);
-  set(ImGuiCol_TabDimmed, navy, 0.6f);
-  set(ImGuiCol_TabDimmedSelected, slate, 0.8f);
+  set(ImGuiCol_TabDimmed, chrome::tab);
+  set(ImGuiCol_TabDimmedSelected, navy);
   set(ImGuiCol_TabDimmedSelectedOverline, gold_deep);
   set(ImGuiCol_DockingPreview, cyan, 0.4f);
   set(ImGuiCol_DockingEmptyBg, void_blue);
@@ -263,9 +318,29 @@ std::string time_text(std::int64_t ms) {
 
 void draw_gem(ImDrawList* list, ImVec2 c, float r, ImU32 colour) {
   const float w = r * 0.78f;
+  const auto facet_alpha = (70 * (colour >> IM_COL32_A_SHIFT) + 127) / 255;
   list->AddQuadFilled({c.x, c.y - r}, {c.x + w, c.y}, {c.x, c.y + r}, {c.x - w, c.y}, colour);
-  list->AddTriangleFilled({c.x, c.y - r}, {c.x, c.y}, {c.x - w, c.y}, IM_COL32(255, 255, 255, 70));
-  list->AddTriangleFilled({c.x + w, c.y}, {c.x, c.y + r}, {c.x, c.y}, IM_COL32(0, 0, 20, 70));
+  list->AddTriangleFilled({c.x, c.y - r}, {c.x, c.y}, {c.x - w, c.y},
+                          IM_COL32(255, 255, 255, facet_alpha));
+  list->AddTriangleFilled({c.x + w, c.y}, {c.x, c.y + r}, {c.x, c.y},
+                          IM_COL32(0, 0, 20, facet_alpha));
+}
+
+void draw_provider_mark(ImDrawList* list, ImVec2 centre, float size,
+                        const ProviderIdentity& provider, float alpha) {
+  const ImU32 colour = ImGui::GetColorU32(rgba(provider.colour, alpha));
+  if (provider.mark == ProviderMark::unassigned) {
+    list->AddCircle(centre, size * 0.36f, colour, 0, px(1.5f));
+    return;
+  }
+  const auto mark = std::ranges::find(g_mark_glyphs, provider.mark, &MarkGlyph::mark);
+  if (g_fonts.marks && mark != g_mark_glyphs.end() && mark->present) {
+    const std::string_view glyph = provider_mark_glyph(provider.mark);
+    const ImVec2 at{std::round(centre.x - size / 2), std::round(centre.y - size / 2)};
+    list->AddText(g_fonts.marks, size, at, colour, glyph.data(), glyph.data() + glyph.size());
+  } else {
+    draw_gem(list, centre, size * 0.43f, colour);
+  }
 }
 
 void draw_status(ImDrawList* list, ImVec2 c, float r, TaskStatus status, std::int64_t now_ms) {
@@ -334,15 +409,20 @@ bool cut_button(const char* label, ButtonKind kind, ImVec2 size) {
   const bool hot = ImGui::IsItemHovered(), held = ImGui::IsItemActive();
   const ImVec2 min = ImGui::GetItemRectMin(), max = ImGui::GetItemRectMax();
 
-  std::uint32_t face = palette::slate, edge = palette::slate_light, ink = palette::ivory;
+  std::uint32_t face = palette::navy, edge = palette::gold_deep, ink = palette::ivory;
   if (kind == ButtonKind::main) {
     face = palette::gold, edge = palette::gold_light, ink = palette::void_blue;
   } else if (kind == ButtonKind::danger) {
     face = 0x5A1F33, edge = palette::error;
   }
-  ImVec4 fill = rgba(face, kind == ButtonKind::normal ? 0.75f : 1.0f);
-  if (hot) fill = mix(fill, rgba(edge), 0.45f);
-  if (held) fill = mix(fill, rgba(palette::void_blue), 0.25f);
+  ImVec4 fill = rgba(face);
+  if (kind == ButtonKind::normal) {
+    if (hot) fill = rgba(chrome::hover), edge = palette::gold;
+    if (held) fill = rgba(palette::slate);
+  } else {
+    if (hot) fill = mix(fill, rgba(edge), 0.45f);
+    if (held) fill = mix(fill, rgba(palette::void_blue), 0.25f);
+  }
   ImDrawList* const list = ImGui::GetWindowDrawList();
   const float cut = std::min(px(8), size.y * 0.3f);
   draw_cut_rect(list, min, max, cut, ImGui::GetColorU32(fill), ImGui::GetColorU32(rgba(edge, 0.8f)));
@@ -354,6 +434,33 @@ bool cut_button(const char* label, ButtonKind kind, ImVec2 size) {
   }
   if (kind == ButtonKind::main) ImGui::PopFont();
   return pressed;
+}
+
+bool begin_tabs(const char* id, ImGuiTabBarFlags flags) {
+  const ImVec2 at = ImGui::GetCursorScreenPos();
+  ImGui::GetWindowDrawList()->AddRectFilled(
+      at, {at.x + ImGui::GetContentRegionAvail().x, at.y + ImGui::GetFrameHeight()},
+      packed(chrome::strip));
+  return ImGui::BeginTabBar(id, flags);
+}
+
+void end_tabs() {
+  draw_tab_edges(ImGui::GetWindowDrawList(), *ImGui::GetCurrentTabBar(),
+                 ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows));
+  ImGui::EndTabBar();
+}
+
+void decorate_dock_tabs() {
+  ImGuiContext& g = *ImGui::GetCurrentContext();
+  for (const ImGuiStoragePair& entry : g.DockContext.Nodes.Data) {
+    const auto* const node = static_cast<const ImGuiDockNode*>(entry.val_p);
+    if (!node || !node->IsLeafNode() || !node->HostWindow || !node->TabBar || node->IsHiddenTabBar() ||
+        node->IsNoTabBar() || node->TabBar->CurrFrameVisible != g.FrameCount) {
+      continue;
+    }
+    draw_tab_edges(node->HostWindow->DrawList, *node->TabBar,
+                   (node->TabBar->Flags & ImGuiTabBarFlags_IsFocused) != 0);
+  }
 }
 
 void section(const char* title) {
@@ -380,6 +487,19 @@ void small_text(std::uint32_t colour, std::string_view text, bool wrap) {
   if (wrap) ImGui::PopTextWrapPos();
   ImGui::PopStyleColor();
   ImGui::PopFont();
+}
+
+void provider_tag(const Config& config, std::string_view id) {
+  const ProviderIdentity provider = provider_identity(config, id);
+  const float line = ImGui::GetTextLineHeight(), width = px(15);
+  const ImVec2 at = ImGui::GetCursorScreenPos();
+  ImGui::Dummy({width, line});
+  if (ImGui::IsItemVisible()) {
+    draw_provider_mark(ImGui::GetWindowDrawList(), {at.x + width / 2, at.y + line / 2}, px(14),
+                       provider);
+  }
+  ImGui::SetItemTooltip("%s", provider.accessible_name.c_str());
+  ImGui::SameLine(0, px(5));
 }
 
 void decorate_panel() {

@@ -1,14 +1,19 @@
 // Window design handoff, sections 2 and 3. Simulated events follow
-// docs/design/nexus.md, section 4 (Event fields).
+// docs/design/nexus.md, section 4 (Event fields). The usage panel and the provider marks
+// follow docs/design/provider-usage-and-marks.md, section 5 and checks A1 to A11.
 #include <doctest/doctest.h>
 
 #include <cstdint>
+#include <iterator>
 #include <limits>
+#include <optional>
+#include <regex>
 #include <string>
 #include <utility>
 #include <vector>
 
 #include <app/agent_windows.h>
+#include <app/provider_marks_font.h>
 
 using namespace nexus;
 using namespace nexus::app;
@@ -538,4 +543,390 @@ TEST_CASE("Activity selection accepts a known agent and leaves the choice steady
   CHECK(selected == "t1");
   CHECK_FALSE(select_activity_view("", run, selected));
   CHECK(selected == "t1");
+}
+
+// ---- account usage text -------------------------------------------------------------
+
+namespace {
+
+constexpr std::int64_t NOW = 1'800'000'000'000;
+using Messages = std::vector<std::string>;
+
+ProviderConfig default_provider(std::string_view id) {
+  for (const ProviderConfig& provider : Config::defaults().providers)
+    if (provider.id == id) return provider;
+  FAIL("no such default provider");
+  return {};
+}
+
+UsageWindow usage(std::string id, std::string label, std::optional<double> percent,
+                  std::optional<std::int64_t> resets_ms = NOW + 3'661'000) {
+  UsageWindow window;
+  window.id = std::move(id);
+  window.label = std::move(label);
+  window.used_percent = percent;
+  window.resets_ms = resets_ms;
+  window.observed_ms = NOW;
+  window.state = MeterState::fresh;
+  return window;
+}
+
+AccountTelemetry claude_usage(std::optional<double> percent) {
+  AccountTelemetry account;
+  account.provider = "claude";
+  account.short_window = usage("five_hour", "5-hour limit", percent);
+  account.weekly_window = usage("seven_day", "Weekly limit", 60.0);
+  return account;
+}
+
+// The short-window meter of a Claude account.
+UsageMeterView short_meter(const AccountTelemetry& account, std::int64_t now_ms = NOW) {
+  const AccountView view = account_view(default_provider("claude"), true, &account, now_ms);
+  CHECK(view.heading == "Account usage");
+  CHECK(view.balances.empty());
+  REQUIRE(view.meters.size() == 2);
+  return view.meters[0];
+}
+
+void check_only_title(const UsageMeterView& meter, const char* title) {
+  CHECK(meter.title == title);
+  CHECK(meter.value.empty());
+  CHECK(meter.reset.empty());
+  CHECK(meter.freshness.empty());
+  CHECK_FALSE(meter.fraction.has_value());
+  CHECK_FALSE(meter.over_limit);
+}
+
+bool matches(const std::string& text, const char* pattern) {
+  return std::regex_match(text, std::regex(pattern));
+}
+constexpr const char* kUpdated = R"(Updated \d{4}-\d{2}-\d{2} \d{2}:\d{2})";
+constexpr const char* kStale = "Stale \xC2\xB7 \\d{4}-\\d{2}-\\d{2} \\d{2}:\\d{2}";
+
+}  // namespace
+
+TEST_CASE("A1 Claude usage that was never observed shows one message") {
+  const ProviderConfig claude = default_provider("claude");
+  AccountTelemetry empty;
+  empty.provider = "claude";
+  for (const AccountTelemetry* account : {static_cast<const AccountTelemetry*>(nullptr),
+                                          static_cast<const AccountTelemetry*>(&empty)}) {
+    const AccountView view = account_view(claude, true, account, NOW);
+    CHECK(view.heading == "Account usage");
+    CHECK(view.meters.empty());
+    CHECK(view.balances.empty());
+    CHECK(view.freshness.empty());
+    CHECK(view.messages == Messages{"Updates when Claude reports usage"});
+  }
+  const AccountView missing = account_view(claude, false, nullptr, NOW);
+  CHECK(missing.heading == "Account usage");
+  CHECK(missing.messages == Messages{"Unavailable"});
+}
+
+TEST_CASE("A2 Codex usage without windows shows that it is read, or why it is missing") {
+  ProviderConfig codex = default_provider("codex");
+  for (const char* id : {"codex", "codex-2"}) {
+    CAPTURE(id);
+    codex.id = id;
+    const AccountView reading = account_view(codex, true, nullptr, NOW);
+    CHECK(reading.heading == "Account usage");
+    CHECK(reading.meters.empty());
+    CHECK(reading.messages == Messages{"Reading usage..."});
+
+    AccountTelemetry account;
+    account.provider = id;
+    account.problem = "Sign in to Codex with ChatGPT to see usage";
+    const AccountView signed_out = account_view(codex, true, &account, NOW);
+    CHECK(signed_out.heading == "Account usage");
+    CHECK(signed_out.meters.empty());
+    CHECK(signed_out.messages == Messages{"Sign in to Codex with ChatGPT to see usage"});
+  }
+}
+
+TEST_CASE("A3 a meter shows its use, reset and age") {
+  const AccountTelemetry account = claude_usage(25.0);
+  const UsageMeterView fresh = short_meter(account);
+  CHECK(fresh.title == "5-hour limit");
+  CHECK(fresh.value == "25.0% used");
+  CHECK(fresh.reset == "Resets in 1h 01m 01s");
+  CHECK(fresh.fraction.value_or(-1) == doctest::Approx(0.25));
+  CHECK_FALSE(fresh.over_limit);
+  CHECK_FALSE(fresh.stale);
+  CAPTURE(fresh.freshness);
+  CHECK(matches(fresh.freshness, kUpdated));
+
+  CHECK_FALSE(short_meter(account, NOW + 300'000).stale);
+  const UsageMeterView old = short_meter(account, NOW + 300'001);
+  CHECK(old.stale);
+  CHECK(old.value == "25.0% used");
+  CHECK(old.fraction.value_or(-1) == doctest::Approx(0.25));
+  CAPTURE(old.freshness);
+  CHECK(matches(old.freshness, kStale));
+
+  // Restored after a restart: marked stale, although it is young.
+  AccountTelemetry restored = account;
+  restored.short_window->state = MeterState::stale;
+  CHECK(short_meter(restored).stale);
+  CHECK(matches(short_meter(restored).freshness, kStale));
+
+  const AccountView view = account_view(default_provider("claude"), true, &account, NOW);
+  REQUIRE(view.meters.size() == 2);
+  CHECK(view.meters[1].title == "Weekly limit");
+  CHECK(view.meters[1].value == "60.0% used");
+  CHECK(view.messages.empty());
+}
+
+TEST_CASE("A4 use of the whole limit or more fills the bar and keeps the true number") {
+  const UsageMeterView over = short_meter(claude_usage(112.0));
+  CHECK(over.value == "112.0% used");
+  REQUIRE(over.fraction.has_value());
+  CHECK(*over.fraction == 1.0f);
+  CHECK(over.over_limit);
+
+  const UsageMeterView full = short_meter(claude_usage(100.0));
+  CHECK(full.value == "100.0% used");
+  CHECK(full.fraction.value_or(-1) == 1.0f);
+  CHECK(full.over_limit);
+
+  const UsageMeterView almost = short_meter(claude_usage(99.9));
+  CHECK(almost.value == "99.9% used");
+  CHECK_FALSE(almost.over_limit);
+}
+
+TEST_CASE("A5 at its reset a meter keeps the last percentage and waits") {
+  const UsageMeterView meter = [] {
+    AccountTelemetry account = claude_usage(25.0);
+    account.short_window->resets_ms = NOW + 10;
+    return short_meter(account, NOW + 10);
+  }();
+  CHECK(meter.value == "25.0% used");
+  CHECK(meter.fraction.value_or(-1) == doctest::Approx(0.25));
+  CHECK(meter.reset == "Awaiting reset update");
+  CHECK(meter.stale);
+  CHECK(matches(meter.freshness, kStale));
+}
+
+TEST_CASE("A6 unknown parts of the usage are named, without a bar") {
+  const UsageMeterView unknown = short_meter(claude_usage(std::nullopt));
+  CHECK(unknown.title == "5-hour limit");
+  CHECK(unknown.value == "Usage unavailable");
+  CHECK_FALSE(unknown.fraction.has_value());
+  CHECK_FALSE(unknown.over_limit);
+
+  AccountTelemetry weekly_only = claude_usage(25.0);
+  weekly_only.short_window.reset();
+  check_only_title(short_meter(weekly_only), "Short-window usage unavailable");
+
+  AccountTelemetry short_only = claude_usage(25.0);
+  short_only.weekly_window.reset();
+  const AccountView view = account_view(default_provider("claude"), true, &short_only, NOW);
+  REQUIRE(view.meters.size() == 2);
+  CHECK(view.meters[0].value == "25.0% used");
+  check_only_title(view.meters[1], "Weekly usage unavailable");
+}
+
+TEST_CASE("A failed read shows the known meters as stale, then the reason once") {
+  AccountTelemetry account;
+  account.provider = "codex";
+  account.short_window = usage("300m", "5h limit", 25.0);
+  account.weekly_window = usage("10080m", "Weekly limit", 60.0);
+  account.short_window->state = account.weekly_window->state = MeterState::stale;
+  account.probe_failed = true;
+  account.problem = "Codex did not answer in time";
+  const AccountView view = account_view(default_provider("codex"), true, &account, NOW);
+  REQUIRE(view.meters.size() == 2);
+  for (const UsageMeterView& meter : view.meters) CHECK(meter.stale);
+  CHECK(view.meters[0].value == "25.0% used");
+  CHECK(view.messages == Messages{"Codex did not answer in time"});
+}
+
+TEST_CASE("A7 DeepSeek shows its balance, note and problem once each") {
+  const ProviderConfig deepseek = default_provider("deepseek");
+  AccountTelemetry account;
+  account.provider = "deepseek";
+  account.balances = {{"CNY", "0.00"}};
+  account.balance_available = false;
+  account.balance_state = MeterState::fresh;
+  account.balance_observed_ms = NOW;
+  account.note = "Balance insufficient for API calls";
+  const AccountView fresh = account_view(deepseek, true, &account, NOW);
+  CHECK(fresh.heading == "Remaining balance");
+  CHECK(fresh.meters.empty());
+  CHECK(fresh.balances == Messages{"CNY 0.00"});
+  CHECK(matches(fresh.freshness, kUpdated));
+  CHECK(fresh.messages == Messages{"Balance insufficient for API calls"});
+
+  account.balance_state = MeterState::stale;
+  account.probe_failed = true;
+  account.problem = "DeepSeek rejected the API key";
+  const AccountView failed = account_view(deepseek, true, &account, NOW);
+  CHECK(failed.balances == Messages{"CNY 0.00"});
+  CHECK(matches(failed.freshness, kStale));
+  CHECK(failed.messages ==
+        Messages{"Balance insufficient for API calls", "DeepSeek rejected the API key"});
+
+  const AccountView none = account_view(deepseek, true, nullptr, NOW);
+  CHECK(none.heading == "Remaining balance");
+  CHECK(none.balances.empty());
+  CHECK(none.freshness.empty());
+  CHECK(none.messages == Messages{"Unavailable"});
+
+  AccountTelemetry no_key;
+  no_key.provider = "deepseek";
+  no_key.problem = "No API key for the balance";
+  CHECK(account_view(deepseek, false, &no_key, NOW).messages ==
+        Messages{"Unavailable", "No API key for the balance"});
+}
+
+TEST_CASE("A8 providers that are disabled or have no usage source show no meters") {
+  const AccountTelemetry account = claude_usage(25.0);
+  ProviderConfig disabled = default_provider("claude");
+  disabled.enabled = false;
+  const AccountView nothing = account_view(disabled, false, &account, NOW);
+  CHECK(nothing.heading.empty());
+  CHECK(nothing.meters.empty());
+  CHECK(nothing.balances.empty());
+  CHECK(nothing.freshness.empty());
+  CHECK(nothing.messages.empty());
+
+  ProviderConfig with_key = default_provider("claude");
+  with_key.api_key_env = "CLAUDE_KEY";
+  ProviderConfig gateway = default_provider("deepseek");
+  gateway.base_url = "https://other.test";
+  for (const ProviderConfig& provider : {with_key, gateway}) {
+    CAPTURE(provider.id);
+    const AccountView view = account_view(provider, true, &account, NOW);
+    CHECK(view.heading.empty());
+    CHECK(view.meters.empty());
+    CHECK(view.balances.empty());
+    CHECK(view.messages == Messages{"Account usage is not available for this provider"});
+  }
+}
+
+// ---- provider marks --------------------------------------------------------------------
+
+TEST_CASE("A9 each known provider has its glyph in the marks font") {
+  CHECK(provider_mark_glyph(ProviderMark::claude) == "\xEE\x80\x81");
+  CHECK(provider_mark_glyph(ProviderMark::codex) == "\xEE\x80\x82");
+  CHECK(provider_mark_glyph(ProviderMark::deepseek) == "\xEE\x80\x83");
+  CHECK(provider_mark_glyph(ProviderMark::other).empty());
+  CHECK(provider_mark_glyph(ProviderMark::unassigned).empty());
+
+  REQUIRE(std::size(provider_marks_ttf) > 4);
+  CHECK(provider_marks_ttf[0] == 0x00);
+  CHECK(provider_marks_ttf[1] == 0x01);
+  CHECK(provider_marks_ttf[2] == 0x00);
+  CHECK(provider_marks_ttf[3] == 0x00);
+}
+
+// ---- model and reasoning level ----------------------------------------------------------
+
+namespace {
+
+void check_model_text(const std::optional<ModelInfo>& info, const std::string& model,
+                      const std::string& effort) {
+  const ModelText text = model_text(info);
+  CHECK(text.model == model);
+  CHECK(text.effort == effort);
+}
+
+}  // namespace
+
+TEST_CASE("A10 model and reasoning say whether they are reported, set or unknown") {
+  ModelInfo info;
+  check_model_text(info, "Provider default", "Provider default");
+  check_model_text(std::nullopt, "Unknown", "Unknown");
+  info.model = "claude-haiku-5-5";
+  info.model_reported = true;
+  info.effort = "high";
+  check_model_text(info, "claude-haiku-5-5", "high (configured)");
+  info.model = "sonnet";
+  info.model_reported = false;
+  info.effort_reported = true;
+  check_model_text(info, "sonnet (configured)", "high");
+}
+
+TEST_CASE("A11 an output row gets the model of its own turn") {
+  RunState run = planned();
+  for (const auto& [turn, model] : {std::pair{1, "model-a"}, std::pair{2, "model-b"}}) {
+    Event started = event(EventKind::turn_started, 300, "z-build");
+    started.turn = turn;
+    started.provider = "codex";
+    apply(run, started);
+    Event named = event(EventKind::model, 300, "z-build");
+    named.turn = turn;
+    named.model = ModelInfo{};
+    named.model->model = model;
+    named.model->model_reported = true;
+    apply(run, named);
+  }
+  const AgentState* agent = run.agent("z-build");
+  REQUIRE(agent != nullptr);
+  REQUIRE(turn_model(*agent, 1).has_value());
+  CHECK(turn_model(*agent, 1)->model == "model-a");
+  REQUIRE(turn_model(*agent, 2).has_value());
+  CHECK(turn_model(*agent, 2)->model == "model-b");
+  CHECK_FALSE(turn_model(*agent, 9).has_value());
+}
+
+// CH3 of docs/design/chat-markdown-chrome.md, section 4: the UI uses the overload that fills
+// an empty field from the run's configured models.
+TEST_CASE("CH3 model_text of current_model(run, agent) for pending, starting and reporting agents") {
+  RunState run;
+  Event start = event(EventKind::run_started, 100);
+  start.provider = "claude";
+  start.models = {{"codex", ModelInfo{"gpt-x", "high", false, false}},
+                  {"claude", ModelInfo{"claude-y", "medium", false, false}}};
+  apply(run, start);
+  Event plan = event(EventKind::plan_ready, 200);
+  plan.plan = Plan{};
+  plan.plan->tasks = {task("z-build", "Build", "codex")};
+  apply(run, plan);
+  const AgentState* agent = run.agent("z-build");
+  REQUIRE(agent != nullptr);
+
+  // Pending: the provider's configured values, unconfirmed.
+  ModelText text = model_text(current_model(run, *agent));
+  CHECK(text.model == "gpt-x (configured)");
+  CHECK(text.effort == "high (configured)");
+
+  // Starting: the first frame of the turn, before any model event.
+  Event started = event(EventKind::turn_started, 300, "z-build");
+  started.turn = 1;
+  started.provider = "codex";
+  apply(run, started);
+  agent = run.agent("z-build");
+  REQUIRE(agent != nullptr);
+  text = model_text(current_model(run, *agent));
+  CHECK(text.model == "gpt-x (configured)");
+  CHECK(text.effort == "high (configured)");
+
+  // Reporting: a reported model replaces only its own field.
+  Event named = event(EventKind::model, 310, "z-build");
+  named.turn = 1;
+  named.model = ModelInfo{"reported-m", "", true, false};
+  apply(run, named);
+  agent = run.agent("z-build");
+  REQUIRE(agent != nullptr);
+  text = model_text(current_model(run, *agent));
+  CHECK(text.model == "reported-m");
+  CHECK(text.effort == "high (configured)");
+
+  Event effort = event(EventKind::model, 320, "z-build");
+  effort.turn = 1;
+  effort.model = ModelInfo{"", "max", false, true};
+  apply(run, effort);
+  agent = run.agent("z-build");
+  REQUIRE(agent != nullptr);
+  text = model_text(current_model(run, *agent));
+  CHECK(text.model == "reported-m");
+  CHECK(text.effort == "max");
+
+  // A changed provider uses that provider's configured values.
+  status(run, "z-build", TaskStatus::running, 400, "", "claude");
+  agent = run.agent("z-build");
+  REQUIRE(agent != nullptr);
+  text = model_text(current_model(run, *agent));
+  CHECK(text.model == "claude-y (configured)");
+  CHECK(text.effort == "medium (configured)");
 }

@@ -12,6 +12,7 @@
 #include <barrier>
 #include <cstdio>
 #include <fstream>
+#include <stop_token>
 #include <thread>
 
 #pragma comment(lib, "shell32.lib")
@@ -591,4 +592,63 @@ TEST_CASE("explicit stop closes a duplex child and a grandchild holding stdout")
   CHECK(ms_since(began) < 6000);
   REQUIRE(family.size() >= 1);
   CHECK(family.gone_within(2000));
+}
+
+// PR6 of docs/design/chat-markdown-chrome.md, section 6.2: while waiting() is true the
+// idle timer restarts and the total limit moves by the time waited, and cancel still works.
+TEST_CASE("PR6 a waiting request pauses idle and total limits, and cancel works during the wait") {
+  {
+    ProcessSpec spec = child({"sleep-split", "500", "50"});
+    spec.idle_timeout = 250ms;
+    spec.total_timeout = 5s;
+    const auto start = Clock::now();
+    spec.waiting = [start] { return Clock::now() - start < 600ms; };
+    const Result r = run(spec);
+    CHECK(r.exit.reason == Reason::exited);
+  }
+  {
+    ProcessSpec spec = child({"sleep-split", "500", "50"});
+    spec.idle_timeout = 5s;
+    spec.total_timeout = 200ms;
+    const auto start = Clock::now();
+    spec.waiting = [start] { return Clock::now() - start < 600ms; };
+    const Result r = run(spec);
+    CHECK(r.exit.reason == Reason::exited);
+  }
+  {
+    // After the answer the idle limit works again.
+    ProcessSpec spec = child({"sleep-split", "400", "600"});
+    spec.idle_timeout = 250ms;
+    spec.total_timeout = 10s;
+    const auto start = Clock::now();
+    spec.waiting = [start] { return Clock::now() - start < 450ms; };
+    const Result r = run(spec);
+    CHECK(r.exit.reason == Reason::idle_timeout);
+  }
+  {
+    // After the answer the total limit works again, moved by the time waited.
+    ProcessSpec spec = child({"sleep-split", "400", "900"});
+    spec.idle_timeout = 10s;
+    spec.total_timeout = 400ms;
+    const auto start = Clock::now();
+    spec.waiting = [start] { return Clock::now() - start < 500ms; };
+    const Result r = run(spec);
+    CHECK(r.exit.reason == Reason::total_timeout);
+    CHECK(r.ms >= 700);
+    CHECK(r.ms < 1600);
+  }
+  {
+    ProcessSpec spec = child({"sleep-split", "3000", "100"});
+    spec.idle_timeout = 5s;
+    spec.total_timeout = 10s;
+    spec.waiting = [] { return true; };
+    std::stop_source stop;
+    std::jthread canceller([&stop] {
+      std::this_thread::sleep_for(150ms);
+      stop.request_stop();
+    });
+    const Result r = run(spec, stop.get_token());
+    CHECK(r.exit.reason == Reason::cancelled);
+    CHECK(r.ms < 2500);
+  }
 }
