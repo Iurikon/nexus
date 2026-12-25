@@ -561,7 +561,7 @@ TEST_CASE("R2 after a restart open_run and submit resumes the chat with its pare
     if (!log.is_object()) continue;
     if (!has(log.value("stdin", ""), "Third prompt")) continue;
     checked = true;
-    CHECK(same_text(log.value("cwd", ""), utf8(m.work)));
+    CHECK(same_text(log.value("cwd", ""), canonical_utf8(m.work)));
     const std::vector<std::string> args = log.value("args", std::vector<std::string>{});
     const auto resume = std::find(args.begin(), args.end(), "--resume");
     REQUIRE(resume != args.end());
