@@ -23,9 +23,9 @@ struct HostEnv {
   static HostEnv system();
 };
 
-inline constexpr int kConfigRevision = 1, kMinAutoCompact = 100'000, kMaxAutoCompact = 1'000'000;
+inline constexpr int kConfigRevision = 2, kMinAutoCompact = 100'000, kMaxAutoCompact = 1'000'000;
 
-enum class CliKind { claude, codex };
+enum class CliKind { claude, codex, antigravity };
 
 struct ProviderConfig {
   std::string id, label;
@@ -52,7 +52,7 @@ int effective_auto_compact(const ProviderConfig&);
 struct Config {
   std::string lead = "claude";
   std::string last_workspace;
-  bool allow_shell = false;                // Claude-kind writers may run commands without asking
+  bool allow_shell = false;                // Claude and Gemini writers may run commands without asking
   Limits limits;
   std::vector<ProviderConfig> providers;
   int revision = kConfigRevision;

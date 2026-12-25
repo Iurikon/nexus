@@ -30,6 +30,9 @@ sign in to the provider CLIs separately:
 - Codex: install Codex CLI so codex.exe is on PATH, or configure "exe". The
   app also finds it under the VS Code extension folder or
   %LOCALAPPDATA%\OpenAI\Codex\bin.
+- Gemini: install the Antigravity CLI so agy.exe is on PATH, or configure "exe".
+  The app also finds it under %LOCALAPPDATA%\agy\bin. Run agy once and sign in
+  with your Google account; the app uses that sign-in, so no key is needed.
 - DeepSeek: uses the Claude CLI with the DeepSeek base URL and the model
   deepseek-flash. Set the DEEPSEEK_API_KEY environment variable (User or
   Machine variable, or process environment).

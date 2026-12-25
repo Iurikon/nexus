@@ -24,7 +24,7 @@ struct MarkGlyph {
   bool present = false;
 };
 std::array g_mark_glyphs{MarkGlyph{ProviderMark::claude}, MarkGlyph{ProviderMark::codex},
-                         MarkGlyph{ProviderMark::deepseek}};
+                         MarkGlyph{ProviderMark::gemini}, MarkGlyph{ProviderMark::deepseek}};
 
 ImFont* load_font(const char* path, float size) {
   std::error_code ignored;

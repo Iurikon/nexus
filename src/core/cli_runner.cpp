@@ -7,12 +7,14 @@
 #include <chrono>
 #include <condition_variable>
 #include <deque>
+#include <fstream>
 #include <iterator>
 #include <limits>
 #include <list>
 #include <mutex>
 #include <set>
 #include <thread>
+#include <tuple>
 #include <utility>
 
 #include <nlohmann/json.hpp>
@@ -137,6 +139,12 @@ fs::path find_extension(const HostEnv& host, CliKind kind) {
   return best;
 }
 
+fs::path find_local_antigravity(const HostEnv& host) {
+  if (host.local_app_data.empty()) return {};
+  auto candidate = host.local_app_data / "agy" / "bin" / "agy.exe";
+  return is_file(candidate) ? candidate : fs::path{};
+}
+
 fs::path find_local_codex(const HostEnv& host) {
   if (host.local_app_data.empty()) return {};
   fs::path best;
@@ -172,7 +180,12 @@ ResolvedProvider resolve_provider(const ProviderConfig& config, const HostEnv& h
     return resolved;
   }
   const bool claude = config.kind == CliKind::claude;
-  if (claude && !uses_claude_login(config)) {
+  const bool antigravity = config.kind == CliKind::antigravity;
+  if (antigravity) {
+    if (!config.base_url.empty() || !config.api_key_env.empty())
+      status.reason = "Gemini uses the account of the Antigravity CLI: remove base_url and api_key_env";
+    else if (!safe_config_folder(config.id)) status.reason = "Invalid Gemini provider id";
+  } else if (claude && !uses_claude_login(config)) {
     if (config.base_url.empty()) status.reason = "No service address: set base_url in config.json";
     else if (config.api_key_env.empty())
       status.reason = "No key variable: set api_key_env in the settings";
@@ -193,6 +206,13 @@ ResolvedProvider resolve_provider(const ProviderConfig& config, const HostEnv& h
       return resolved;
     }
     status.exe = std::move(candidate);
+  } else if (antigravity) {
+    status.exe = find_in_path(host, "agy.exe");
+    if (status.exe.empty()) status.exe = find_local_antigravity(host);
+    if (status.exe.empty()) {
+      status.reason = "Antigravity CLI not found";
+      return resolved;
+    }
   } else {
     status.exe = find_in_path(host, claude ? "claude.exe" : "codex.exe");
     if (status.exe.empty()) status.exe = find_extension(host, config.kind);
@@ -227,6 +247,10 @@ Environment make_environment(const Config& config, const ProviderConfig* provide
     if (lower.starts_with("anthropic_") || lower.starts_with("claude_") ||
         lower.starts_with("codex_") || lower == "claudecode" ||
         lower == "openai_api_key" || is_key(name)) continue;
+    // A key or another project here would replace the signed-in Google account.
+    if (provider && provider->kind == CliKind::antigravity &&
+        (lower.starts_with("gemini_") || lower.starts_with("google_") ||
+         lower.starts_with("antigravity_") || lower.starts_with("agy_"))) continue;
     env.emplace(name, value);
   }
   if (!provider) return env;
@@ -238,6 +262,7 @@ Environment make_environment(const Config& config, const ProviderConfig* provide
     retain("CODEX_HOME");
     return env;
   }
+  if (provider->kind == CliKind::antigravity) return env;
   if (!safe_config_folder(provider->id)) return env;
   retain("CLAUDE_CODE_GIT_BASH_PATH");
   if (const int tokens = effective_auto_compact(*provider); tokens > 0)
@@ -329,10 +354,17 @@ AccountMeter account_meter(const ProviderConfig& provider) {
   if (!provider.enabled) return AccountMeter::none;
   if (provider.kind == CliKind::codex && provider.base_url.empty() && provider.api_key_env.empty())
     return AccountMeter::codex_limits;
+  if (provider.kind == CliKind::antigravity && provider.base_url.empty() && provider.api_key_env.empty())
+    return AccountMeter::antigravity_limits;
   if (uses_claude_login(provider)) return AccountMeter::claude_limits;
   if (provider.id == "deepseek" && official_deepseek_origin(provider.base_url))
     return AccountMeter::deepseek_balance;
   return AccountMeter::none;
+}
+
+bool reads_usage(AccountMeter meter) {
+  return meter == AccountMeter::codex_limits || meter == AccountMeter::antigravity_limits ||
+         meter == AccountMeter::deepseek_balance;
 }
 
 std::vector<ProviderStatus> discover_providers(const Config& config, const HostEnv& host) {
@@ -358,6 +390,7 @@ std::vector<std::string> cli_arguments(const Config& config, const TurnRequest& 
                                        const fs::path& schema_file, PermissionChannel channel) {
   const auto* provider = provider_for(config, request.provider);
   if (!provider) return {};
+  if (provider->kind == CliKind::antigravity) return {"acp"};
   const bool write = request.access == Access::write;
   const bool claude = provider->kind == CliKind::claude;
   std::vector<std::string> args;
@@ -1342,17 +1375,88 @@ PermissionCheck claude_permission(const Config& config, const TurnRequest& turn,
           {PromptKind::read, std::move(preview), path_to_utf8(turn.workspace), {shown_path}}};
 }
 
+// ---- Antigravity CLI (Gemini) --------------------------------------------------------------
+// `agy acp` speaks the Agent Client Protocol: JSON-RPC 2.0 over stdio.
+
+constexpr std::string_view kGeminiSignIn =
+    "Sign in to Gemini: run agy in a terminal, then try again";
+
+// agy writes this form of a Windows path: /C:/folder/file
+std::string_view windows_path(std::string_view path) {
+  const auto letter = [](char ch) { return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z'); };
+  if (path.size() >= 3 && path[0] == '/' && letter(path[1]) && path[2] == ':') path.remove_prefix(1);
+  return path;
+}
+
+// Every path a file request names. agy repeats the one from its input in the
+// locations and the diff, and an edit can hold several changes.
+std::vector<std::string> antigravity_paths(const json& call, const json& input) {
+  std::vector<std::string> paths;
+  const auto add = [&](const json& value) {
+    if (value.is_null()) return;
+    auto path = path_to_utf8(path_from_utf8(windows_path(string_value(value))).lexically_normal());
+    if (std::ranges::find(paths, path) == paths.end()) paths.push_back(std::move(path));
+  };
+  paths.push_back(path_to_utf8(
+      path_from_utf8(windows_path(string_field(input, "Path"))).lexically_normal()));
+  for (const auto& [list, key] : {std::pair{&field(input, "Edits"), "Path"},
+                                  std::pair{&field(call, "locations"), "path"},
+                                  std::pair{&field(call, "content"), "path"}})
+    if (list->is_array())
+      for (const auto& entry : *list)
+        if (entry.is_object()) add(field(entry, key));
+  return paths;
+}
+
+// Gives agy's tools the same rules as Claude's.
+PermissionCheck antigravity_permission(const Config& config, const TurnRequest& turn,
+                                       std::string_view tool, const json& call, const json& input,
+                                       const std::vector<std::string>& secrets) {
+  const auto deny = [](std::string reason) {
+    return PermissionCheck{PermissionVerdict::deny, std::move(reason), {}};
+  };
+  if (!input.is_object()) return deny("invalid input");
+  auto copy = input;
+  redact_json_strings(copy, secrets);
+  if (copy != input) return deny("request contained a secret");
+  if (tool == "run_command") {
+    auto check = claude_permission(config, turn, "Bash",
+                                   {{"command", string_field(input, "CommandLine")}}, secrets);
+    const auto& folder = field(input, "Cwd");
+    if (check.verdict == PermissionVerdict::deny || folder.is_null() || folder == "") return check;
+    const std::string cwd(windows_path(string_value(folder)));
+    if (!local_tool_path(cwd)) return deny("invalid, network or device folder");
+    check.operation.cwd = cwd;
+    return check;
+  }
+  const std::string_view known = tool == "read_file" ? "Read" : tool == "write_file" ? "Write" :
+                                 tool == "edit_file" ? "Edit" : "";
+  if (known.empty()) return deny("unsupported tool");
+  std::optional<PermissionCheck> ask;
+  for (const auto& path : antigravity_paths(call, input)) {
+    auto check = claude_permission(config, turn, known, {{"file_path", path}}, secrets);
+    if (check.verdict == PermissionVerdict::deny) return check;
+    if (check.verdict != PermissionVerdict::ask) continue;
+    if (ask && ask->operation.text != check.operation.text) return deny("more than one path");
+    ask = std::move(check);
+  }
+  return ask ? *ask : PermissionCheck{PermissionVerdict::allow, {}, {}};
+}
+
 }  // namespace
 
 PermissionCheck check_permission(const Config& config, const TurnRequest& turn, std::string_view tool,
                                  std::string_view input_json,
                                  const std::vector<std::string>& secrets) {
   const auto* provider = provider_for(config, turn.provider);
-  if (!provider || provider->kind != CliKind::claude)
+  if (!provider || provider->kind == CliKind::codex)
     return {PermissionVerdict::deny, "unsupported provider", {}};
   auto sorted = secrets;
   sort_secrets(sorted);
-  return claude_permission(config, turn, tool, json::parse(input_json, nullptr, false), sorted);
+  const auto input = json::parse(input_json, nullptr, false);
+  if (provider->kind == CliKind::antigravity)
+    return antigravity_permission(config, turn, tool, json::object(), input, sorted);
+  return claude_permission(config, turn, tool, input, sorted);
 }
 
 namespace {
@@ -2232,7 +2336,7 @@ std::optional<TurnEvent> AppTurn::run(ProcessSpec process, const TurnRequest& re
   }
 }
 
-CodexAccountReply read_codex_account(ProcessSpec process, std::stop_token stop) {
+AccountReply read_codex_account(ProcessSpec process, std::stop_token stop) {
   app_server_args(process);
   process.total_timeout = 8s;
   process.idle_timeout = 8s;
@@ -2260,6 +2364,622 @@ CodexAccountReply read_codex_account(ProcessSpec process, std::stop_token stop) 
       exit->reason == ProcessExit::Reason::total_timeout)
     return {{}, false, "Codex did not answer in time"};
   return {{}, false, "Codex closed before reporting usage"};
+}
+
+// agy has no tool that lists a folder, and commands need the user. Broad folders come
+// first, so that a big workspace is cut at its depths.
+std::string workspace_listing(const fs::path& root) {
+  constexpr std::size_t limit = 32 * 1024;
+  static const std::set<std::string, std::less<>> skipped{
+      ".git", ".hg", ".svn", ".vs", ".idea", ".cache", ".nexus", ".venv", "venv", "node_modules",
+      "__pycache__", "build", "dist", "out", "target", "bin", "obj"};
+  const auto until = Clock::now() + 2s;
+  std::string text;
+  bool cut = false;
+  std::deque<fs::path> folders{fs::path{}};
+  while (!folders.empty() && !cut) {
+    const auto folder = std::move(folders.front());
+    folders.pop_front();
+    std::vector<fs::path> files, inner;
+    std::error_code error;
+    for (fs::directory_iterator it(root / folder, fs::directory_options::skip_permission_denied, error),
+         end; !error && it != end; it.increment(error)) {
+      if (Clock::now() >= until || files.size() + inner.size() >= 4000) {
+        cut = true;
+        break;
+      }
+      const auto attributes = GetFileAttributesW(it->path().c_str());
+      if (attributes == INVALID_FILE_ATTRIBUTES || (attributes & FILE_ATTRIBUTE_REPARSE_POINT)) continue;
+      const auto name = it->path().filename();
+      if (!(attributes & FILE_ATTRIBUTE_DIRECTORY)) files.push_back(name);
+      else if (!skipped.contains(ascii_lower(path_to_utf8(name)))) inner.push_back(folder / name);
+    }
+    std::ranges::sort(files);
+    std::ranges::sort(inner);
+    std::move(inner.begin(), inner.end(), std::back_inserter(folders));
+    if (files.empty()) continue;
+    auto line = folder.empty() ? std::string("./") : utf8_from_wide(folder.generic_wstring()) + "/";
+    line += ": ";
+    for (std::size_t i = 0; i < files.size(); ++i) {
+      const auto name = path_to_utf8(files[i]);
+      if (text.size() + line.size() + name.size() + 2 > limit) {
+        cut = true;
+        break;
+      }
+      if (i) line += ", ";
+      line += name;
+    }
+    text += line + "\n";
+  }
+  if (text.empty()) return {};
+  return "\n\nYou have no tool that lists folders. These are the files of the workspace, "
+         "without build and dependency folders" +
+         std::string(cut ? ", and the list is not complete" : "") + ":\n" + text;
+}
+
+// Rules that agy enforces itself. Without them it writes files without asking anyone.
+std::string antigravity_settings(bool write) {
+  const auto ask = write ? json::array({"write_file(*)", "read_file(*)", "command(*)"})
+                         : json::array({"read_file(*)"});
+  auto deny = json::array({"read_url(*)", "execute_url(*)", "mcp(*)"});
+  if (!write) deny.insert(deny.end(), {"write_file(*)", "command(*)"});
+  return json{{"permissions", {{"ask", ask}, {"deny", deny}}}}.dump(2) + "\n";
+}
+
+// Other turns may be reading the file, so it is replaced only when it differs.
+bool write_antigravity_settings(const fs::path& path, std::uint64_t id, const std::string& text) {
+  const auto current = [&] {
+    std::ifstream in(path, std::ios::binary);
+    return std::string{std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()} == text;
+  };
+  if (current()) return true;
+  std::error_code error;
+  fs::create_directories(path.parent_path(), error);
+  if (error) return false;
+  auto fresh = path;
+  fresh += "." + std::to_string(GetCurrentProcessId()) + "-" + std::to_string(id) + ".tmp";
+  {
+    std::ofstream out(fresh, std::ios::binary | std::ios::trunc);
+    out << text;
+    out.close();
+    if (!out) return false;
+  }
+  if (!MoveFileExW(fresh.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING)) DeleteFileW(fresh.c_str());
+  return current();
+}
+
+TurnEvent antigravity_failure(const json& error) {
+  std::string message(string_field(error, "message"));
+  const auto lower = ascii_lower(error.dump(-1, ' ', false, json::error_handler_t::replace));
+  const auto says = [&](std::string_view part) { return lower.find(part) != lower.npos; };
+  if (field(error, "code") == -32000 || says("authentication required") || says("unauthenticated"))
+    return finished(TurnOutcome::unavailable, kGeminiSignIn);
+  if (message.empty()) message = "Gemini could not run the turn";
+  if (says("quota") || says("resource_exhausted") || says("resource exhausted") || says("429") ||
+      says("rate limit") || says("usage limit")) return finished(TurnOutcome::limited, message);
+  return finished(TurnOutcome::failed, message);
+}
+
+bool missing_antigravity_session(const json& error) {
+  const auto lower = ascii_lower(string_field(error, "message"));
+  return field(error, "code") == -32002 || lower.starts_with("session not found") ||
+         lower.starts_with("failed to read session");
+}
+
+class AcpApprovals {
+ public:
+  using Emit = std::function<void(TurnEvent)>;
+  AcpApprovals(RpcProcess& rpc, ApprovalMailbox& mailbox, const Config& config,
+               const TurnRequest& turn, fs::path skills, const std::vector<std::string>& secrets,
+               const Emit& emit, std::stop_token stop)
+      : rpc_(rpc), mailbox_(mailbox), config_(config), turn_(turn), skills_(std::move(skills)),
+        secrets_(secrets), emit_(emit), stop_(stop) {}
+
+  ~AcpApprovals() { close(stop_.stop_requested() ? PromptState::cancelled : PromptState::withdrawn); }
+
+  void receive(const json& message, bool active) {
+    const auto& id = field(message, "id");
+    const auto& params = field(message, "params");
+    Pending pending;
+    pending.id = id;
+    pending.call = field(params, "toolCall");
+    pending.tool = string_field(pending.call, "name");
+    pending.call_id = string_field(pending.call, "toolCallId");
+    pending.deadline = Clock::now() + kApprovalTimeout;
+    const auto& options = field(params, "options");
+    if (options.is_array())
+      for (const auto& option : options) {
+        if (field(option, "kind") == "allow_once") pending.allow = string_field(option, "optionId");
+        if (field(option, "kind") == "reject_once") pending.reject = string_field(option, "optionId");
+      }
+    if (!approval_id(id) || seen_.size() >= 1024 || !seen_.insert(id.dump()).second)
+      return refuse(pending, "invalid, repeated or excessive request");
+    if (!active || stop_.stop_requested()) {
+      answer(pending, {});
+      return;
+    }
+    if (timed_out_) {
+      answer(pending, pending.reject);
+      refusals_.emplace_back(kEarlierTimedOut);
+      emit_(event_with_text(TurnEventKind::notice, kEarlierTimedOut));
+      return;
+    }
+    auto check = verify(pending);
+    if (pending.allow.empty()) check = {PermissionVerdict::deny, "it cannot be approved once", {}};
+    if (check.verdict == PermissionVerdict::deny) return refuse(pending, check.reason);
+    if (check.verdict == PermissionVerdict::allow) {
+      accept(pending, Clock::time_point::max());
+      return;
+    }
+    pending.handle = approval_handle();
+    pending.kind = check.operation.kind;
+    UserPrompt prompt;
+    prompt.kind = check.operation.kind;
+    prompt.text = std::move(check.operation.text);
+    prompt.cwd = std::move(check.operation.cwd);
+    prompt.deadline_ms = wall_ms() +
+        std::chrono::duration_cast<std::chrono::milliseconds>(kApprovalTimeout).count();
+    mailbox_.open(pending.handle, pending.deadline);
+    auto event = event_with_text(TurnEventKind::approval_opened, {}, pending.handle);
+    event.prompt = std::move(prompt);
+    pending_.push_back(std::move(pending));
+    emit_(std::move(event));
+  }
+
+  void process() {
+    for (auto it = pending_.begin(); it != pending_.end();) {
+      const auto decision = mailbox_.take(it->handle);
+      if (!decision && Clock::now() < it->deadline) {
+        ++it;
+        continue;
+      }
+      auto state = PromptState::denied;
+      if (!decision) state = PromptState::timed_out;
+      else if (*decision == ApprovalDecision::approve_once &&
+               verify(*it).verdict != PermissionVerdict::deny) {
+        if (accept(*it, it->deadline)) state = PromptState::approved;
+        else state = stop_.stop_requested() ? PromptState::cancelled : PromptState::timed_out;
+      }
+      if (state == PromptState::timed_out) timed_out_ = true;
+      if (state != PromptState::approved) {
+        answer(*it, state == PromptState::cancelled ? std::string{} : it->reject);
+        refusals_.push_back(state == PromptState::timed_out ? "Nobody answered the request"
+                                                            : "The user refused the request");
+      }
+      it = finish(it, state);
+    }
+  }
+
+  void close(PromptState state) {
+    while (!pending_.empty()) {
+      answer(pending_.front(), {});
+      finish(pending_.begin(), state);
+    }
+  }
+
+  bool approved(std::string_view call) const { return approved_.contains(call); }
+  bool refused() const { return !refusals_.empty(); }
+  std::vector<std::string> take_refusals() { return std::exchange(refusals_, {}); }
+
+ private:
+  struct Pending {
+    json id, call;
+    std::string tool, call_id, allow, reject, handle;
+    PromptKind kind = PromptKind::command;
+    Clock::time_point deadline;
+  };
+
+  PermissionCheck verify(const Pending& pending) const {
+    const auto& input = field(pending.call, "rawInput");
+    auto check = antigravity_permission(config_, turn_, pending.tool, pending.call, input, secrets_);
+    // The model reads the manuals of its own tools, which come with agy.
+    if (check.verdict == PermissionVerdict::ask && pending.tool == "read_file" &&
+        std::ranges::all_of(antigravity_paths(pending.call, input), [&](const std::string& path) {
+          std::error_code error;
+          const auto resolved = fs::weakly_canonical(path_from_utf8(path), error);
+          if (error) return false;
+          const auto root = fs::weakly_canonical(skills_, error);
+          return !error && within(root, resolved);
+        })) return {PermissionVerdict::allow, {}, {}};
+    return check;
+  }
+
+  // An empty option cancels the request.
+  bool answer(const Pending& pending, const std::string& option) {
+    json outcome{{"outcome", option.empty() ? "cancelled" : "selected"}};
+    if (!option.empty()) outcome["optionId"] = option;
+    return rpc_.send({{"jsonrpc", "2.0"}, {"id", pending.id}, {"result", {{"outcome", outcome}}}});
+  }
+
+  bool accept(const Pending& pending, Clock::time_point deadline) {
+    const auto sent = mailbox_.send_accept([&] { return answer(pending, pending.allow); },
+                                           deadline, stop_);
+    if (sent.value_or(false)) approved_.insert(pending.call_id);
+    return sent.value_or(false);
+  }
+
+  void refuse(const Pending& pending, std::string_view reason) {
+    answer(pending, pending.reject);
+    const auto label = pending.tool == "read_file" || pending.tool == "write_file" ||
+                       pending.tool == "edit_file" || pending.tool == "run_command"
+                           ? pending.tool : std::string("tool request");
+    auto text = "Refused without asking: " + label + ": " + std::string(reason);
+    refusals_.push_back(label + ": " + std::string(reason));
+    if (noted_.insert(text).second) emit_(event_with_text(TurnEventKind::notice, text));
+  }
+
+  std::list<Pending>::iterator finish(std::list<Pending>::iterator it, PromptState state) {
+    mailbox_.take(it->handle, true);
+    auto event = event_with_text(TurnEventKind::approval_closed, {}, it->handle);
+    event.prompt.emplace();
+    event.prompt->kind = it->kind;
+    event.prompt->state = state;
+    emit_(std::move(event));
+    return pending_.erase(it);
+  }
+
+  RpcProcess& rpc_;
+  ApprovalMailbox& mailbox_;
+  const Config& config_;
+  const TurnRequest& turn_;
+  const fs::path skills_;
+  const std::vector<std::string>& secrets_;
+  const Emit& emit_;
+  std::stop_token stop_;
+  std::list<Pending> pending_;
+  std::set<std::string> seen_, noted_;
+  std::set<std::string, std::less<>> approved_;
+  std::vector<std::string> refusals_;
+  bool timed_out_ = false;
+};
+
+class AcpTurn {
+ public:
+  using Emit = std::function<void(TurnEvent)>;
+  AcpTurn(const Config& config, const TurnRequest& request, const ProviderConfig& provider,
+          ApprovalMailbox& mailbox, const std::vector<std::string>& secrets,
+          const std::vector<std::string>& stream_secrets,
+          std::function<void(std::string_view, std::string_view)> report_model, Emit emit,
+          std::stop_token stop)
+      : config_(config), request_(request), provider_(provider), mailbox_(mailbox),
+        secrets_(secrets), stream_secrets_(stream_secrets), report_model_(std::move(report_model)),
+        emit_(std::move(emit)), stop_(stop) {}
+
+  // `folder` is private to Nexus: it holds the rules and agy's own copy of the sessions.
+  TurnEvent run(ProcessSpec process, const fs::path& folder, std::uint64_t id) {
+    const bool write = request_.access == Access::write;
+    const std::string rules = write ? "write" : "read";
+    const auto home = folder / "antigravity-cli";
+    if (!write_antigravity_settings(home / rules / "settings.json", id, antigravity_settings(write)))
+      return finished(TurnOutcome::unavailable, "Could not write the Gemini permission rules");
+    auto prompt = std::move(process.stdin_text);
+    process.stdin_text.clear();
+    prompt += instructions();
+    process.args.insert(process.args.end(),
+                        {"--gemini-dir", path_to_utf8(folder), "--cli_dir_name", rules});
+    process.waiting = [this] { return mailbox_.waiting(); };
+    RpcProcess rpc(process);
+    AcpApprovals approvals(rpc, mailbox_, config_, request_, home / "builtin", secrets_, emit_, stop_);
+    rpc_ = &rpc;
+    approvals_ = &approvals;
+    auto end = converse(std::move(prompt));
+    approvals.close(stop_.stop_requested() ? PromptState::cancelled : PromptState::withdrawn);
+    const bool exited = rpc.exit().has_value();
+    if (!exited) rpc.close(stop_.stop_requested() || violation_ ? 0ms : 2000ms);
+    if (stop_.stop_requested()) return finished(TurnOutcome::cancelled, "Cancelled");
+    return end;
+  }
+
+ private:
+  static constexpr int kFollowUps = 5;
+
+  std::string instructions() const {
+    std::string text;
+    const bool write = request_.access == Access::write;
+    if (request_.session.empty()) text += workspace_listing(request_.workspace);
+    if (!write)
+      text += "\n\nThis turn is read-only. Commands and changes to files are refused. Read files "
+              "with read_file.";
+    else if (!config_.allow_shell)
+      text += "\n\nEach shell command waits for the user's approval. Run only the commands you need, "
+              "do not use commands to list, read or change files, and say which checks you could "
+              "not run.";
+    if (!trim(request_.schema).empty())
+      text += "\n\nYour final message must be one JSON value that matches this JSON Schema, without "
+              "any other text and without a code fence:\n" + request_.schema;
+    return redact_sorted(std::move(text), secrets_);
+  }
+
+  TurnEvent converse(std::string prompt) {
+    auto reply = call("initialize", {{"protocolVersion", 1}, {"clientCapabilities", json::object()},
+                                     {"clientInfo", {{"name", "nexus"}, {"title", "The Nexus"},
+                                                     {"version", "1"}}}});
+    if (!reply) return broken();
+    if (const auto& error = field(*reply, "error"); error.is_object()) return antigravity_failure(error);
+
+    const bool resume = !request_.session.empty();
+    json params{{"cwd", path_to_utf8(request_.workspace)}, {"mcpServers", json::array()}};
+    if (resume) params["sessionId"] = request_.session;
+    reply = call(resume ? "session/resume" : "session/new", params);
+    if (!reply) return broken();
+    if (const auto& error = field(*reply, "error"); error.is_object()) {
+      auto end = antigravity_failure(error);
+      end.session_lost = resume && missing_antigravity_session(error);
+      return end;
+    }
+    const auto& result = field(*reply, "result");
+    session_ = resume ? request_.session : std::string(string_field(result, "sessionId"));
+    if (session_.empty()) return finished(TurnOutcome::failed, "Gemini did not start a session");
+    options_ = field(result, "configOptions");
+
+    // In this mode agy asks about everything the rules name.
+    for (const auto& [option, value, name] :
+         {std::tuple<const char*, std::string, const char*>{"model", provider_.model, "model"},
+          {"mode", "default", "permission mode"}, {"thought_level", provider_.effort, "effort"}}) {
+      if (value.empty()) continue;
+      if (auto problem = choose(option, value, name)) return std::move(*problem);
+    }
+    report_options();
+    emit_(event_with_text(TurnEventKind::session, {}, session_));
+
+    for (int follow_ups = 0;; ++follow_ups) {
+      prompting_ = true;
+      reply = call("session/prompt", {{"sessionId", session_}, {"prompt", text_input(prompt)}}, true);
+      prompting_ = false;
+      if (violation_)
+        return finished(TurnOutcome::failed,
+                        "Stopped: Gemini used " + *violation_ + " without permission from Nexus");
+      if (!reply) return broken();
+      flush();
+      if (const auto& error = field(*reply, "error"); error.is_object()) return antigravity_failure(error);
+      const auto& done = field(*reply, "result");
+      count(field(done, "usage"));
+      done_ = tokens_;
+      const auto reason = string_field(done, "stopReason");
+      if (reason != "end_turn")
+        return finished(TurnOutcome::failed, "Gemini stopped early: " +
+                        std::string(reason.empty() ? "no reason given" : reason));
+      if (last_text_) break;
+      if (follow_ups == kFollowUps)
+        return finished(TurnOutcome::failed, "Gemini completed without a final answer");
+      // A refusal ends agy's turn at once. Claude and Codex would go on with the rest.
+      prompt.clear();
+      for (const auto& refusal : approvals_->take_refusals()) prompt += "Refused: " + refusal + "\n";
+      prompt += prompt.empty() ? "Finish the task and give the final message in the required form."
+                               : "This is final: do not try it again or work around it. Continue without "
+                                 "it, then give the final message in the required form and say in it "
+                                 "what you could not do.";
+      prompt = redact_sorted(std::move(prompt), secrets_);
+    }
+
+    auto tokens = tokens_;
+    tokens.final = true;
+    emit_(token_event(tokens));
+    if (tokens.input_tokens && tokens.output_tokens) {
+      TurnEvent billed;
+      billed.kind = TurnEventKind::usage;
+      billed.usage.input_tokens = *tokens.input_tokens;
+      billed.usage.output_tokens = *tokens.output_tokens;
+      emit_(std::move(billed));
+    }
+    return answer(*last_text_);
+  }
+
+  bool notify(std::string_view method, json params) {
+    return rpc_->send({{"jsonrpc", "2.0"}, {"method", method}, {"params", std::move(params)}});
+  }
+
+  // Sends one request and handles everything else until its reply. No value: the
+  // process ended, the turn was cancelled, or a setup request took too long.
+  std::optional<json> call(std::string_view method, json params, bool prompt = false) {
+    if (stop_.stop_requested()) return {};
+    const int id = next_id_++;
+    if (!rpc_->send({{"jsonrpc", "2.0"}, {"id", id}, {"method", method}, {"params", std::move(params)}}))
+      return {};
+    const auto until = prompt ? Clock::time_point::max() : Clock::now() + 60s;
+    auto cancel_until = Clock::time_point::max();
+    bool cancelling = false;
+    for (;;) {
+      if ((stop_.stop_requested() || violation_) && !cancelling) {
+        if (!prompt) return {};
+        cancelling = true;
+        cancel_until = Clock::now() + 1s;
+        approvals_->close(PromptState::cancelled);
+        notify("session/cancel", {{"sessionId", session_}});
+      }
+      if (rpc_->exit() || Clock::now() >= std::min(until, cancel_until)) return {};
+      if (!cancelling) approvals_->process();
+      auto message = rpc_->next(Clock::now() + 20ms, cancelling ? std::stop_token{} : stop_);
+      if (!message) continue;
+      if (message->contains("method")) {
+        const auto name = string_field(*message, "method");
+        if (name == "session/request_permission" && message->contains("id")) {
+          flush();
+          approvals_->receive(*message, prompting_ && !cancelling);
+          if (approvals_->refused()) last_text_.reset();
+        } else if (message->contains("id")) {
+          rpc_->send({{"jsonrpc", "2.0"}, {"id", field(*message, "id")},
+                      {"error", {{"code", -32601}, {"message", "Unsupported request"}}}});
+        } else if (name == "session/update" && !cancelling) {
+          const auto& data = field(*message, "params");
+          if (string_field(data, "sessionId") == session_) update(field(data, "update"));
+        }
+      } else if (field(*message, "id") == id) {
+        return message;
+      }
+    }
+  }
+
+  TurnEvent broken() {
+    if (stop_.stop_requested()) return finished(TurnOutcome::cancelled, "Cancelled");
+    // A refused write can come just before the end of the process is known.
+    const auto until = Clock::now() + 500ms;
+    while (!rpc_->exit() && Clock::now() < until) rpc_->next(until, stop_);
+    const auto exit = rpc_->exit();
+    if (!exit) return finished(TurnOutcome::failed, "The Antigravity CLI did not answer in time");
+    if (exit->reason == ProcessExit::Reason::idle_timeout)
+      return finished(TurnOutcome::timed_out,
+                      "No output for " + std::to_string(config_.limits.idle_minutes) + " minutes");
+    if (exit->reason == ProcessExit::Reason::total_timeout)
+      return finished(TurnOutcome::timed_out,
+                      "Stopped after " + std::to_string(config_.limits.turn_minutes) + " minutes");
+    if (exit->reason == ProcessExit::Reason::exited && exit->code == 0)
+      return finished(TurnOutcome::failed, "The Antigravity CLI disconnected");
+    auto copy = *exit;
+    copy.stderr_tail = redact_stderr(std::move(copy.stderr_tail), stream_secrets_);
+    return Parser(CliKind::antigravity).finish(copy);
+  }
+
+  std::string_view current(std::string_view option) const {
+    if (options_.is_array())
+      for (const auto& entry : options_)
+        if (string_field(entry, "id") == option) return string_field(entry, "currentValue");
+    return {};
+  }
+
+  void report_options() { report_model_(current("model"), current("thought_level")); }
+
+  std::optional<TurnEvent> choose(std::string_view option, const std::string& value,
+                                  std::string_view name) {
+    if (current(option) == value) return {};
+    const auto reply = call("session/set_config_option",
+                            {{"sessionId", session_}, {"configId", option}, {"value", value}});
+    if (!reply) return broken();
+    const auto refused = "Gemini did not accept the " + std::string(name) + " \"" + value + "\"";
+    if (const auto& error = field(*reply, "error"); error.is_object()) {
+      auto end = antigravity_failure(error);
+      if (end.outcome == TurnOutcome::failed) end.text = refused + ": " + end.text;
+      return end;
+    }
+    options_ = field(field(*reply, "result"), "configOptions");
+    if (current(option) == value) return {};
+    return finished(TurnOutcome::failed, refused);
+  }
+
+  void update(const json& data) {
+    const auto type = string_field(data, "sessionUpdate");
+    if (type == "config_option_update") {
+      // Replies are authoritative during setup; an older update can arrive before them.
+      if (!prompting_ || !field(data, "configOptions").is_array()) return;
+      options_ = field(data, "configOptions");
+      report_options();
+    } else if (!prompting_) {
+      return;
+    } else if (type == "agent_message_chunk") {
+      chunk(string_field(data, "messageId"), string_field(field(data, "content"), "text"));
+    } else if (type == "tool_call" || type == "tool_call_update") {
+      tool(data);
+    } else if (type == "usage_update") {
+      count(field(field(field(data, "_meta"), "antigravity"), "turnUsage"));
+    }
+  }
+
+  void chunk(std::string_view id, std::string_view text) {
+    if (id != message_id_) flush();
+    if (message_.empty()) {
+      const auto start = text.find_first_not_of(" \t\r\n");
+      if (start == text.npos) return;
+      text.remove_prefix(start);
+      message_id_ = id;
+      ref_ = "m" + std::to_string(++messages_);
+    }
+    message_ += text;
+    const auto delta = safe_delta(held_, text, stream_secrets_);
+    if (!delta.empty()) emit_(event_with_text(TurnEventKind::text_delta, delta, ref_));
+  }
+
+  void flush() {
+    if (message_.empty()) return;
+    emit_(event_with_text(TurnEventKind::text, message_, ref_));
+    last_text_ = std::exchange(message_, {});
+    held_.clear();
+  }
+
+  void tool(const json& data) {
+    flush();
+    const auto id = string_field(data, "toolCallId");
+    if (id.empty()) return;
+    const auto name = string_field(data, "name"), status = string_field(data, "status"),
+               kind = string_field(data, "kind");
+    if (tools_.emplace(id).second) {
+      auto input = field(data, "rawInput");
+      redact_json_strings(input, stream_secrets_);
+      emit_(event_with_text(TurnEventKind::tool_started, tool_label(name, input), id));
+    }
+    if (status != "completed" && status != "failed") return;
+    const bool changes = name == "write_file" || name == "edit_file" || name == "run_command" ||
+                         name == "call_mcp_tool" || kind == "edit" || kind == "delete" || kind == "move";
+    if (status == "completed" && changes && !approvals_->approved(id))
+      violation_ = name.empty() ? "a tool" : std::string(name);
+    if (!done_tools_.emplace(id).second) return;
+    const auto& output = field(data, "rawOutput");
+    const auto& code = field(output, "exit_code");
+    auto event = event_with_text(TurnEventKind::tool_finished,
+        output.is_string() ? string_value(output) : string_field(output, "output"), id);
+    event.error = status == "failed" || (code.is_number() && code != 0);
+    emit_(std::move(event));
+  }
+
+  static std::string tool_label(std::string_view name, const json& input) {
+    if (name == "read_file") return label("Read", windows_path(string_field(input, "Path")));
+    if (name == "write_file") return label("Write", windows_path(string_field(input, "Path")));
+    if (name == "edit_file") return label("Edit", windows_path(string_field(input, "Path")));
+    if (name == "run_command") return label("Shell", string_field(input, "CommandLine"));
+    if (name == "search_web") return label("Search", string_field(input, "Query"));
+    std::string words(name.empty() ? std::string_view("tool") : name);
+    std::ranges::replace(words, '_', ' ');
+    if (words.front() >= 'a' && words.front() <= 'z') words.front() -= 'a' - 'A';
+    return label(words, {});
+  }
+
+  // The counts of agy start again with each prompt; `done_` holds the earlier ones.
+  void count(const json& usage) {
+    if (!usage.is_object()) return;
+    auto input = counter(usage, "inputTokens");
+    for (const auto* key : {"cachedReadTokens", "cachedWriteTokens"})
+      if (usage.contains(key)) input = add_counts(input, counter(usage, key));
+    const TokenSnapshot next{add_counts(done_.input_tokens, input),
+                             add_counts(done_.output_tokens, counter(usage, "outputTokens"))};
+    if (same_counts(next, tokens_)) return;
+    tokens_ = next;
+    emit_(token_event(tokens_));
+  }
+
+  const Config& config_;
+  const TurnRequest& request_;
+  const ProviderConfig& provider_;
+  ApprovalMailbox& mailbox_;
+  const std::vector<std::string>& secrets_;
+  const std::vector<std::string>& stream_secrets_;
+  std::function<void(std::string_view, std::string_view)> report_model_;
+  Emit emit_;
+  std::stop_token stop_;
+
+  RpcProcess* rpc_ = nullptr;
+  AcpApprovals* approvals_ = nullptr;
+  int next_id_ = 1, messages_ = 0;
+  bool prompting_ = false;
+  std::string session_, message_id_, message_, held_, ref_;
+  json options_;
+  std::optional<std::string> last_text_, violation_;
+  std::set<std::string, std::less<>> tools_, done_tools_;
+  TokenSnapshot tokens_, done_{0, 0};
+};
+
+AccountReply read_antigravity_account(ProcessSpec process, std::stop_token stop) {
+  constexpr std::size_t limit = 256 * 1024;
+  process.args = {"usage", "--json"};
+  process.total_timeout = 30s;
+  process.idle_timeout = 30s;
+  std::string output;
+  const auto exit = run_process(process, stop, [&](std::string_view line) {
+    if (output.size() + line.size() < limit) (output += line) += '\n';
+  });
+  if (exit.reason == ProcessExit::Reason::start_failed) return {{}, false, "Could not start Antigravity"};
+  if (exit.reason != ProcessExit::Reason::exited)
+    return {{}, false, "Antigravity did not answer in time"};
+  if (trim(output).empty()) return {{}, false, "Antigravity closed before reporting usage"};
+  return parse_antigravity_account(output, wall_ms());
 }
 
 }  // namespace
@@ -2367,17 +3087,21 @@ AccountTelemetry CliTurnRunner::Impl::probe(const ProviderConfig& provider, std:
     return result;
   };
   switch (account_meter(provider)) {
-    case AccountMeter::codex_limits: {
+    case AccountMeter::codex_limits:
+    case AccountMeter::antigravity_limits: {
+      const bool codex = provider.kind == CliKind::codex;
+      const std::string name = codex ? "Codex" : "Antigravity";
       const auto resolved = resolve_provider(provider, host);
-      if (!resolved.status.available) return failure("Codex is not available");
+      if (!resolved.status.available) return failure(name + " is not available");
       ProcessSpec process;
       process.exe = resolved.status.exe;
       process.cwd = data_dir(host);
       std::error_code error;
       fs::create_directories(process.cwd, error);
-      if (error) return failure("Could not start Codex");
+      if (error) return failure("Could not start " + name);
       process.env = make_environment(config, &provider, host, resolved.key);
-      auto reply = read_codex_account(std::move(process), stop);
+      auto reply = codex ? read_codex_account(std::move(process), stop)
+                         : read_antigravity_account(std::move(process), stop);
       if (!reply.complete && reply.windows.empty()) return failure(std::move(reply.problem));
       attach_windows(result, std::move(reply.windows));
       result.full_snapshot = reply.complete;
@@ -2423,8 +3147,10 @@ void CliTurnRunner::Impl::probe_loop(const ProviderConfig& provider, AccountJob&
       result = probe(provider, stop);
     } catch (const std::exception&) {
       result.provider = provider.id;
-      result.problem = account_meter(provider) == AccountMeter::codex_limits
-                           ? "Codex could not read usage" : "DeepSeek could not be reached";
+      const auto meter = account_meter(provider);
+      result.problem = meter == AccountMeter::codex_limits ? "Codex could not read usage" :
+                       meter == AccountMeter::antigravity_limits ? "Antigravity could not read usage" :
+                                                                   "DeepSeek could not be reached";
       result.probe_failed = true;
     }
     result.read_ms = wall_ms();
@@ -2487,6 +3213,12 @@ TurnEvent CliTurnRunner::Impl::run(std::uint64_t id, const TurnRequest& request,
     attach_windows(value, std::move(windows));
     publish_account(std::move(value));
   };
+  if (provider->kind == CliKind::antigravity) {
+    process.args = cli_arguments(config, request, {});
+    AcpTurn acp(config, request, *provider, mailbox, secrets, stream_secrets, report_model, emit, stop);
+    return redact_event(acp.run(std::move(process), data_dir(host) / "providers" / provider->id, id),
+                        stream_secrets);
+  }
   if (provider->kind == CliKind::codex) {
     AppTurn app{report_model, steering, mailbox, approval_policy, stream_secrets, emit, observe,
                 [&](std::string_view thread) {
@@ -2706,8 +3438,7 @@ SteerOffer CliTurnRunner::steer(std::uint64_t turn, std::string_view id, std::st
 void CliTurnRunner::refresh_account(std::string_view provider) {
   const auto* config = provider_for(impl_->config, provider);
   if (!config) return;
-  const auto meter = account_meter(*config);
-  if (meter != AccountMeter::codex_limits && meter != AccountMeter::deepseek_balance) return;
+  if (!reads_usage(account_meter(*config))) return;
   auto& job = impl_->account_jobs[config->id];
   try {
     if (!job) {

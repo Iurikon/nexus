@@ -20,6 +20,7 @@ struct Brand {
 constexpr std::array brands{
     Brand{"claude", "Claude", ProviderMark::claude, 0xF08A5D},
     Brand{"codex", "Codex", ProviderMark::codex, 0xE8E8E8},
+    Brand{"gemini", "Gemini", ProviderMark::gemini, 0xB18CFF},
     Brand{"deepseek", "DeepSeek", ProviderMark::deepseek, 0x4D7CFE},
 };
 constexpr std::array<std::uint32_t, 3> other_colours{0x7BD88F, 0xFF9EC4, 0xB0B8C8};
@@ -83,6 +84,7 @@ std::string_view provider_mark_glyph(ProviderMark mark) {
     case ProviderMark::claude: return "\xEE\x80\x81";
     case ProviderMark::codex: return "\xEE\x80\x82";
     case ProviderMark::deepseek: return "\xEE\x80\x83";
+    case ProviderMark::gemini: return "\xEE\x80\x84";
     case ProviderMark::other:
     case ProviderMark::unassigned: return {};
   }
@@ -185,10 +187,12 @@ AccountView account_view(const ProviderConfig& provider, bool available, const A
   } else {
     view.heading = "Account usage";
     if (account && (account->short_window || account->weekly_window)) {
-      view.meters.push_back(meter_view(account->short_window, "Short-window", now_ms, account->probe_failed));
+      // Google AI plans may have a weekly limit only.
+      if (account->short_window || meter != AccountMeter::antigravity_limits)
+        view.meters.push_back(meter_view(account->short_window, "Short-window", now_ms, account->probe_failed));
       view.meters.push_back(meter_view(account->weekly_window, "Weekly", now_ms, account->probe_failed));
     } else if (!account || account->problem.empty()) {
-      view.messages.emplace_back(meter == AccountMeter::codex_limits ? "Reading usage..."
+      view.messages.emplace_back(reads_usage(meter) ? "Reading usage..."
           : available ? "Updates when Claude reports usage" : "Unavailable");
     }
   }

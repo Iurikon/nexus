@@ -4,7 +4,7 @@ Not part of the build: run it by hand when a logo or its pinned version changes.
 
 The shapes come from Simple Icons (CC0 1.0). Download the files named in MARKS
 from https://cdn.jsdelivr.net/npm/ into one new, empty folder as claude.svg,
-openai.svg and deepseek.svg. Then, with fonttools 4.69.1 in a temporary virtual
+openai.svg, googlegemini.svg and deepseek.svg. Then, with fonttools 4.69.1 in a temporary virtual
 environment:
 
     python -I src/app/make_provider_marks.py <folder with the SVG files>
@@ -56,6 +56,9 @@ MARKS = (
     Mark("deepseek", "DeepSeek", 0xE003, "simple-icons@16.41.0", "icons/deepseek.svg",
          "https://www.deepseek.com",
          "7a55a0a7391d116eba7d32807d6838478f9209f6034612941e74fbb14934e2ef"),
+    Mark("gemini", "Google Gemini", 0xE004, "simple-icons@16.41.0", "icons/googlegemini.svg",
+         "https://gemini.google.com",
+         "a6228d8846040401e941a39ed17459785e8324dbb7b870ce84233c9b3e9863a0"),
 )
 
 
@@ -153,7 +156,7 @@ def header_text(font: bytes, included: dict[Mark, bytes]) -> str:
 def main() -> int:
     parser = argparse.ArgumentParser(description="Build the font with the provider logos.")
     parser.add_argument("svg_folder", type=Path,
-                        help="folder with claude.svg, openai.svg and deepseek.svg")
+                        help="folder with claude.svg, openai.svg, googlegemini.svg and deepseek.svg")
     parser.add_argument("--output", type=Path,
                         default=Path(__file__).resolve().with_name("provider_marks_font.h"),
                         help="header to write (default: next to this script)")

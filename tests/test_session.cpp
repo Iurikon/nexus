@@ -266,7 +266,7 @@ TEST_CASE("S1, S2, S3: the session gives and saves the settings") {
     Session session(machine.options());
     CHECK(session.config_error() == "Settings could not be read: not valid JSON");
     CHECK(session.config().lead == "claude");
-    CHECK(session.config().providers.size() == 3);
+    CHECK(session.config().providers.size() == 4);
     std::string error;
     CHECK(session.save_config(session.config(), error));
     CHECK(read(machine.data() / "config.json.bad") == "{ this is not JSON");
@@ -291,12 +291,12 @@ TEST_CASE("S1, S2, S3: the session gives and saves the settings") {
   SUBCASE("a key in place of a variable name is refused and the settings stay") {
     Session session(machine.options());
     Config config = session.config();
-    REQUIRE(config.providers.size() == 3);
-    config.providers[2].api_key_env = "sk-abc-123";
+    REQUIRE(config.providers.size() == 4);
+    config.providers[3].api_key_env = "sk-abc-123";
     std::string error;
     CHECK_FALSE(session.save_config(config, error));
     CHECK(error == "DeepSeek: enter the name of an environment variable, not a key");
-    CHECK(session.config().providers[2].api_key_env == "DEEPSEEK_API_KEY");
+    CHECK(session.config().providers[3].api_key_env == "DEEPSEEK_API_KEY");
     for (const fs::path& path : files_below(machine.root)) CHECK_FALSE(has(read(path), "sk-abc"));
   }
 }
@@ -741,7 +741,7 @@ TEST_CASE("S7: the demo keeps its marks and touches nothing") {
     Session session(options);
     CHECK(session.history().empty());
     CHECK_FALSE(session.can_continue());
-    REQUIRE(session.providers().size() == 3);
+    REQUIRE(session.providers().size() == 4);
     for (const ProviderStatus& provider : session.providers()) CHECK(provider.available);
 
     // Plays one run in steps of 100 ms and checks the marks of section 4.

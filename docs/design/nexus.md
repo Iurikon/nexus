@@ -44,7 +44,7 @@ nexus_core (src/core)                    no raylib, no ImGui
       |
    Engine                                one thread, no clock or process of its own
       |  TurnRunner  <-- seam
-      +-- CliTurnRunner                  Claude, Codex, DeepSeek
+      +-- CliTurnRunner                  Claude, Codex, Gemini, DeepSeek
       |      +-- run_process             one child process in a job object
       +-- ScriptedRunner                 demo mode and tests
 ```
@@ -675,11 +675,12 @@ Default providers, in order:
 |---|---|---|---|---|---|
 | `claude` | Claude | claude | | | |
 | `codex` | Codex | codex | | | |
+| `gemini` | Gemini | antigravity | `gemini-helium`, effort `medium` | | |
 | `deepseek` | DeepSeek | claude | `deepseek-flash` | `DEEPSEEK_API_KEY` | `https://api.deepseek.com/anthropic` |
 
 `<data_dir>/config.json`, UTF-8: `{"schema":1,"lead","last_workspace","allow_shell",
-"limits":{...},"providers":[{...}]}`, keys as the fields, `kind` `"claude"` or
-`"codex"`. Missing keys take defaults; numbers out of range are clamped
+"limits":{...},"providers":[{...}]}`, keys as the fields, `kind` `"claude"`,
+`"codex"` or `"antigravity"`. Missing keys take defaults; numbers out of range are clamped
 (any JSON number: a fraction is cut off, `1e10` is too big); an entry
 without `id`, or with an `id` seen before, is ignored. In a provider entry, missing
 keys take the values of the table above if the `id` is in it, else those of the
@@ -1300,8 +1301,8 @@ Docked panels around the floor, which has the most room:
 | Settings | lead, limits, shell access, per provider: enabled, path, model, effort, key variable name; where the key was found, never the key |
 | History | saved runs; opening one shows it on the floor |
 
-- The shell switch says: `Claude and DeepSeek agents may run any command in the
-  workspace without asking.`
+- The shell switch says: `Claude, Gemini and DeepSeek agents may run commands without
+  asking. Off: every command asks.`
 - The folder chooser says: `Agents read and change files here. Choose only folders you
   trust.`
 - Closing the window during a run asks first.
@@ -1327,7 +1328,7 @@ Docked panels around the floor, which has the most room:
 
 Thin gold lines and cut corners, not heavy frames. No names, logos, fonts or texts
 from existing games. Provider colours avoid cyan, gold and violet: claude `#F08A5D`,
-codex `#E8E8E8`, deepseek `#4D7CFE`; others take `#7BD88F`, `#FF9EC4`, `#B0B8C8` in
+codex `#E8E8E8`, gemini `#B18CFF`, deepseek `#4D7CFE`; others take `#7BD88F`, `#FF9EC4`, `#B0B8C8` in
 turn. Always with the label, never colour alone.
 
 Text uses `C:/Windows/Fonts/segoeui.ttf`, and `consola.ttf` for transcripts, read at
@@ -1520,7 +1521,7 @@ real registry or use the network.
 | # | Situation | Expected |
 |---|---|---|
 | S1 | no file; broken file; save and load | defaults; defaults and an error, `config.json.bad` after saving; equal |
-| S1a | providers `[{"id":"deepseek"}]`; no `providers` key; `[]`; `[{"id":"other"}]` | one entry, equal to the DeepSeek row; all three; none; one with struct defaults, which is unavailable |
+| S1a | providers `[{"id":"deepseek"}]`; no `providers` key; `[]`; `[{"id":"other"}]` | one entry, equal to the DeepSeek row; all four; none; one with struct defaults, which is unavailable |
 | S1b | file `{"schema":1,"providers":[{"id":"codex","enabled":"no"}],"allow_shell":"yes"}`; `[]`; `{"schema":2}`; `{"x": "sk-abc-123` cut off | Codex disabled, shell off, no error; not valid JSON; unsupported schema; not valid JSON, and the error does not contain `sk-abc` |
 | S1c | `config.json` is a folder; a locked file, unlocked before `submit` | defaults and the error, no `.bad`, saving fails; the file is unchanged after `submit` |
 | S1d | settings locked while loading, then unlocked; `Session::save_config` | saved; `config.json.bad` equals the old file |
@@ -1599,8 +1600,8 @@ user's Codex settings as usual).
 
 Work goes on with the recommendation.
 
-1. **May Claude and DeepSeek agents run commands without asking?** Codex runs them in
-   a sandbox; the Claude CLI has none on Windows. Without it they cannot run builds or
+1. **May Claude, Gemini and DeepSeek agents run commands without asking?** Codex runs
+   them in a sandbox; the Claude and Antigravity CLIs run them without one here. Without it they cannot run builds or
    tests. Recommended: off by default, one switch in the settings.
 2. **Which DeepSeek model?** Recommended: `deepseek-flash`, the only one tried.
    `deepseek-v4-pro` costs more and can be entered in the settings.

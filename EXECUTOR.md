@@ -1,7 +1,7 @@
 # Executor profile: The Nexus
 
 A native desktop command centre: one prompt, delegated to subagents of several
-providers (Claude, Codex, DeepSeek), shown as a Protoss-flavoured open-plan
+providers (Claude, Codex, Gemini, DeepSeek), shown as a Protoss-flavoured open-plan
 office. No Electron, no web view, no browser stack.
 
 Design document: `docs/design/nexus.md`. Art document: `docs/design/art.md`.

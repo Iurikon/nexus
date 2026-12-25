@@ -124,16 +124,19 @@ Labels stay as they are: `5-hour limit` (`five_hour`), `Weekly limit` (`seven_da
 ### `src/core/nexus/cli_runner.h` (changed)
 
 ```cpp
-enum class AccountMeter { none, claude_limits, codex_limits, deepseek_balance };
+enum class AccountMeter { none, claude_limits, codex_limits, antigravity_limits, deepseek_balance };
 AccountMeter account_meter(const ProviderConfig&);
+bool reads_usage(AccountMeter);   // can be asked for at any time, without a turn
 
-struct CodexAccountReply {
+struct AccountReply {
   std::vector<UsageWindow> windows;
   bool complete = false;    // it speaks for the whole account: a missing window is really absent
   std::string problem;
 };
 // The reply to account/rateLimits/read, result or error. Never throws.
-CodexAccountReply parse_codex_account(std::string_view line, std::int64_t now_ms);
+AccountReply parse_codex_account(std::string_view line, std::int64_t now_ms);
+// The output of `agy usage --json`. Never throws.
+AccountReply parse_antigravity_account(std::string_view output, std::int64_t now_ms);
 ```
 
 `account_meter`, first match wins:
@@ -142,6 +145,7 @@ CodexAccountReply parse_codex_account(std::string_view line, std::int64_t now_ms
 |---|---|
 | `enabled == false` | `none` |
 | kind codex, `base_url` and `api_key_env` empty, any id | `codex_limits` |
+| kind antigravity, `base_url` and `api_key_env` empty, any id | `antigravity_limits` |
 | kind claude, id `claude`, `base_url` and `api_key_env` empty | `claude_limits` |
 | id `deepseek`, `official_deepseek_origin(base_url)` | `deepseek_balance` |
 | anything else | `none` |
@@ -170,8 +174,8 @@ bool save_account_usage(const HostEnv&, const Config&,
 
 - Unknown values are left out, not written as null. Nothing else is written: no
   label, note, problem, balance, account id, path, key or raw reply.
-- Saved and loaded only for `claude_limits` and `codex_limits`. Claude accepts
-  only `five_hour` and `seven_day`; Codex only `<n>m`. Others are skipped.
+- Saved and loaded only for `claude_limits`, `codex_limits` and `antigravity_limits`. Claude
+  accepts only `five_hour` and `seven_day`; Codex and Gemini only `<n>m`. Others are skipped.
 - Loading takes the label from the id and sets every window `stale`.
 - A window is skipped if `observed_ms` is missing, not positive, after `now_ms`
   or more than 604'800'000 ms before it. A bad percentage (not finite, below 0,
@@ -200,6 +204,9 @@ Provider text is never copied into it.
 | Process did not start | `Could not start Codex` | stale |
 | Deadline passed, or the process ended by timeout | `Codex did not answer in time` | stale |
 | Process ended before answering | `Codex closed before reporting usage` | stale |
+| Gemini: the output has the weekly or 5-hour window | empty | replaces all |
+| Gemini: nobody is signed in to the CLI | `Sign in to Gemini to see usage: run agy in a terminal` | clears |
+| Gemini failures | as for Codex, with `Antigravity` for `Codex` | stale |
 | DeepSeek key missing | `No API key for the balance` | clears |
 | DeepSeek 401 or 403 | `DeepSeek rejected the API key` | stale |
 | DeepSeek status 0 | `DeepSeek could not be reached` | stale |
@@ -263,6 +270,7 @@ during a run do not change what the run shows.
 | Codex App Server, once the turn is confirmed | `result.model` of `thread/start` or `thread/resume`, if no model is set or it equals the set one. Reported | `result.reasoningEffort`, only if no effort is set. Reported |
 | Codex App Server, during the turn | `model/rerouted` with this `threadId` and `turnId`: `toModel`. `thread/settings/updated` with this `threadId`: `threadSettings.model`, unless this turn was rerouted. Reported | `thread/settings/updated`: `threadSettings.effort`. Reported |
 | Codex exec | nothing more | nothing more |
+| Gemini | the current `model` option of the ACP session, at its start and when it changes. Reported | the current `thought_level` option, likewise. Reported |
 
 **Precedence**, for each of the two fields on its own: a reported value beats a
 setting; among reported values the latest event wins; an empty value never replaces
@@ -363,8 +371,9 @@ Owns `src/core/**`. Tests go to `tests/test_provider_live.cpp`,
 
    What is shown must not depend on which runner is polled first. A loss found by
    `Session` can: at worst it costs one more free read.
-5. **Refresh.** `refresh_account` serves `codex_limits` and `deepseek_balance`.
-   `poll_account` also requests a read for a `codex_limits` provider if
+5. **Refresh.** `refresh_account` serves `codex_limits`, `antigravity_limits`
+   and `deepseek_balance`.
+   `poll_account` also requests a read for a `codex_limits` or `antigravity_limits` provider if
    `probe_failed` is shown, one of its windows is `usage_stale`, or
    `reset_lost > answered` for either slot, and at least 300'000 ms have passed since the
    last request of any kind for that provider, by `options.now_ms`. So a loss is answered
@@ -469,11 +478,11 @@ In `agent_windows.h`, so that it can be tested without a window:
 std::string_view provider_mark_glyph(ProviderMark);
 ```
 
-**Method: a tiny embedded font.** Three glyphs in one TrueType font, held as a
+**Method: a tiny embedded font.** Four glyphs in one TrueType font, held as a
 byte array in `src/app/provider_marks_font.h`:
 
 - `inline constexpr unsigned char provider_marks_ttf[]`, codepoints U+E001
-  `claude`, U+E002 `codex`, U+E003 `deepseek`.
+  `claude`, U+E002 `codex`, U+E003 `deepseek`, U+E004 `gemini`.
 - ImGui rasterises it at the exact pixel size, so marks stay sharp at every DPI
   and the holes of the OpenAI mark come from its outline. The font atlas owns the
   texture, so there is no texture lifetime to manage.
@@ -485,7 +494,7 @@ byte array in `src/app/provider_marks_font.h`:
   text font: Font Awesome uses the same private range.
 - Add the header to the `nexus` target. Packaging does not change.
 
-A trial build of this font was 2264 bytes with 1, 8 and 4 contours.
+A trial build with the first three glyphs was 2264 bytes with 1, 8 and 4 contours.
 
 **Shapes.** Take them from Simple Icons (CC0 1.0), which records the vendor's
 own source. Pin the version and check the SHA-256 of the SVG file:
@@ -495,6 +504,7 @@ own source. Pin the version and check the SHA-256 of the SVG file:
 | Claude | `simple-icons@16.41.0/icons/claude.svg` | https://claude.ai | `2d6fda79eb18ddccca35b799eeb3cece0dfabc22520ce3b10abd25668df9fa93` |
 | OpenAI | `simple-icons@15.22.0/icons/openai.svg` | https://openai.com/brand | `2b4a04ddc2395b20d168694d3850ce2050a702c4a0cdeb4d8b31b9a970481a8c` |
 | DeepSeek | `simple-icons@16.41.0/icons/deepseek.svg` | https://www.deepseek.com | `7a55a0a7391d116eba7d32807d6838478f9209f6034612941e74fbb14934e2ef` |
+| Gemini | `simple-icons@16.41.0/icons/googlegemini.svg` | https://gemini.google.com | `a6228d8846040401e941a39ed17459785e8324dbb7b870ce84233c9b3e9863a0` |
 
 Base address: `https://cdn.jsdelivr.net/npm/`. OpenAI needs the older version:
 16.x no longer has it, and the pinned 16.41.0 address returns an error page.
@@ -774,8 +784,8 @@ The settings panel does not change.
   exactly the note, then the problem. No account → messages exactly `Unavailable`.
 - **A8** Disabled → everything empty. `claude` with an API key → no heading, no
   meters, the "not available for this provider" message.
-- **A9** `provider_mark_glyph`: `\xEE\x80\x81`, `\xEE\x80\x82`, `\xEE\x80\x83` for
-  claude, codex, deepseek; empty for `other` and `unassigned`. `provider_marks_ttf`
+- **A9** `provider_mark_glyph`: `\xEE\x80\x81`, `\xEE\x80\x82`, `\xEE\x80\x83`,
+  `\xEE\x80\x84` for claude, codex, deepseek, gemini; empty for `other` and `unassigned`. `provider_marks_ttf`
   begins with `00 01 00 00`.
 
 - **A10** `model_text`: A reported, `high` not reported → `A`, `high (configured)`.

@@ -10,7 +10,7 @@
 
 namespace nexus::app {
 
-enum class ProviderMark { unassigned, claude, codex, deepseek, other };
+enum class ProviderMark { unassigned, claude, codex, gemini, deepseek, other };
 
 // UTF-8 of the glyph in the marks font; empty for other and unassigned.
 std::string_view provider_mark_glyph(ProviderMark);

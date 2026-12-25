@@ -183,6 +183,21 @@ TEST_CASE("S1 a later save replaces the file, also for a second Codex provider")
   CHECK(weekly_of(loaded, "codex-2")->used_percent.value_or(-1) == doctest::Approx(70.0));
 }
 
+TEST_CASE("S1 the Gemini limit is kept, with the ids of that provider only") {
+  Machine machine;
+  for (const auto& row : Config::defaults().providers)
+    if (row.id == "gemini") machine.config.providers.push_back(row);
+  AccountTelemetry gemini;
+  gemini.provider = "gemini";
+  gemini.short_window = window("five_hour", 30.0, std::nullopt);
+  gemini.weekly_window = window("10080m", 70.0, std::nullopt);
+  REQUIRE(save_account_usage(machine.host, machine.config, {gemini}));
+  const auto loaded = machine.load();
+  CHECK_FALSE(short_of(loaded, "gemini").has_value());
+  REQUIRE(weekly_of(loaded, "gemini").has_value());
+  CHECK(weekly_of(loaded, "gemini")->label == "Weekly limit");
+}
+
 TEST_CASE("S2 windows are kept for seven days and never come from the future") {
   Machine machine;
   REQUIRE(save_account_usage(machine.host, machine.config, {claude_example()}));

@@ -389,6 +389,8 @@ TEST_CASE("Known provider IDs keep their marks and canonical labels without a co
                  0xF08A5D, "Claude", "Provider: Claude");
   check_identity(provider_identity(config, "codex"), ProviderMark::codex,
                  0xE8E8E8, "Codex", "Provider: Codex", "codex-model");
+  check_identity(provider_identity(config, "gemini"), ProviderMark::gemini,
+                 0xB18CFF, "Gemini", "Provider: Gemini");
   check_identity(provider_identity(config, "deepseek"), ProviderMark::deepseek,
                  0x4D7CFE, "DeepSeek", "Provider: DeepSeek");
 }
@@ -929,4 +931,21 @@ TEST_CASE("CH3 model_text of current_model(run, agent) for pending, starting and
   text = model_text(current_model(run, *agent));
   CHECK(text.model == "claude-y (configured)");
   CHECK(text.effort == "medium (configured)");
+}
+
+TEST_CASE("Gemini usage shows the weekly limit, and the short one only when there is one") {
+  auto gemini = provider("gemini", "Gemini", "gemini-helium", CliKind::antigravity);
+  CHECK(account_view(gemini, true, nullptr, 1000).messages == std::vector<std::string>{"Reading usage..."});
+  AccountTelemetry account;
+  account.provider = "gemini";
+  account.weekly_window = UsageWindow{"10080m", "Weekly limit", 25.0, 5000, 1000, MeterState::fresh};
+  auto view = account_view(gemini, true, &account, 1000);
+  CHECK(view.heading == "Account usage");
+  REQUIRE(view.meters.size() == 1);
+  CHECK(view.meters[0].title == "Weekly limit");
+  CHECK(view.meters[0].value == "25.0% used");
+  account.short_window = UsageWindow{"300m", "5-hour limit", 5.0, 5000, 1000, MeterState::fresh};
+  view = account_view(gemini, true, &account, 1000);
+  REQUIRE(view.meters.size() == 2);
+  CHECK(view.meters[0].title == "5-hour limit");
 }

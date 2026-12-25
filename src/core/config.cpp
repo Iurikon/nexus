@@ -133,6 +133,7 @@ ProviderConfig read_provider(const json& entry, const std::string& id,
   read(entry, "kind", kind);
   if (kind == "claude") out.kind = CliKind::claude;
   if (kind == "codex") out.kind = CliKind::codex;
+  if (kind == "antigravity") out.kind = CliKind::antigravity;
   // Somebody who wrote anything else here tried to switch it off.
   if (const auto it = entry.find("enabled"); it != entry.end()) out.enabled = *it == json(true);
   read(entry, "exe", out.exe);
@@ -162,6 +163,29 @@ std::vector<ProviderConfig> read_providers(const json& list,
   return out;
 }
 
+const char* kind_text(CliKind kind) {
+  switch (kind) {
+    case CliKind::codex: return "codex";
+    case CliKind::antigravity: return "antigravity";
+    case CliKind::claude: break;
+  }
+  return "claude";
+}
+
+// Revision 2 added Gemini. A list the user has shortened or rebuilt is left alone.
+void add_gemini(std::vector<ProviderConfig>& providers, const std::vector<ProviderConfig>& defaults) {
+  const auto find = [](auto& rows, std::string_view id) {
+    return std::ranges::find(rows, id, &ProviderConfig::id);
+  };
+  if (find(providers, "gemini") != providers.end()) return;
+  for (const auto& row : defaults) {
+    if (row.id == "gemini") continue;
+    const auto known = find(providers, row.id);
+    if (known == providers.end() || known->kind != row.kind) return;
+  }
+  providers.insert(std::next(find(providers, "codex")), *find(defaults, "gemini"));
+}
+
 std::string to_text(const Config& config) {
   ordered_json limits = ordered_json::object();
   for (const LimitRule& rule : kLimits) {
@@ -176,7 +200,7 @@ std::string to_text(const Config& config) {
                         row != defaults.providers.end() ? row->auto_compact_tokens : 0;
     providers.push_back({{"id", p.id},
                          {"label", p.label},
-                         {"kind", p.kind == CliKind::codex ? "codex" : "claude"},
+                         {"kind", kind_text(p.kind)},
                          {"enabled", p.enabled},
                          {"exe", p.exe},
                          {"model", p.model},
@@ -260,6 +284,12 @@ Config Config::defaults() {
   codex.model = "gpt-6.2-sol";
   codex.effort = "medium";
   codex.auto_compact_tokens = 300'000;
+  ProviderConfig gemini;
+  gemini.id = "gemini";
+  gemini.label = "Gemini";
+  gemini.kind = CliKind::antigravity;
+  gemini.model = "gemini-helium";
+  gemini.effort = "medium";
   ProviderConfig deepseek;
   deepseek.id = "deepseek";
   deepseek.label = "DeepSeek";
@@ -268,7 +298,7 @@ Config Config::defaults() {
   deepseek.auto_compact_tokens = kMaxAutoCompact;
   deepseek.api_key_env = "DEEPSEEK_API_KEY";
   deepseek.base_url = "https://api.deepseek.com/anthropic";
-  config.providers = {claude, codex, deepseek};
+  config.providers = {claude, codex, gemini, deepseek};
   return config;
 }
 
@@ -311,12 +341,14 @@ Config load_config(const HostEnv& host, std::string& error, bool* migrated) {
   if (revision < kConfigRevision) {
     const auto defaults = Config::defaults();
     for (auto& provider : config.providers) {
+      if (revision >= 1) continue;  // the values are the user's since revision 1
       const auto row = std::ranges::find(defaults.providers, provider.id, &ProviderConfig::id);
       if (row == defaults.providers.end() || provider.kind != row->kind) continue;
       provider.model = row->model;
       provider.effort = row->effort;
       provider.auto_compact_tokens = row->auto_compact_tokens;
     }
+    add_gemini(config.providers, defaults.providers);
     if (migrated) *migrated = true;
   }
   config.revision = std::max(revision, kConfigRevision);

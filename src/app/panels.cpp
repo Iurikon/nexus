@@ -1654,7 +1654,7 @@ void Panels::settings_panel() {
   section("SHELL ACCESS");
   ImGui::Checkbox("Allow commands", &draft_.allow_shell);
   small_text(draft_.allow_shell ? gold_light : ivory_shade,
-             "Claude and DeepSeek agents may run commands without asking. Off: every command asks.", true);
+             "Claude, Gemini and DeepSeek agents may run commands without asking. Off: every command asks.", true);
 
   section("LIMITS");
   const auto limit = [](const char* name, int& value, int low, int high) {
@@ -1735,6 +1735,8 @@ void Panels::provider_settings(ProviderConfig& provider, std::size_t index) {
     small_text(ivory_shade, "Compact context at (tokens)");
     if (provider.id == "deepseek") {
       ImGui::TextUnformatted("1,000,000 (fixed)");
+    } else if (provider.kind == CliKind::antigravity) {
+      ImGui::TextUnformatted("Managed by Antigravity");
     } else {
       ImGui::SetNextItemWidth(-1);
       ImGui::InputInt("##compact", &provider.auto_compact_tokens, 10'000, 100'000);
@@ -1744,6 +1746,12 @@ void Panels::provider_settings(ProviderConfig& provider, std::size_t index) {
                 ? 0 : std::clamp(provider.auto_compact_tokens, kMinAutoCompact, kMaxAutoCompact);
       }
       small_text(ivory_shade, "0 uses the CLI's own rule");
+    }
+    if (provider.kind == CliKind::antigravity && provider.api_key_env.empty()) {
+      small_text(ivory_shade, "Uses the Google account signed in to the Antigravity CLI (agy).", true);
+      ImGui::TreePop();
+      ImGui::PopID();
+      return;
     }
     field("Key variable", "Name of an environment variable", provider.api_key_env);
     if (status && !status->key_source.empty()) {

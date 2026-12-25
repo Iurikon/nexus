@@ -72,7 +72,7 @@ std::string read(const fs::path& path) {
 std::string show(const std::vector<ProviderConfig>& providers) {
   std::string out;
   for (const auto& p : providers) {
-    out += "\n" + p.id + "|" + p.label + "|" + (p.kind == CliKind::codex ? "codex" : "claude") +
+    out += "\n" + p.id + "|" + p.label + "|" + (p.kind == CliKind::codex ? "codex" : p.kind == CliKind::antigravity ? "antigravity" : "claude") +
            "|" + (p.enabled ? "on" : "off") + "|exe=" + p.exe + "|model=" + p.model +
            "|effort=" + p.effort + "|key=" + p.api_key_env + "|url=" + p.base_url +
            "|auto=" + std::to_string(p.auto_compact_tokens);
@@ -99,14 +99,17 @@ const std::string kCodexRow = "\ncodex|Codex|codex|on|exe=|model=" +
                               std::string(nexus_test::kCodexModel) + "|effort=" +
                               nexus_test::kCodexEffort + "|key=|url=|auto=" +
                               std::to_string(nexus_test::kCodexAutoCompact);
+const std::string kGeminiRow = "\ngemini|Gemini|antigravity|on|exe=|model=" +
+                               std::string(nexus_test::kGeminiModel) + "|effort=" +
+                               nexus_test::kGeminiEffort + "|key=|url=|auto=0";
 const std::string kDeepSeekRow =
     "\ndeepseek|DeepSeek|claude|on|exe=|model=" + std::string(nexus_test::kDeepSeekModel) +
     "|effort=" + nexus_test::kDeepSeekEffort + "|key=DEEPSEEK_API_KEY"
     "|url=https://api.deepseek.com/anthropic|auto=" +
     std::to_string(nexus_test::kDeepSeekAutoCompact);
 const std::string kDefaults =
-    "revision=1 lead=claude last_workspace= allow_shell=no limits=4,8,3,3,15,60," + kClaudeRow +
-    kCodexRow + kDeepSeekRow;
+    "revision=2 lead=claude last_workspace= allow_shell=no limits=4,8,3,3,15,60," + kClaudeRow +
+    kCodexRow + kGeminiRow + kDeepSeekRow;
 
 Config load_clean(const Machine& machine) {
   std::string error;
@@ -133,8 +136,8 @@ std::string loaded_providers(const std::string& providers) {
 // The default settings with one other key variable for DeepSeek.
 Config with_key_env(const std::string& name) {
   Config config = Config::defaults();
-  REQUIRE(config.providers.size() == 3);
-  config.providers[2].api_key_env = name;
+  REQUIRE(config.providers.size() == 4);
+  config.providers[3].api_key_env = name;
   return config;
 }
 
@@ -219,7 +222,7 @@ TEST_CASE("S1 saved settings load equal, all fields changed") {
 
   save_clean(machine, config);
   CHECK(show(load_clean(machine)) ==
-        "revision=1 lead=two last_workspace=C:/rad/\xC4\x8D\xC5\xA1 allow_shell=yes "
+        "revision=2 lead=two last_workspace=C:/rad/\xC4\x8D\xC5\xA1 allow_shell=yes "
         "limits=1,16,5,0,120,480,"
         "\none|Prvi \xC5\xA1|claude|off|exe=C:/tools/claude.exe|model=m-1|effort=high|key=_Key_1"
         "|url=https://example.invalid/x|auto=100000"
@@ -230,14 +233,14 @@ TEST_CASE("S1 a value emptied by the user stays empty after saving") {
   // Missing keys of a known id come from the table, so an empty one must be written.
   Machine machine;
   Config config = Config::defaults();
-  REQUIRE(config.providers.size() == 3);
-  config.providers[2].model = "";
+  REQUIRE(config.providers.size() == 4);
+  config.providers[3].model = "";
   save_clean(machine, config);
   const Config loaded = load_clean(machine);
-  REQUIRE(loaded.providers.size() == 3);
-  CHECK(loaded.providers[2].model == "");
-  CHECK(loaded.providers[2].api_key_env == "DEEPSEEK_API_KEY");
-  CHECK(loaded.providers[2].auto_compact_tokens == nexus_test::kDeepSeekAutoCompact);
+  REQUIRE(loaded.providers.size() == 4);
+  CHECK(loaded.providers[3].model == "");
+  CHECK(loaded.providers[3].api_key_env == "DEEPSEEK_API_KEY");
+  CHECK(loaded.providers[3].auto_compact_tokens == nexus_test::kDeepSeekAutoCompact);
 }
 
 TEST_CASE("S1 the file has the documented form, and no temporary file stays") {
@@ -246,7 +249,7 @@ TEST_CASE("S1 the file has the documented form, and no temporary file stays") {
   const json doc = json::parse(read(machine.file()), nullptr, false);
   REQUIRE(doc.is_object());
   CHECK(doc.value("schema", 0) == 1);
-  CHECK(doc.value("revision", 0) == 1);
+  CHECK(doc.value("revision", 0) == 2);
   CHECK(doc.value("lead", "") == "claude");
   CHECK(doc.value("last_workspace", "none") == "");
   CHECK(doc.value("allow_shell", json()) == json(false));
@@ -256,13 +259,14 @@ TEST_CASE("S1 the file has the documented form, and no temporary file stays") {
                                             {"max_questions", 3},
                                             {"idle_minutes", 15},
                                             {"turn_minutes", 60}});
-  REQUIRE(doc.value("providers", json()).size() == 3);
+  REQUIRE(doc.value("providers", json()).size() == 4);
   CHECK(doc["providers"][0].value("auto_compact_tokens", 0) == nexus_test::kClaudeAutoCompact);
   CHECK(doc["providers"][0].value("model", "") == nexus_test::kClaudeModel);
   CHECK(doc["providers"][0].value("effort", "") == nexus_test::kClaudeEffort);
   CHECK(doc["providers"][1].value("kind", "") == "codex");
   CHECK(doc["providers"][1].value("auto_compact_tokens", 0) == nexus_test::kCodexAutoCompact);
-  CHECK(doc["providers"][2] ==
+  CHECK(doc["providers"][2].value("kind", "") == "antigravity");
+  CHECK(doc["providers"][3] ==
         json{{"id", "deepseek"},
              {"label", "DeepSeek"},
              {"kind", "claude"},
@@ -285,8 +289,8 @@ TEST_CASE("S1 missing keys take the defaults") {
   Machine machine;
   machine.write(R"({"schema":1,"revision":1,"lead":"codex","limits":{"max_tasks":5}})");
   CHECK(show(load_clean(machine)) ==
-        "revision=1 lead=codex last_workspace= allow_shell=no limits=4,5,3,3,15,60," + kClaudeRow +
-            kCodexRow + kDeepSeekRow);
+        "revision=2 lead=codex last_workspace= allow_shell=no limits=4,5,3,3,15,60," + kClaudeRow +
+            kCodexRow + kGeminiRow + kDeepSeekRow);
 }
 
 TEST_CASE("S1 settings that cannot be written are reported") {
@@ -307,12 +311,12 @@ TEST_CASE("S1a a known id takes missing keys from the table") {
             "|key=|url=|auto=" + std::to_string(nexus_test::kCodexAutoCompact));
 }
 
-TEST_CASE("S1a without the key there are all three, with an empty list none") {
+TEST_CASE("S1a without the key there are all four, with an empty list none") {
   Machine machine;
   machine.write(R"({"schema":1,"revision":1,"lead":"codex"})");
   const Config config = load_clean(machine);
   CHECK(config.lead == "codex");
-  CHECK(show(config.providers) == kClaudeRow + kCodexRow + kDeepSeekRow);
+  CHECK(show(config.providers) == kClaudeRow + kCodexRow + kGeminiRow + kDeepSeekRow);
   CHECK(loaded_providers("[]") == "");
 }
 
@@ -362,7 +366,7 @@ TEST_CASE("S1b other values of the wrong type count as missing") {
     "max_tasks":5},"providers":[3,{"id":"deepseek","label":1,"kind":2,"exe":3,"model":false,
     "effort":{},"api_key_env":4,"base_url":null}]})");
   CHECK(show(load_clean(machine)) ==
-        "revision=1 lead=claude last_workspace= allow_shell=no limits=4,5,3,3,15,60," + kDeepSeekRow);
+        "revision=2 lead=claude last_workspace= allow_shell=no limits=4,5,3,3,15,60," + kDeepSeekRow);
 }
 
 TEST_CASE("S1b a file that cannot be used: the exact error, never a part of the file") {
@@ -586,13 +590,14 @@ TEST_CASE("S3 saving clamps like loading") {
 TEST_CASE("K1 the default settings equal the section 5 table") {
   const Config config = Config::defaults();
   CHECK(config.revision == kConfigRevision);
-  CHECK(kConfigRevision == 1);
+  CHECK(kConfigRevision == 2);
   CHECK(kMinAutoCompact == 100'000);
   CHECK(kMaxAutoCompact == 1'000'000);
-  REQUIRE(config.providers.size() == 3);
+  REQUIRE(config.providers.size() == 4);
   const auto& claude = config.providers[0];
   const auto& codex = config.providers[1];
-  const auto& deepseek = config.providers[2];
+  const auto& gemini = config.providers[2];
+  const auto& deepseek = config.providers[3];
   CHECK(claude.id == "claude");
   CHECK(claude.model == nexus_test::kClaudeModel);
   CHECK(claude.effort == nexus_test::kClaudeEffort);
@@ -601,6 +606,10 @@ TEST_CASE("K1 the default settings equal the section 5 table") {
   CHECK(codex.model == nexus_test::kCodexModel);
   CHECK(codex.effort == nexus_test::kCodexEffort);
   CHECK(codex.auto_compact_tokens == nexus_test::kCodexAutoCompact);
+  CHECK(gemini.id == "gemini");
+  CHECK(gemini.kind == CliKind::antigravity);
+  CHECK(gemini.model == nexus_test::kGeminiModel);
+  CHECK(gemini.effort == nexus_test::kGeminiEffort);
   CHECK(deepseek.id == "deepseek");
   CHECK(deepseek.model == nexus_test::kDeepSeekModel);
   CHECK(deepseek.effort == nexus_test::kDeepSeekEffort);
@@ -631,7 +640,7 @@ TEST_CASE("K2 a file without revision migrates only the built-in entries and not
         {"id":"deepseek","label":"My DS","model":"old-ds","effort":"low",
          "auto_compact_tokens":222}]})");
     const Config config = load_clean(machine);
-    CHECK(config.revision == 1);
+    CHECK(config.revision == kConfigRevision);
     CHECK(config.lead == "codex");
     CHECK(config.last_workspace == "C:/keep");
     CHECK(config.allow_shell);
@@ -641,7 +650,7 @@ TEST_CASE("K2 a file without revision migrates only the built-in entries and not
     CHECK(config.limits.max_questions == 4);
     CHECK(config.limits.idle_minutes == 30);
     CHECK(config.limits.turn_minutes == 90);
-    REQUIRE(config.providers.size() == 3);
+    REQUIRE(config.providers.size() == 4);
     const auto& claude = config.providers[0];
     CHECK(claude.id == "claude");
     CHECK(claude.label == "My Claude");
@@ -656,7 +665,7 @@ TEST_CASE("K2 a file without revision migrates only the built-in entries and not
     CHECK(codex.model == nexus_test::kCodexModel);
     CHECK(codex.effort == nexus_test::kCodexEffort);
     CHECK(codex.auto_compact_tokens == nexus_test::kCodexAutoCompact);
-    const auto& ds = config.providers[2];
+    const auto& ds = config.providers[3];
     CHECK(ds.label == "My DS");
     CHECK(ds.model == nexus_test::kDeepSeekModel);
     CHECK(ds.effort == nexus_test::kDeepSeekEffort);
@@ -671,7 +680,7 @@ TEST_CASE("K2 a file without revision migrates only the built-in entries and not
        "auto_compact_tokens":222000},
       {"id":"other","model":"other-m","effort":"other-e","auto_compact_tokens":333000}]})");
     const Config config = load_clean(machine);
-    CHECK(config.revision == 1);
+    CHECK(config.revision == kConfigRevision);
     REQUIRE(config.providers.size() == 3);
     CHECK(config.providers[0].id == "claude");
     CHECK(config.providers[0].kind == CliKind::codex);
@@ -697,7 +706,7 @@ TEST_CASE("K2 a file without revision migrates only the built-in entries and not
                     R"(,"providers":[{"id":"claude","model":"","effort":"",
                        "auto_compact_tokens":0}]})");
       const Config config = load_clean(machine);
-      CHECK(config.revision == revision);
+      CHECK(config.revision == std::max(revision, kConfigRevision));
       REQUIRE(config.providers.size() == 1);
       CHECK(config.providers[0].model == "");
       CHECK(config.providers[0].effort == "");
@@ -719,7 +728,7 @@ TEST_CASE("K3 Session saves the migration once and later edits, also to empty, s
     Session session(options);
     const Config loaded = session.config();
     CHECK(loaded.revision == kConfigRevision);
-    REQUIRE(loaded.providers.size() == 3);
+    REQUIRE(loaded.providers.size() == 4);
     CHECK(loaded.providers[0].model == nexus_test::kClaudeModel);
     CHECK(loaded.providers[0].label == "My Claude");
     // The migration was saved once at start.
@@ -740,7 +749,7 @@ TEST_CASE("K3 Session saves the migration once and later edits, also to empty, s
     CAPTURE(restart);
     Session session(options);
     const Config loaded = session.config();
-    REQUIRE(loaded.providers.size() == 3);
+    REQUIRE(loaded.providers.size() == 4);
     CHECK(loaded.providers[0].model == "");
     CHECK(loaded.providers[1].effort == "");
     CHECK(loaded.revision == kConfigRevision);
@@ -749,6 +758,28 @@ TEST_CASE("K3 Session saves the migration once and later edits, also to empty, s
   CHECK(doc.value("revision", 0) == kConfigRevision);
   CHECK(doc["providers"][0].value("model", "x") == "");
   CHECK(doc["providers"][1].value("effort", "x") == "");
+}
+
+TEST_CASE("K3a revision 2 puts Gemini between Codex and DeepSeek and changes nothing else") {
+  const auto ids = [](const std::string& revision, const std::string& providers) {
+    Machine machine;
+    machine.write(R"({"schema":1,"revision":)" + revision + R"(,"providers":)" + providers + "}");
+    std::string error, out;
+    bool migrated = false;
+    for (const auto& row : load_config(machine.host, error, &migrated).providers)
+      out += row.id + ":" + row.model + " ";
+    CHECK(migrated == (revision == "1"));
+    return out;
+  };
+  const std::string all =
+      R"([{"id":"claude","model":"mine"},{"id":"codex","model":""},{"id":"deepseek","model":"d"}])";
+  CHECK(ids("1", all) == "claude:mine codex: gemini:gemini-helium deepseek:d ");
+  CHECK(ids("2", all) == "claude:mine codex: deepseek:d ");  // removed by the user since
+  CHECK(ids("1", "[]").empty());
+  CHECK(ids("1", R"([{"id":"claude","model":"c"},{"id":"codex","model":"x"}])") == "claude:c codex:x ");
+  CHECK(ids("1", R"([{"id":"gemini","model":"g"},{"id":"claude","model":"c"},
+                     {"id":"codex","model":"x"},{"id":"deepseek","model":"d"}])") ==
+        "gemini:g claude:c codex:x deepseek:d ");
 }
 
 TEST_CASE("K4 a locked file keeps the migrated values in memory and is retried at the next start") {
@@ -819,6 +850,6 @@ TEST_CASE("K5 auto_compact_tokens accepts 0 and 100000 to 1000000; other values 
   save_clean(out, saved);
   const json doc = json::parse(read(out.file()), nullptr, false);
   REQUIRE(doc.is_object());
-  CHECK(doc.value("revision", 0) == 1);
+  CHECK(doc.value("revision", 0) == kConfigRevision);
   CHECK(doc["providers"][0].value("auto_compact_tokens", 0) == 500000);
 }

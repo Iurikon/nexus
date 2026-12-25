@@ -1668,7 +1668,7 @@ void check_both_windows(const std::vector<UsageWindow>& windows) {
 // A reply without windows, or with the wrong ones, is described by these two values.
 void check_reply(const std::string& line, bool complete, const std::string& problem) {
   CAPTURE(line);
-  const CodexAccountReply reply = parse_codex_account(line, NOW);
+  const AccountReply reply = parse_codex_account(line, NOW);
   CHECK(reply.windows.empty());
   CHECK(reply.complete == complete);
   CHECK(reply.problem == problem);
@@ -1759,7 +1759,7 @@ TEST_CASE("U5 Codex limits without a limit id count as codex") {
   for (const std::string id : {R"("limitId":null,)", "", R"("limitId":"codex",)"}) {
     CAPTURE(id);
     const std::string snapshot = R"("rateLimits":{)" + id + kBuckets + "}";
-    const CodexAccountReply reply =
+    const AccountReply reply =
         parse_codex_account(R"({"id":2,"result":{)" + snapshot + "}}", NOW);
     check_both_windows(reply.windows);
     CHECK(reply.complete);
@@ -1769,7 +1769,7 @@ TEST_CASE("U5 Codex limits without a limit id count as codex") {
         R"({"method":"account/rateLimits/updated","params":{)" + snapshot + "}}", NOW));
   }
   // The map wins only if its codex entry is an object.
-  const CodexAccountReply fallback = parse_codex_account(
+  const AccountReply fallback = parse_codex_account(
       R"({"id":2,"result":{"rateLimitsByLimitId":{"codex":null},"rateLimits":{"limitId":null,)" +
           kBuckets + "}}}",
       NOW);
@@ -1810,7 +1810,7 @@ TEST_CASE("U7 a Codex account without limits differs from a reply that is not un
 
 TEST_CASE("U8 one unreadable Codex bucket makes the reply partial") {
   const std::string primary = R"("primary":{"usedPercent":25,"windowDurationMins":300})";
-  const CodexAccountReply partial = parse_codex_account(
+  const AccountReply partial = parse_codex_account(
       R"({"id":2,"result":{"rateLimits":{)" + primary +
           R"(,"secondary":{"usedPercent":60,"windowDurationMins":null}}}})",
       NOW);
@@ -1824,7 +1824,7 @@ TEST_CASE("U8 one unreadable Codex bucket makes the reply partial") {
       false, kUnknownFormat);
 
   // The longer of two short windows is not shown, but it was readable.
-  const CodexAccountReply two_short = parse_codex_account(
+  const AccountReply two_short = parse_codex_account(
       R"({"id":2,"result":{"rateLimits":{)" + primary +
           R"(,"secondary":{"usedPercent":60,"windowDurationMins":15}}}})",
       NOW);
@@ -1850,7 +1850,7 @@ TEST_CASE("U9 Codex errors become fixed texts and never quote the provider") {
 
   for (const char* broken : {"", "broken", "[]", "{\"id\":2,\"result\":"}) {
     CAPTURE(broken);
-    CodexAccountReply reply;
+    AccountReply reply;
     CHECK_NOTHROW(reply = parse_codex_account(broken, NOW));
     CHECK(reply.windows.empty());
     CHECK_FALSE(reply.complete);
@@ -1859,11 +1859,12 @@ TEST_CASE("U9 Codex errors become fixed texts and never quote the provider") {
 
 TEST_CASE("U10 the account settings decide which meter a provider has") {
   const Config defaults = Config::defaults();
-  REQUIRE(defaults.providers.size() == 3);
+  REQUIRE(defaults.providers.size() == 4);
   const ProviderConfig claude = defaults.providers[0], codex = defaults.providers[1],
-                       deepseek = defaults.providers[2];
+                       gemini = defaults.providers[2], deepseek = defaults.providers[3];
   CHECK(account_meter(claude) == AccountMeter::claude_limits);
   CHECK(account_meter(codex) == AccountMeter::codex_limits);
+  CHECK(account_meter(gemini) == AccountMeter::antigravity_limits);
   CHECK(account_meter(deepseek) == AccountMeter::deepseek_balance);
 
   const auto changed = [](ProviderConfig provider, auto change) {

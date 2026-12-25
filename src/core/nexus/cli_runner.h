@@ -20,15 +20,18 @@ std::vector<std::string> cli_arguments(const Config&, const TurnRequest&,
                                        const std::filesystem::path& schema_file,
                                        PermissionChannel = PermissionChannel::host);
 
-enum class AccountMeter { none, claude_limits, codex_limits, deepseek_balance };
+enum class AccountMeter { none, claude_limits, codex_limits, antigravity_limits, deepseek_balance };
 AccountMeter account_meter(const ProviderConfig&);
+bool reads_usage(AccountMeter);   // Nexus can ask for it at any time, without a turn
 
-struct CodexAccountReply {
+struct AccountReply {
   std::vector<UsageWindow> windows;
   bool complete = false;
   std::string problem;
 };
-CodexAccountReply parse_codex_account(std::string_view line, std::int64_t now_ms);
+AccountReply parse_codex_account(std::string_view line, std::int64_t now_ms);
+// The output of `agy usage --json`.
+AccountReply parse_antigravity_account(std::string_view output, std::int64_t now_ms);
 
 std::vector<UsageWindow> parse_claude_windows(std::string_view line, std::int64_t now_ms);
 std::vector<UsageWindow> parse_codex_windows(std::string_view line, std::int64_t now_ms);
@@ -62,6 +65,8 @@ struct PermissionCheck {
   std::string reason;
   NativeApprovalOperation operation{};
 };
+// `tool` and `input_json` as the provider's CLI names them: "Bash" for Claude,
+// "run_command" for Antigravity.
 PermissionCheck check_permission(const Config&, const TurnRequest&, std::string_view tool,
                                  std::string_view input_json,
                                  const std::vector<std::string>& secrets);

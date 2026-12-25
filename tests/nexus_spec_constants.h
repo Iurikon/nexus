@@ -14,6 +14,9 @@ inline constexpr const char* kCodexModel = "gpt-6.2-sol";   // [V] confirm with 
 inline constexpr const char* kCodexEffort = "medium";       // [V]
 inline constexpr int kCodexAutoCompact = 300000;
 
+inline constexpr const char* kGeminiModel = "gemini-helium";
+inline constexpr const char* kGeminiEffort = "medium";
+
 inline constexpr const char* kDeepSeekModel = "deepseek-flash";  // [V] exact Flash V4.1 id
 inline constexpr const char* kDeepSeekEffort = "max";            // [V]
 inline constexpr int kDeepSeekAutoCompact = 1000000;             // fixed

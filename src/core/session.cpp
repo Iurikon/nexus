@@ -444,7 +444,7 @@ struct Session::Impl {
     if (!account_runner) return;
     for (const auto& provider : config.providers) {
       const auto meter = account_meter(provider);
-      if ((meter == AccountMeter::codex_limits || meter == AccountMeter::deepseek_balance) &&
+      if (reads_usage(meter) &&
           (only.empty() || only == provider.id)) {
         account_times[provider.id].requested = options.now_ms();
         account_runner->refresh_account(provider.id);
@@ -528,7 +528,7 @@ struct Session::Impl {
             (old && current && (old->id != current->id || old->used_percent != current->used_percent ||
               old->resets_ms != current->resets_ms || old->observed_ms != current->observed_ms))) {
           const auto meter = account_meter(provider);
-          usage_dirty |= meter == AccountMeter::codex_limits || meter == AccountMeter::claude_limits;
+          usage_dirty |= meter != AccountMeter::none && meter != AccountMeter::deepseek_balance;
         }
       };
       merge_slot(&AccountTelemetry::short_window, &AccountTelemetry::short_times,
@@ -591,7 +591,8 @@ struct Session::Impl {
           item.balance_observed_ms <= times.last_failed || item.balance_observed_ms < now - usage_fresh_ms
           ? MeterState::stale : MeterState::fresh;
       const auto provider = std::ranges::find(config.providers, item.provider, &ProviderConfig::id);
-      if (provider != config.providers.end() && account_meter(*provider) == AccountMeter::codex_limits &&
+      if (provider != config.providers.end() && reads_usage(account_meter(*provider)) &&
+          account_meter(*provider) != AccountMeter::deepseek_balance &&
           now - times.requested >= usage_fresh_ms &&
           (item.probe_failed || (item.short_window && item.short_window->state == MeterState::stale) ||
            (item.weekly_window && item.weekly_window->state == MeterState::stale) ||

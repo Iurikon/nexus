@@ -22,7 +22,8 @@ AccountMeter meter_for(const Config& config, std::string_view id) {
 
 bool accepts(AccountMeter meter, std::string_view id) {
   if (meter == AccountMeter::claude_limits) return id == "five_hour" || id == "seven_day";
-  return meter == AccountMeter::codex_limits && id.ends_with('m') && !usage_window_label(id).empty();
+  return (meter == AccountMeter::codex_limits || meter == AccountMeter::antigravity_limits) &&
+         id.ends_with('m') && !usage_window_label(id).empty();
 }
 
 const json& field(const json& value, std::string_view name) {

@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cmath>
 #include <charconv>
+#include <chrono>
 #include <limits>
 
 #include <nlohmann/json.hpp>
@@ -180,7 +181,7 @@ std::vector<UsageWindow> parse_codex_windows(std::string_view line, std::int64_t
                                              ? "params" : "result")), now, unreadable);
 }
 
-CodexAccountReply parse_codex_account(std::string_view line, std::int64_t now) {
+AccountReply parse_codex_account(std::string_view line, std::int64_t now) {
   const auto root = json::parse(line, nullptr, false);
   const auto& error = field(root, "error");
   if (error.is_object()) {
@@ -200,6 +201,105 @@ CodexAccountReply parse_codex_account(std::string_view line, std::int64_t now) {
       bucket.contains("secondary") && bucket["secondary"].is_null())
     return {{}, true, "No usage limits reported for this account"};
   return {{}, false, "Codex sent usage in an unknown format"};
+}
+
+namespace {
+
+// "2027-01-01T23:02:27Z", also with a fraction or an offset.
+std::optional<std::int64_t> parse_rfc3339(std::string_view text) {
+  const auto digits = [&](std::size_t at, std::size_t count) -> std::optional<int> {
+    int value = 0;
+    if (at + count > text.size()) return {};
+    const auto [end, error] = std::from_chars(text.data() + at, text.data() + at + count, value);
+    if (error != std::errc{} || end != text.data() + at + count || value < 0) return {};
+    return value;
+  };
+  const auto year = digits(0, 4), month = digits(5, 2), day = digits(8, 2), hour = digits(11, 2),
+             minute = digits(14, 2), second = digits(17, 2);
+  if (!year || !month || !day || !hour || !minute || !second || text[4] != '-' || text[7] != '-' ||
+      (text[10] != 'T' && text[10] != 't') || text[13] != ':' || text[16] != ':' ||
+      *hour > 23 || *minute > 59 || *second > 60) return {};
+  const std::chrono::year_month_day date{std::chrono::year(*year),
+                                         std::chrono::month(static_cast<unsigned>(*month)),
+                                         std::chrono::day(static_cast<unsigned>(*day))};
+  if (!date.ok()) return {};
+  std::size_t at = 19;
+  if (at < text.size() && text[at] == '.') {
+    at = text.find_first_not_of("0123456789", at + 1);
+    if (at == text.npos) return {};
+  }
+  std::int64_t offset = 0;
+  const auto zone = text.substr(std::min(at, text.size()));
+  if (zone.size() == 6 && (zone[0] == '+' || zone[0] == '-') && zone[3] == ':') {
+    const auto hours = digits(at + 1, 2), minutes = digits(at + 4, 2);
+    if (!hours || !minutes) return {};
+    offset = (*hours * 60 + *minutes) * (zone[0] == '-' ? -60 : 60);
+  } else if (zone != "Z" && zone != "z") {
+    return {};
+  }
+  const std::int64_t days = std::chrono::sys_days(date).time_since_epoch().count();
+  return ((days * 24 + *hour) * 60 + *minute) * 60'000 + (*second - offset) * 1000;
+}
+
+}  // namespace
+
+AccountReply parse_antigravity_account(std::string_view output, std::int64_t now) {
+  const auto start = output.find('{');
+  const auto root = json::parse(start == output.npos ? std::string_view{} : output.substr(start),
+                                nullptr, false);
+  const AccountReply unknown{{}, false, "Antigravity sent usage in an unknown format"};
+  if (!root.is_object()) return unknown;
+  if (field(root, "status") != "SUCCESS") {
+    std::string message = root.dump(-1, ' ', false, json::error_handler_t::replace);
+    for (char& ch : message) if (ch >= 'A' && ch <= 'Z') ch += 'a' - 'A';
+    for (const auto* part : {"authentication required", "not logged in", "not signed in",
+                             "unauthenticated", "sign in", "log in"})
+      if (message.find(part) != message.npos)
+        return {{}, true, "Sign in to Gemini to see usage: run agy in a terminal"};
+    return {{}, false, "Antigravity could not read usage"};
+  }
+  const auto& groups = field(field(field(root, "command"), "data"), "groups");
+  if (!groups.is_array()) return unknown;
+  // Other groups count models of other vendors, which Nexus does not start.
+  const json* gemini = nullptr;
+  for (const auto& group : groups) {
+    std::string name(text(field(group, "name")));
+    for (char& ch : name) if (ch >= 'A' && ch <= 'Z') ch += 'a' - 'A';
+    if (name.find("gemini") != name.npos && !gemini) gemini = &group;
+  }
+  if (!gemini) return {{}, true, "No usage limits reported for this account"};
+  const auto& buckets = field(*gemini, "buckets");
+  if (!buckets.is_array()) return unknown;
+  std::optional<UsageWindow> short_window, weekly;
+  bool unreadable = false;
+  for (const auto& bucket : buckets) {
+    std::string kind = std::string(text(field(bucket, "window"))) + " " +
+                       std::string(text(field(bucket, "id")));
+    for (char& ch : kind) if (ch >= 'A' && ch <= 'Z') ch += 'a' - 'A';
+    const bool week = kind.find("week") != kind.npos;
+    const bool hours = !week && (kind.find("5h") != kind.npos || kind.find("five") != kind.npos ||
+                                 kind.find("5-h") != kind.npos || kind.find("5_h") != kind.npos);
+    const auto& remaining = field(bucket, "remaining_fraction");
+    if ((!week && !hours) || !remaining.is_number()) { unreadable = true; continue; }
+    const auto left = remaining.get<double>();
+    if (!std::isfinite(left) || left < 0 || left > 1) { unreadable = true; continue; }
+    UsageWindow value;
+    value.id = week ? "10080m" : "300m";
+    value.label = usage_window_label(value.id);
+    value.used_percent = (1 - left) * 100;
+    value.resets_ms = parse_rfc3339(text(field(bucket, "reset_time")));
+    value.observed_ms = now;
+    value.state = value.resets_ms && *value.resets_ms <= now ? MeterState::stale : MeterState::fresh;
+    auto& slot = week ? weekly : short_window;
+    if (!slot || *value.used_percent > *slot->used_percent) slot = std::move(value);
+  }
+  AccountReply reply;
+  if (short_window) reply.windows.push_back(std::move(*short_window));
+  if (weekly) reply.windows.push_back(std::move(*weekly));
+  if (reply.windows.empty())
+    return unreadable ? unknown : AccountReply{{}, true, "No usage limits reported for this account"};
+  reply.complete = !unreadable;
+  return reply;
 }
 
 std::string usage_window_label(std::string_view id) {
