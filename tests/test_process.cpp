@@ -269,6 +269,28 @@ TEST_CASE("broken UTF-8 becomes U+FFFD") {
   CHECK(run(child({"broken-utf8"})).lines == std::vector<std::string>{"a\xEF\xBF\xBD" "b"});
 }
 
+// docs/design/source-control.md, 2.1 and acceptance check 1: on_bytes gets every byte
+// unchanged, on the calling thread, and on_line is never called.
+TEST_CASE("on_bytes receives raw bytes unchanged and suppresses on_line") {
+  Watchdog dog("on_bytes");
+  ProcessSpec spec = child({"raw-bytes"});
+  const auto caller = std::this_thread::get_id();
+  std::string bytes;
+  bool same_thread = true;
+  bool line_called = false;
+  spec.on_bytes = [&](std::string_view chunk) {
+    same_thread = same_thread && std::this_thread::get_id() == caller;
+    bytes.append(chunk);
+  };
+  const ProcessExit exit = nexus::run_process(
+      spec, {}, [&](std::string_view) { line_called = true; });
+  CHECK(exit.reason == Reason::exited);
+  CHECK(exit.code == 0);
+  CHECK(bytes == std::string("a\r\n\n\0b", 6));
+  CHECK(same_thread);
+  CHECK_FALSE(line_called);
+}
+
 TEST_CASE("a line over 16 MiB is dropped whole, a line of 1 MiB is not") {
   Watchdog dog("long line");
   const Result r = run(child({"long-line"}));

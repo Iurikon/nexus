@@ -54,6 +54,8 @@ add_library(nexus_ui STATIC
   src/app/palette.h
   src/app/screenshot_paste.cpp
   src/app/screenshot_paste.h
+  src/app/source_control_model.cpp
+  src/app/source_control_model.h
   src/app/workspace_tools.cpp
   src/app/workspace_tools.h
   src/app/sprite_manifest.cpp
@@ -83,6 +85,8 @@ add_executable(nexus WIN32
   src/app/provider_marks_font.h
   src/app/row_heights.cpp
   src/app/row_heights.h
+  src/app/source_control_view.cpp
+  src/app/source_control_view.h
   src/app/sprite_store.cpp
   src/app/sprite_store.h
   src/app/theme.cpp

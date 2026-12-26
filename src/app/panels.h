@@ -11,6 +11,7 @@
 #include <app/floor_view.h>
 #include <app/row_heights.h>
 #include <app/screenshot_paste.h>
+#include <app/source_control_view.h>
 #include <app/win_shell.h>
 #include <app/windows.h>
 #include <app/workspace_tools.h>
@@ -74,10 +75,14 @@ class Panels {
   AgentWindows agent_windows_;
   WorkspaceTools tools_;
   EditorTabState editor_state_;
+  SourceControlView source_control_;
+  EditorTabState source_control_state_;
   bool demo_ = false;
   bool reset_layout_ = false;
   int focus_in_ = 2;                        // frames until the prompt takes the keyboard
   bool new_layout_ = false;                 // then also bring the first tabs to the front
+  bool floor_first_ = false;                // and Floor before the tab docked beside it
+  bool first_draw_ = true;
 
   // Command
   std::string prompt_, steering_, workspace_draft_, lead_, submit_error_, workspace_error_;

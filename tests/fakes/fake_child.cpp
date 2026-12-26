@@ -82,6 +82,10 @@ int main() {
     fake::out("a\xFF" "b\n");
     return 0;
   }
+  if (mode == "raw-bytes") {
+    fake::out(std::string_view("a\r\n\n\0b", 6));
+    return 0;
+  }
   if (mode == "long-line") {
     fake::out("before\n" + std::string(1024 * 1024, 'k') + "\n");
     fake::out(std::string(16 * 1024 * 1024 + 16, 'x') + "\nafter\n");

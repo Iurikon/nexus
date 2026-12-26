@@ -209,6 +209,9 @@ void TerminalView::draw(const std::filesystem::path& workspace) {
       if (ctrl && ImGui::IsKeyPressed(ImGuiKey_C, false) && selected)
         ImGui::SetClipboardText(selected_text(screen, selection.first, selection.second).c_str());
       if (status.phase == TerminalPhase::running) {
+        // rlImGui gates character events on WantCaptureKeyboard, which a
+        // focused NoNavInputs child does not set on its own.
+        ImGui::SetNextFrameWantCaptureKeyboard(true);
         std::string bytes;
         if (ctrl && (ImGui::IsKeyPressed(ImGuiKey_V, false) || ImGui::IsKeyPressed(ImGuiKey_Insert, false))) {
           if (ImGui::IsKeyPressed(ImGuiKey_V, false)) bytes = paste_text(screen.bracketed_paste());

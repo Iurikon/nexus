@@ -20,6 +20,9 @@ struct ProcessSpec {
   std::chrono::milliseconds idle_timeout{0};    // no output for this long; 0: none
   std::chrono::milliseconds total_timeout{0};   // 0: none
   std::function<bool()> waiting;                 // pauses limits while a permission prompt is open
+  // Set: gets every stdout chunk exactly as read, on the calling thread, and
+  // on_line is never called. Chunk limits mean nothing.
+  std::function<void(std::string_view bytes)> on_bytes;
 };
 
 struct ProcessExit {

@@ -544,7 +544,8 @@ ProcessExit ProcessInput::run(const ProcessSpec& spec, std::stop_token stop,
     if (input && !child.in.is_open()) input->end();
     if (const auto bytes = child.out.take_result()) {
       last_output = Clock::now();
-      lines.add({out_buffer.data(), *bytes});
+      if (spec.on_bytes) spec.on_bytes({out_buffer.data(), *bytes});
+      else lines.add({out_buffer.data(), *bytes});
     }
     if (child.out.is_open() && !child.out.pending()) child.out.read(out_buffer.data(), kPipeBytes);
     if (const auto bytes = child.err.take_result()) {
@@ -607,7 +608,7 @@ ProcessExit ProcessInput::run(const ProcessSpec& spec, std::stop_token stop,
     result.code = static_cast<int>(code);
   }
   end_job(child);
-  if (result.reason == Reason::exited) lines.finish();
+  if (result.reason == Reason::exited && !spec.on_bytes) lines.finish();
   result.stderr_tail = finished_tail(std::move(tail), tail_cut);
   return result;
 }

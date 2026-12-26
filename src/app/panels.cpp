@@ -13,6 +13,7 @@
 #include <app/agent_windows.h>
 #include <app/chrome.h>
 #include <app/markdown_view.h>
+#include <app/source_control_model.h>
 #include <app/theme.h>
 
 namespace nexus::app {
@@ -210,11 +211,11 @@ ImGuiDockNode* find_central_node(ImGuiID dockspace) {
   return central_node(ImGui::DockBuilderGetNode(dockspace));
 }
 
-// A user-docked panel in the centre needs a tab bar too.
+// A user-docked panel in the centre needs a tab bar too. The tools ask for theirs themselves.
 bool centre_has_other_window(ImGuiDockNode* centre) {
   for (ImGuiWindow* window : centre->Windows) {
     const std::string_view name(window->Name);
-    if (name != "Floor" && name != kEditorWindowName) return true;
+    if (name != "Floor" && name != kEditorWindowName && name != kSourceControlWindowName) return true;
   }
   return false;
 }
@@ -286,8 +287,9 @@ void draw_report(const RunState& run, const Report& report) {
 
 Panels::Panels(Session& session, FloorView& floor, void* window, std::string selected, bool demo)
     : session_(session), floor_(floor), window_(window), selected_(std::move(selected)),
-      tools_(!demo), demo_(demo), workspace_draft_(session.workspace()) {
+      tools_(!demo), source_control_(demo), demo_(demo), workspace_draft_(session.workspace()) {
   tools_.set_workspace(path_from_utf8(session_.workspace()));
+  source_control_.set_workspace(path_from_utf8(session_.workspace()));
 }
 
 std::string Panels::agent_name(const std::string& id) const {
@@ -328,12 +330,23 @@ void Panels::draw(std::int64_t now_ms) {
                    ImGuiWindowFlags_NoNavFocus | ImGuiWindowFlags_NoBackground);
   ImGui::PopStyleVar();
   const ImGuiID dockspace = ImGui::GetID("dock");
+  if (std::exchange(first_draw_, false)) {   // before dock_layout, which writes a place itself
+    const bool saved_place = ImGui::FindWindowSettingsByID(ImHashStr(kSourceControlWindowName)) != nullptr;
+    source_control_state_ = source_control_start(demo_, saved_place);
+    floor_first_ = source_control_state_.dock_pending;
+  }
   if (reset_layout_ || !ImGui::DockBuilderGetNode(dockspace)) {
     dock_layout(dockspace);
     if (editor_state_.open) request_editor_layout_reset(editor_state_);
+    source_control_state_ = source_control_reset(demo_, source_control_state_);
+    floor_first_ = source_control_state_.dock_pending;
   }
   reset_layout_ = false;
-  sync_centre_flags(find_central_node(dockspace), begin_editor_tab_frame(editor_state_).show_tab_bar);
+  const auto centre_tab_bar = [&] {
+    return begin_editor_tab_frame(editor_state_).show_tab_bar ||
+           begin_editor_tab_frame(source_control_state_).show_tab_bar;
+  };
+  sync_centre_flags(find_central_node(dockspace), centre_tab_bar());
   ImGui::PushStyleColor(ImGuiCol_Border, rgba(void_blue));   // the gaps between the panels
   ImGui::DockSpace(dockspace, {0, 0}, ImGuiDockNodeFlags_NoWindowMenuButton);
   ImGui::PopStyleColor();
@@ -360,22 +373,24 @@ void Panels::draw(std::int64_t now_ms) {
   const std::string before_subagents = selected_;
   agent_windows_.draw(session_.run(), session_.config(), now_ms_, selected_);
   if (!selected_.empty() && selected_ != before_subagents) focus_reports_ = true;
-  const EditorTabFrame tab = begin_editor_tab_frame(editor_state_);
-  ImGuiDockNode* centre = find_central_node(dockspace);
-  sync_centre_flags(centre, tab.show_tab_bar);
-  if (tab.open) {
-    if (tab.dock_to_centre && centre) {
-      ImGui::DockBuilderDockWindow(kEditorWindowName, centre->ID);
-      centre = find_central_node(dockspace);
+  sync_centre_flags(find_central_node(dockspace), centre_tab_bar());
+  // Both tools are tabs beside Floor and are docked, drawn, focused and observed alike.
+  const auto centre_tab = [dockspace](EditorTabState& state, const char* name, const auto& draw_window) {
+    const EditorTabFrame tab = begin_editor_tab_frame(state);
+    if (!tab.open) return;
+    if (const ImGuiDockNode* centre = find_central_node(dockspace); tab.dock_to_centre && centre) {
+      ImGui::DockBuilderDockWindow(name, centre->ID);
     }
-    bool editor_open = true;
-    tools_.draw_editor(editor_open);
-    if (editor_open && tab.focus) ImGui::SetWindowFocus(kEditorWindowName);
+    bool open = true;
+    draw_window(open);
+    if (open && tab.focus) ImGui::SetWindowFocus(name);
     const ImGuiDockNode* current = find_central_node(dockspace);
-    const ImGuiWindow* editor = ImGui::FindWindowByName(kEditorWindowName);
-    observe_editor_tab(editor_state_, editor_open,
-                       editor_open && current && editor && editor->DockNode == current);
-  }
+    const ImGuiWindow* window = ImGui::FindWindowByName(name);
+    observe_editor_tab(state, open, open && current && window && window->DockNode == current);
+  };
+  centre_tab(source_control_state_, kSourceControlWindowName,
+             [&](bool& open) { source_control_.draw(open, session_.busy(), now_ms_); });
+  centre_tab(editor_state_, kEditorWindowName, [&](bool& open) { tools_.draw_editor(open); });
   close_question();
   dirty_question();
 
@@ -384,6 +399,7 @@ void Panels::draw(std::int64_t now_ms) {
       for (const char* name : {"Tasks", "Agent"}) ImGui::SetWindowFocus(name);
     }
     new_layout_ = false;
+    if (std::exchange(floor_first_, false) && !editor_state_.open) ImGui::SetWindowFocus("Floor");
     ImGui::SetWindowFocus("Command");
     focus_prompt_ = true;
   }
@@ -410,6 +426,7 @@ void Panels::dock_layout(unsigned dockspace) {
   }
   ImGui::DockBuilderDockWindow("Floor", centre);
   ImGui::DockBuilderDockWindow(kEditorWindowName, centre);
+  ImGui::DockBuilderDockWindow(kSourceControlWindowName, centre);
   ImGui::DockBuilderDockWindow("Command", bottom);
   ImGui::DockBuilderDockWindow("Tasks", left);
   ImGui::DockBuilderDockWindow("Running Subagents", left);
@@ -443,6 +460,7 @@ void Panels::floor_panel() {
       agent_windows_.menu();
       if (ImGui::BeginMenu("View")) {
         if (ImGui::MenuItem("Code Editor")) request_editor_open(editor_state_);
+        if (ImGui::MenuItem(kSourceControlWindowName)) request_editor_open(source_control_state_);
         ImGui::EndMenu();
       }
       ImGui::EndMenuBar();
@@ -489,6 +507,7 @@ void Panels::commit_workspace(const std::string& path) {
   workspace_draft_ = session_.workspace();
   if (previous != session_.workspace()) {
     tools_.set_workspace(path_from_utf8(session_.workspace()));
+    source_control_.set_workspace(path_from_utf8(session_.workspace()));
     clear_attachment_state();
   }
 }
