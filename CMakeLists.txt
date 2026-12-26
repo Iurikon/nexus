@@ -52,6 +52,8 @@ add_library(nexus_ui STATIC
   src/app/markdown.cpp
   src/app/markdown.h
   src/app/palette.h
+  src/app/prompt_notice.cpp
+  src/app/prompt_notice.h
   src/app/screenshot_paste.cpp
   src/app/screenshot_paste.h
   src/app/source_control_model.cpp

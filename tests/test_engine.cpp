@@ -578,6 +578,30 @@ struct Rig {
   }
 };
 
+std::string first_plan_prompt(Rig& rig) {
+  rig.on("lead", P::plan, ok(plan_reply("It is a weather app.")));
+  REQUIRE(rig.run());
+  const auto plans = rig.turns("lead", P::plan);
+  REQUIRE(plans.size() == 1);
+  return plans.front()->prompt;
+}
+
+std::string prompt_section(const std::string& prompt, const std::string& title) {
+  const std::string heading = "\n## " + title + "\n\n";
+  const std::size_t start = prompt.find(heading);
+  REQUIRE(start != std::string::npos);
+  const std::size_t body = start + heading.size();
+  const std::size_t end = prompt.find("\n## ", body);
+  return "\n" + prompt.substr(body, end - body);
+}
+
+std::string equal_providers_bullet(const std::string& names) {
+  return "\n- Treat " + names +
+         " as equals: any of them can take any role, including design, implementation and "
+         "review. Do not limit one of them to tests or other minor work, and vary who gets "
+         "which role from plan to plan.\n";
+}
+
 }  // namespace
 
 // --- start ----------------------------------------------------------------------------------
@@ -668,6 +692,50 @@ TEST_CASE("N1: a plan with a reply and no tasks is the answer") {
   CHECK(has(prompt, "13"));
   REQUIRE_FALSE(plan_roles().empty());
   for (const std::string& role : plan_roles()) CHECK(has(prompt, role));
+}
+
+TEST_CASE("equal providers rule follows the sharing bullet in settings order") {
+  Rig rig;
+  rig.providers[2] = {"gemini", "Gemini", true};
+  std::rotate(rig.providers.begin(), rig.providers.begin() + 2, rig.providers.end());
+
+  const std::string rules = prompt_section(first_plan_prompt(rig), "Rules");
+  const std::size_t share = rules.find("\n- Share the work between the providers.");
+  REQUIRE(share != std::string::npos);
+  const std::size_t next_line = rules.find('\n', share + 1);
+  REQUIRE(next_line != std::string::npos);
+  const std::string expected = equal_providers_bullet("`gemini`, `claude` and `codex`");
+  CHECK(rules.find(expected) == next_line);
+  CHECK(rules.find(" as equals:") == rules.rfind(" as equals:"));
+}
+
+TEST_CASE("equal providers rule omits an unavailable provider") {
+  Rig rig;
+  rig.providers[1].available = false;
+  rig.providers[2] = {"gemini", "Gemini", true};
+
+  const std::string rules = prompt_section(first_plan_prompt(rig), "Rules");
+  CHECK(has(rules, equal_providers_bullet("`claude` and `gemini`")));
+}
+
+TEST_CASE("equal providers rule is absent with only one usable provider") {
+  Rig rig;
+  rig.providers[1].available = false;
+  rig.providers[2] = {"gemini", "Gemini", false};
+
+  const std::string rules = prompt_section(first_plan_prompt(rig), "Rules");
+  CHECK_FALSE(has(rules, " as equals:"));
+}
+
+TEST_CASE("equal providers rule leaves DeepSeek in the Providers section") {
+  Rig rig;
+  rig.providers.push_back({"gemini", "Gemini", true});
+
+  const std::string prompt = first_plan_prompt(rig);
+  CHECK(has(prompt_section(prompt, "Providers"), "\n- `deepseek`: DeepSeek\n"));
+  const std::string rules = prompt_section(prompt, "Rules");
+  CHECK(has(rules, equal_providers_bullet("`claude`, `codex` and `gemini`")));
+  CHECK(rules.find(" as equals:") == rules.rfind(" as equals:"));
 }
 
 TEST_CASE("N2: a task starts after its dependency and is told its result") {

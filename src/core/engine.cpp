@@ -244,6 +244,23 @@ std::string role_line(const std::string& role) {
   return "`" + role + "`";
 }
 
+// The rule that keeps the lead from typecasting a provider. Empty with fewer than two equals.
+std::string equal_providers_rule(const std::vector<const ProviderStatus*>& providers) {
+  std::vector<std::string> equals;
+  for (const ProviderStatus* provider : providers) {
+    if (provider->id == "claude" || provider->id == "codex" || provider->id == "gemini") {
+      equals.push_back("`" + provider->id + "`");
+    }
+  }
+  if (equals.size() < 2) return {};
+  const std::string last = equals.back();
+  equals.pop_back();
+  return "Treat " + joined(equals) + " and " + last +
+         " as equals: any of them can take any role, including design, implementation and "
+         "review. Do not limit one of them to tests or other minor work, and vary who gets "
+         "which role from plan to plan.";
+}
+
 std::string plan_prompt(const Run& run, const std::vector<const ProviderStatus*>& providers) {
   std::vector<std::string> available, roles;
   for (const ProviderStatus* provider : providers) {
@@ -265,20 +282,23 @@ std::string plan_prompt(const Run& run, const std::vector<const ProviderStatus*>
   out += section("Request of the user", run.request.prompt);
   out += section("Providers", bullets(available));
   out += section("Roles", bullets(roles));
-  out += section(
-      "Rules",
-      bullets(
-          {"Answer small requests yourself in `reply`, with no tasks. Otherwise use the fewest "
-           "tasks that cover the request, at most " +
-               std::to_string(run.limits.max_tasks) + ".",
-           "Instructions must stand alone: an agent sees only its own task and the results of "
-           "the tasks it depends on, not the request of the user and not this plan.",
-           "Share the work between the providers. Have work reviewed by a different provider "
-           "than the one that wrote it.",
-           "Writers that may run at the same time need separate `paths`. Paths are folders or "
-           "files relative to the workspace. An empty list means the whole workspace.",
-           "A task that needs reviewed work depends on the review, not on the work.",
-           "For software: design, then tests, then implementation, then review."}));
+  std::vector<std::string> rules = {
+      "Answer small requests yourself in `reply`, with no tasks. Otherwise use the fewest "
+      "tasks that cover the request, at most " +
+          std::to_string(run.limits.max_tasks) + ".",
+      "Instructions must stand alone: an agent sees only its own task and the results of "
+      "the tasks it depends on, not the request of the user and not this plan.",
+      "Share the work between the providers. Have work reviewed by a different provider "
+      "than the one that wrote it."};
+  if (std::string equals = equal_providers_rule(providers); !equals.empty()) {
+    rules.push_back(std::move(equals));
+  }
+  rules.insert(rules.end(),
+               {"Writers that may run at the same time need separate `paths`. Paths are folders or "
+                "files relative to the workspace. An empty list means the whole workspace.",
+                "A task that needs reviewed work depends on the review, not on the work.",
+                "For software: design, then tests, then implementation, then review."});
+  out += section("Rules", bullets(rules));
   out += section(
       "Your answer",
       "One JSON object and nothing around it:\n"

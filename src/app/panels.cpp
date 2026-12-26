@@ -51,9 +51,21 @@ std::string_view prompt_state_text(PromptState state) {
   return "";
 }
 
-bool prompt_expired(const UserPrompt& prompt, std::int64_t now_ms) {
-  return prompt.deadline_ms > 0 && prompt.deadline_ms <= now_ms;
+// "About 42 s remaining", or the state of a prompt without a deadline.
+std::string prompt_time_text(const UserPrompt& prompt, std::int64_t now_ms) {
+  if (prompt.deadline_ms <= 0) return std::string(prompt_state_text(prompt.state));
+  const auto seconds = 1 + (prompt.deadline_ms - now_ms - 1) / 1000;
+  return (prompt.kind == PromptKind::question ? "" : "About ") + std::to_string(seconds) + " s remaining";
 }
+
+// The live contract supplies the complete, bounded and redacted preview.
+bool has_preview(const UserPrompt& prompt) {
+  return !prompt.text.empty() && (prompt.kind != PromptKind::command || !prompt.cwd.empty());
+}
+
+constexpr float kAllowWidth = 104, kDenyWidth = 76, kReplyHeight = 70;   // at 100%
+constexpr const char* kCommandWarning = "Commands are not limited to the task's folders";
+constexpr const char* kNoPreview = "Request details unavailable";
 
 // "Running" from "running".
 std::string title_case(std::string_view name) {
@@ -220,6 +232,81 @@ bool centre_has_other_window(ImGuiDockNode* centre) {
   return false;
 }
 
+constexpr const char* kNoticeCard = "Prompt notice";
+constexpr const char* kNoticeStrip = "Prompt notice strip";
+
+// Puts the notice above all panels and below open menus, popups and dialogs. raised: a panel that
+// comes above the other panels, null if none. False: there is no notice.
+bool sort_windows(ImGuiContext& context, const ImGuiWindow* raised) {
+  const ImGuiWindow* const card = ImGui::FindWindowByName(kNoticeCard);
+  const ImGuiWindow* const strip = ImGui::FindWindowByName(kNoticeStrip);
+  if (!(card && card->Active) && !(strip && strip->Active)) return false;
+  const auto rank = [&](const ImGuiWindow* window) {   // children stay with their window
+    const ImGuiWindow* const root = window->RootWindow;
+    if (root == card || root == strip) return 2;
+    if (root->Active && (root->Flags & ImGuiWindowFlags_Popup)) return 3;
+    return raised && root->RootWindowDockTree == raised->RootWindowDockTree ? 1 : 0;
+  };
+  std::ranges::stable_sort(context.Windows, {}, rank);
+  return true;
+}
+
+// After ImGui has ended the frame, because a click on a panel raises that panel only then.
+void order_notice(ImGuiContext* context, ImGuiContextHook*) { sort_windows(*context, nullptr); }
+
+// While Ctrl+Tab is held, ImGui draws the chosen panel after all windows, so also over the notice.
+// For the time of Render() the panel gets its place under the notice in the normal order instead.
+struct ChosenPanel {
+  ImGuiWindow* window = nullptr;            // null: nothing to restore
+  ImGuiWindowFlags flags = 0;
+  std::vector<ImGuiWindow*> order;
+};
+ChosenPanel g_chosen;
+
+void lower_chosen_panel(ImGuiContext* context, ImGuiContextHook*) {
+  ImGuiWindow* const chosen = context->NavWindowingTarget;
+  if (!chosen) return;
+  g_chosen.order.assign(context->Windows.begin(), context->Windows.end());
+  if (!sort_windows(*context, chosen)) return;
+  g_chosen.window = chosen;
+  g_chosen.flags = chosen->Flags;
+  chosen->Flags |= ImGuiWindowFlags_NoBringToFrontOnFocus;   // Render() then does not draw it last
+}
+
+void restore_chosen_panel(ImGuiContext* context, ImGuiContextHook*) {
+  if (!g_chosen.window) return;
+  g_chosen.window->Flags = g_chosen.flags;
+  std::ranges::copy(g_chosen.order, context->Windows.begin());
+  g_chosen.window = nullptr;
+}
+
+// While the user is elsewhere, the notice is the last window that ImGui falls back to when the
+// focused one closes, and it forgets its focused button, so that Enter presses none on return.
+void yield_focus(ImGuiWindow* window) {
+  ImGuiContext& context = *ImGui::GetCurrentContext();
+  if (context.NavWindow && context.NavWindow->RootWindow == window) return;
+  auto& order = context.WindowsFocusOrder;
+  std::rotate(order.begin(), order.begin() + window->FocusOrder, order.begin() + window->FocusOrder + 1);
+  for (int i = 0; i < order.Size; ++i) order[i]->FocusOrder = static_cast<short>(i);
+  window->NavLastIds[0] = 0;
+  window->NavLastChildNavWindow = nullptr;
+}
+
+// Makes the last text the place where the keyboard enters a window, instead of a button.
+void keyboard_entry() {
+  const ImRect box(ImGui::GetItemRectMin(), ImGui::GetItemRectMax());
+  const ImGuiID id = ImGui::GetID("##entry");
+  ImGui::ItemAdd(box, id);
+  ImGui::RenderNavCursor(box, id);
+}
+
+// A window that ImGui still measures is not on the screen yet.
+bool still_measuring(const ImGuiWindow* window) {
+  return std::ranges::any_of(ImGui::GetCurrentContext()->Windows, [window](const ImGuiWindow* part) {
+    return part->Active && part->RootWindow == window && part->HiddenFramesCannotSkipItems > 0;
+  });
+}
+
 void sync_centre_flags(ImGuiDockNode* centre, bool show_tab_bar) {
   if (!centre) return;
   ImGuiDockNodeFlags flags = centre->LocalFlags | ImGuiDockNodeFlags_NoCloseButton;
@@ -290,6 +377,15 @@ Panels::Panels(Session& session, FloorView& floor, void* window, std::string sel
       tools_(!demo), source_control_(demo), demo_(demo), workspace_draft_(session.workspace()) {
   tools_.set_workspace(path_from_utf8(session_.workspace()));
   source_control_.set_workspace(path_from_utf8(session_.workspace()));
+  const auto add_hook = [](ImGuiContextHookType type, ImGuiContextHookCallback callback) {
+    ImGuiContextHook hook;
+    hook.Type = type;
+    hook.Callback = callback;
+    ImGui::AddContextHook(ImGui::GetCurrentContext(), &hook);
+  };
+  add_hook(ImGuiContextHookType_EndFramePost, order_notice);
+  add_hook(ImGuiContextHookType_RenderPre, lower_chosen_panel);
+  add_hook(ImGuiContextHookType_RenderPost, restore_chosen_panel);
 }
 
 std::string Panels::agent_name(const std::string& id) const {
@@ -403,6 +499,7 @@ void Panels::draw(std::int64_t now_ms) {
     ImGui::SetWindowFocus("Command");
     focus_prompt_ = true;
   }
+  prompt_notice_window(dockspace);
 }
 
 void Panels::dock_layout(unsigned dockspace) {
@@ -783,7 +880,7 @@ void Panels::command_panel() {
       const RunState& run = session_.run();
       const auto pending = session_.busy() && !stopping_ && !run.viewing_history
           ? std::ranges::count_if(run.prompts, [&](const UserPrompt& prompt) {
-              return prompt.state == PromptState::pending && !prompt_expired(prompt, now_ms_);
+              return prompt_actionable(prompt, now_ms_);
             })
           : 0;
       const std::string label = pending > 0 ? "User prompts (" + std::to_string(pending) + ")"
@@ -812,14 +909,88 @@ void Panels::stop_button(bool modal, float width, float height) {
   ImGui::EndDisabled();
 }
 
+void Panels::prompt_title(const UserPrompt& prompt, const std::string& state, float wrap_x) {
+  const std::string name = agent_name(prompt.agent);
+  const std::string agent = name == prompt.agent ? name : name + " (" + prompt.agent + ")";
+  ImGui::BeginGroup();
+  ImGui::PushTextWrapPos(wrap_x);
+  ImGui::TextColored(rgba(gold_light), "%s", (std::string(prompt_kind_text(prompt.kind)) + " · " + agent).c_str());
+  ImGui::PopTextWrapPos();
+  small_text(ivory_shade, provider_label(session_.config(), prompt.provider) + " · " + state);
+  ImGui::EndGroup();
+}
+
+void Panels::prompt_decision(const UserPrompt& prompt, bool locked, std::optional<PromptSubmission>& submission) {
+  ImGui::BeginDisabled(locked || submission.has_value());
+  ImGui::BeginDisabled(!has_preview(prompt));
+  if (cut_button("Allow once", ButtonKind::normal, {px(kAllowWidth), px(32)})) {
+    submission = {prompt.id, PromptAction::approve_once};
+  }
+  ImGui::EndDisabled();
+  ImGui::SameLine();
+  if (cut_button("Deny", ButtonKind::normal, {px(kDenyWidth), px(32)})) {
+    submission = {prompt.id, PromptAction::deny};
+  }
+  ImGui::EndDisabled();
+}
+
+// max_height limits the literal request, which then scrolls. 0 shows all of it.
+void Panels::prompt_request(const UserPrompt& prompt, float max_height) {
+  if (!has_preview(prompt)) {
+    wrapped(palette::error, kNoPreview);
+    return;
+  }
+  if (prompt.kind != PromptKind::question) {
+    draw_code("request", prompt.text, {}, max_height);   // literal, so that formatting hides nothing
+  } else if (max_height <= 0) {
+    wrapped(ivory, prompt.text);
+  } else {
+    ImGui::SetNextWindowSizeConstraints({0, 0}, {FLT_MAX, max_height});
+    if (ImGui::BeginChild("##question", {0, 0}, ImGuiChildFlags_AutoResizeY)) wrapped(ivory, prompt.text);
+    ImGui::EndChild();
+  }
+  if (!prompt.cwd.empty()) small_text(ivory_shade, ICON_FA_FOLDER_OPEN "  " + prompt.cwd, true);
+  if (prompt.kind == PromptKind::command) small_text(gold_light, kCommandWarning, true);
+}
+
+void Panels::prompt_reply_field(const UserPrompt& prompt, bool locked) {
+  auto& response = prompt_responses_[prompt.id];
+  ImGui::BeginDisabled(locked || !has_preview(prompt));
+  wrapped(ivory_shade, "Reply");
+  ImGui::InputTextMultiline("##reply", &response.reply, {-1, px(kReplyHeight)}, ImGuiInputTextFlags_WordWrap);
+  if (ImGui::IsItemEdited()) response.error.clear();
+  ImGui::EndDisabled();
+}
+
+void Panels::prompt_reply_button(const UserPrompt& prompt, bool locked,
+                                 std::optional<PromptSubmission>& submission) {
+  const bool blank = prompt_responses_[prompt.id].reply.find_first_not_of(" \t\r\n") == std::string::npos;
+  ImGui::BeginDisabled(locked || submission.has_value() || blank || !has_preview(prompt));
+  if (cut_button("Send reply", ButtonKind::main, {0, px(32)})) submission = {prompt.id, PromptAction::answer};
+  ImGui::EndDisabled();
+}
+
+const std::string* Panels::prompt_error(const UserPrompt& prompt) const {
+  const auto response = prompt_responses_.find(prompt.id);
+  if (response == prompt_responses_.end() || response->second.error.empty()) return nullptr;
+  return &response->second.error;
+}
+
+// Session can pump and change the prompt list when it consumes a response.
+void Panels::send_response(const PromptSubmission& submission) {
+  const auto& [id, action] = submission;
+  auto& response = prompt_responses_[id];
+  const std::string_view answer = action == PromptAction::answer ? response.reply : std::string_view{};
+  if (session_.respond_to_prompt(id, action, answer, response.error)) prompt_responses_.erase(id);
+}
+
 void Panels::user_prompts_tab() {
   const bool modal = command_modal_active();
   if (session_.busy()) stop_button(modal, px(100), px(26));
 
   const RunState& run = session_.run();
   const bool live = session_.busy() && run.live && !run.viewing_history;
-  // Session can pump and change the prompt list when it consumes a response.
-  std::optional<std::pair<std::string, PromptAction>> submission;
+  std::optional<PromptSubmission> submission;
   if (ImGui::BeginChild("##user_prompt_cards", {0, 0})) {
     if (run.prompts.empty()) {
       wrapped(ivory_shade, live ? "No requests or questions yet." : "No user prompts for this run.");
@@ -835,94 +1006,192 @@ void Panels::user_prompts_tab() {
       const UserPrompt& prompt = *card;
       ImGui::PushID(prompt.id.c_str());
       ImGui::Separator();
-      const std::string name = agent_name(prompt.agent);
-      const std::string agent = name == prompt.agent ? name : name + " (" + prompt.agent + ")";
-      const bool pending = live && prompt.state == PromptState::pending;
-      const bool expired = pending && prompt_expired(prompt, now_ms_);
+      const bool actionable = live && prompt_actionable(prompt, now_ms_);
+      const bool expired = live && prompt.state == PromptState::pending && !actionable;
       const bool question = prompt.kind == PromptKind::question;
-      // The live contract supplies the complete, bounded and redacted preview.
-      const bool has_preview = !prompt.text.empty() &&
-                               (prompt.kind != PromptKind::command || !prompt.cwd.empty());
-      std::string state(prompt_state_text(prompt.state));
-      if (expired) {
-        state = "Deadline reached";
-      } else if (pending && prompt.deadline_ms > 0) {
-        const auto seconds = 1 + (prompt.deadline_ms - now_ms_ - 1) / 1000;
-        state = (question ? "" : "About ") + std::to_string(seconds) + " s remaining";
-      }
+      const bool locked = stopping_ || modal;
+      const std::string state = expired      ? "Deadline reached"
+                                : actionable ? prompt_time_text(prompt, now_ms_)
+                                             : std::string(prompt_state_text(prompt.state));
       // The answer to a request stands beside its title: the panel is low, and buttons under a
       // long request would be out of sight.
-      const bool decides = pending && !expired && !question;
-      const float allow_w = px(104), deny_w = px(76);
-      const float buttons_w = decides ? allow_w + deny_w + ImGui::GetStyle().ItemSpacing.x : 0;
+      const bool decides = actionable && !question;
+      const float buttons_w =
+          decides ? px(kAllowWidth) + px(kDenyWidth) + ImGui::GetStyle().ItemSpacing.x : 0;
       const float row_x = ImGui::GetCursorPosX(), row_w = ImGui::GetContentRegionAvail().x;
       const bool beside = decides && row_w - buttons_w >= px(220);
-      ImGui::BeginGroup();
-      ImGui::PushTextWrapPos(beside ? row_x + row_w - buttons_w - px(12) : 0);
-      ImGui::TextColored(rgba(gold_light), "%s", (std::string(prompt_kind_text(prompt.kind)) + " · " + agent).c_str());
-      ImGui::PopTextWrapPos();
-      small_text(ivory_shade, provider_label(session_.config(), prompt.provider) + " · " + state);
-      ImGui::EndGroup();
+      prompt_title(prompt, state, beside ? row_x + row_w - buttons_w - px(12) : 0);
       if (decides) {
         if (beside) ImGui::SameLine(row_x + row_w - buttons_w);
-        ImGui::BeginDisabled(stopping_ || modal || submission.has_value());
-        ImGui::BeginDisabled(!has_preview);
-        if (cut_button("Allow once", ButtonKind::normal, {allow_w, px(32)})) {
-          submission.emplace(prompt.id, PromptAction::approve_once);
-        }
-        ImGui::EndDisabled();
-        ImGui::SameLine();
-        if (cut_button("Deny", ButtonKind::normal, {deny_w, px(32)})) {
-          submission.emplace(prompt.id, PromptAction::deny);
-        }
-        ImGui::EndDisabled();
+        prompt_decision(prompt, locked, submission);
       }
-
-      if (pending && !expired) {
-        if (has_preview) {
-          if (question) {
-            wrapped(ivory, prompt.text);
-          } else {
-            draw_code("request", prompt.text);   // literal, so that formatting hides nothing
-          }
-          if (!prompt.cwd.empty()) small_text(ivory_shade, ICON_FA_FOLDER_OPEN "  " + prompt.cwd, true);
-          if (prompt.kind == PromptKind::command) {
-            small_text(gold_light, "Commands are not limited to the task's folders", true);
-          }
-        } else {
-          wrapped(palette::error, "Request details unavailable");
-        }
-
-        ImGui::BeginDisabled(stopping_ || modal || submission.has_value());
+      if (actionable) {
+        prompt_request(prompt, 0);
         if (question) {
-          auto& response = prompt_responses_[prompt.id];
-          ImGui::BeginDisabled(!has_preview);
-          wrapped(ivory_shade, "Reply");
-          ImGui::InputTextMultiline("##reply", &response.reply, {-1, px(70)}, ImGuiInputTextFlags_WordWrap);
-          if (ImGui::IsItemEdited()) response.error.clear();
-          ImGui::BeginDisabled(response.reply.find_first_not_of(" \t\r\n") == std::string::npos);
-          if (cut_button("Send reply", ButtonKind::main)) submission.emplace(prompt.id, PromptAction::answer);
-          ImGui::EndDisabled();
-          ImGui::EndDisabled();
+          prompt_reply_field(prompt, locked || submission.has_value());
+          prompt_reply_button(prompt, locked, submission);
         }
-        ImGui::EndDisabled();
       }
-      const auto response = prompt_responses_.find(prompt.id);
-      if (!run.viewing_history && response != prompt_responses_.end() && !response->second.error.empty()) {
-        wrapped(palette::error, response->second.error);
+      if (const std::string* const problem = prompt_error(prompt); problem && !run.viewing_history) {
+        wrapped(palette::error, *problem);
       }
       ImGui::PopID();
     }
   }
   ImGui::EndChild();
-
-  if (submission) {
-    const auto& [id, action] = *submission;
-    auto& response = prompt_responses_[id];
-    const std::string_view answer = action == PromptAction::answer ? response.reply : std::string_view{};
-    if (session_.respond_to_prompt(id, action, answer, response.error)) prompt_responses_.erase(id);
-  }
+  if (submission) send_response(*submission);
 }
+
+// --- Prompt notice -----------------------------------------------------------------
+
+// The oldest waiting prompt over the app, whichever tab is open.
+void Panels::prompt_notice_window(unsigned dockspace) {
+  const RunState& run = session_.run();
+  PromptNoticeView view = prompt_notice(notice_, run, session_.busy(), stopping_, now_ms_);
+  const bool card = view.mode == PromptNoticeMode::card;
+  if (!card || notice_drawn_ != view.id) notice_frames_ = 0;
+  notice_drawn_ = view.id;
+  // Time that passes before the card is on the screen does not count, however long a frame takes.
+  if (notice_frames_ < 2) view.armed = false;
+  const auto prompt = std::ranges::find(run.prompts, view.id, &UserPrompt::id);
+  if (view.mode == PromptNoticeMode::hidden || prompt == run.prompts.end()) return;
+
+  const std::string waiting = view.waiting == 1 ? "1 request waits for you"
+                                                : std::to_string(view.waiting) + " requests wait for you";
+  const ImVec2 pad = card ? ImVec2(px(18), px(14)) : ImVec2(px(16), px(7));
+  const float show_w = px(70), bell_w = px(26);
+  const ImGuiViewport* const viewport = ImGui::GetMainViewport();
+  const float margin = px(12), room = viewport->WorkSize.x - 2 * margin;
+  const float width = std::round(std::min(
+      room, card ? px(560) : 2 * pad.x + bell_w + ImGui::CalcTextSize(waiting.c_str()).x + px(16) + show_w));
+
+  // Under the tabs and the menu of the centre, so that those stay in reach.
+  ImVec2 at{viewport->WorkPos.x + (viewport->WorkSize.x - width) / 2, viewport->WorkPos.y + margin};
+  if (const ImGuiDockNode* const centre = find_central_node(dockspace)) {
+    const int bars = centre->IsNoTabBar() || centre->IsHiddenTabBar() ? 1 : 2;
+    at = {centre->Pos.x + (centre->Size.x - width) / 2,
+          centre->Pos.y + static_cast<float>(bars) * ImGui::GetFrameHeight() + px(10)};
+  }
+  const float left = viewport->WorkPos.x + margin;
+  at.x = std::round(std::clamp(at.x, left, std::max(left, left + room - width)));
+  const float bottom = viewport->WorkPos.y + viewport->WorkSize.y - margin;
+  const float max_height = std::round(viewport->WorkSize.y * 0.6f);
+  at.y = std::round(std::min(at.y, bottom - max_height));   // the whole card fits, also in a low centre
+
+  ImGui::SetNextWindowPos(at);
+  ImGui::SetNextWindowSizeConstraints({width, 0}, {width, max_height});
+  ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, pad);
+  ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0);
+  ImGui::PushStyleVar(ImGuiStyleVar_WindowMinSize, ImVec2(1, 1));
+  const bool visible = ImGui::Begin(
+      card ? kNoticeCard : kNoticeStrip, nullptr,
+      ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove |
+          ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoDocking | ImGuiWindowFlags_NoSavedSettings |
+          ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoBackground |
+          ImGuiWindowFlags_AlwaysAutoResize);
+  ImGui::PopStyleVar(3);
+  ImGuiWindow* const window = ImGui::GetCurrentWindow();
+  yield_focus(window);
+
+  std::optional<PromptSubmission> submission;
+  if (visible) {
+    const ImVec2 min = ImGui::GetWindowPos(), size = ImGui::GetWindowSize();
+    const ImVec2 max{min.x + size.x, min.y + size.y};
+    ImDrawList* const list = ImGui::GetWindowDrawList();
+    list->PushClipRect(min, max);
+    draw_cut_rect(list, min, max, px(card ? 14.0f : 9.0f), packed(card ? obsidian : navy), 0);
+    draw_cut_rect(list, {min.x + px(1), min.y + px(1)}, {max.x - px(1), max.y - px(1)},
+                  px(card ? 14.0f : 9.0f), 0, packed(gold), px(2));
+    list->PopClipRect();
+    if (card) {
+      prompt_notice_card(*prompt, view, max_height, submission);
+    } else {
+      const float show_h = px(28);
+      ImGui::BeginDisabled(command_modal_active());
+      const ImVec2 line = ImGui::GetCursorPos();
+      ImGui::SetCursorPosY(line.y + (show_h - ImGui::GetTextLineHeight()) / 2);
+      ImGui::TextColored(rgba(gold), "%s", ICON_FA_BELL);
+      ImGui::SameLine(line.x + bell_w);
+      ImGui::TextUnformatted(waiting.c_str());
+      keyboard_entry();
+      ImGui::SetCursorPos({width - pad.x - show_w, line.y});
+      if (cut_button("Show", ButtonKind::normal, {show_w, show_h})) restore_notice(notice_, now_ms_);
+      ImGui::EndDisabled();
+    }
+  }
+  ImGui::End();
+  // The arming delay counts from the first frame after the one that brought the card on the screen.
+  if (card && !notice_.minimized && notice_frames_ < 2) {
+    restore_notice(notice_, now_ms_);
+    notice_frames_ = still_measuring(window) ? 0 : notice_frames_ + 1;
+  }
+  if (submission) send_response(*submission);
+}
+
+void Panels::prompt_notice_card(const UserPrompt& prompt, const PromptNoticeView& view, float max_height,
+                                std::optional<PromptSubmission>& submission) {
+  const bool modal = command_modal_active();
+  const bool question = prompt.kind == PromptKind::question;
+  const std::string* const problem = prompt_error(prompt);
+  const float width = ImGui::GetContentRegionAvail().x, gap = ImGui::GetStyle().ItemSpacing.y;
+  ImGui::PushID(prompt.id.c_str());   // so that the keyboard focus of one card is not on the next
+
+  const std::string place = view.waiting > 1 ? "1 of " + std::to_string(view.waiting) : "";
+  const float place_w = place.empty() ? 0 : ImGui::CalcTextSize(place.c_str()).x + px(12);
+  ImGui::PushFont(fonts().strong, kTitleSize);
+  const std::string heading = std::string(question ? ICON_FA_CIRCLE_QUESTION : ICON_FA_BELL) + "  " +
+                              (question ? "An agent has a question" : "An agent needs your permission");
+  ImGui::TextColored(rgba(gold), "%s", fit_text(heading, width - place_w).c_str());
+  ImGui::PopFont();
+  keyboard_entry();
+  if (!place.empty()) right_text(gold_light, place);
+
+  // The buttons keep their place under a body that scrolls when even a short request does not fit.
+  const float button_h = px(32), space = px(4);
+  const float body_h = std::max(px(40), max_height - ImGui::GetCursorPosY() - space - gap - button_h -
+                                            ImGui::GetCurrentWindow()->WindowPadding.y - gap);
+  ImGui::SetNextWindowSizeConstraints({0, 0}, {FLT_MAX, body_h});
+  if (ImGui::BeginChild("##body", {0, 0}, ImGuiChildFlags_AutoResizeY | ImGuiChildFlags_NavFlattened)) {
+    prompt_title(prompt, prompt_time_text(prompt, now_ms_), 0);
+    // The request gets the height that everything under it leaves.
+    const float text_w = ImGui::GetContentRegionAvail().x;
+    const auto text_height = [&](const std::string& text, float size) {
+      ImGui::PushFont(nullptr, size);
+      const float height = ImGui::CalcTextSize(text.c_str(), nullptr, false, text_w).y;
+      ImGui::PopFont();
+      return height + gap;
+    };
+    float below = gap;
+    if (!prompt.cwd.empty()) below += text_height(ICON_FA_FOLDER_OPEN "  " + prompt.cwd, kSmallSize);
+    if (prompt.kind == PromptKind::command) below += text_height(kCommandWarning, kSmallSize);
+    if (question) below += ImGui::GetTextLineHeight() + gap + px(kReplyHeight) + gap;
+    if (problem) below += text_height(*problem, kTextSize);
+    const float above = ImGui::GetCursorPosY();
+    prompt_request(prompt, std::max(px(64), body_h - above - below));
+
+    // The reply can be written at once, but only sent when the buttons are armed.
+    if (question) prompt_reply_field(prompt, modal);
+    if (problem) wrapped(palette::error, *problem);
+  }
+  ImGui::EndChild();
+  ImGui::Dummy({0, space});
+  const ImVec2 row = ImGui::GetCursorPos();
+  ImGui::PushItemFlag(ImGuiItemFlags_NoNavDefaultFocus, true);
+  if (question) {
+    prompt_reply_button(prompt, modal || !view.armed, submission);
+  } else {
+    prompt_decision(prompt, modal || !view.armed, submission);
+  }
+  ImGui::PopItemFlag();
+  const float later_w = px(76);
+  ImGui::SetCursorPos({row.x + width - later_w, row.y});
+  ImGui::BeginDisabled(modal);
+  if (cut_button("Later", ButtonKind::normal, {later_w, button_h})) minimize_notice(notice_);
+  ImGui::EndDisabled();
+  ImGui::PopID();
+}
+
+// --- Prompt ------------------------------------------------------------------------
 
 void Panels::prompt_tab() {
   const bool steering = session_.busy();  // This is the displayed intent for both input paths.

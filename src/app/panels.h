@@ -9,6 +9,7 @@
 #include <app/editor_tab.h>
 #include <app/chat_view.h>
 #include <app/floor_view.h>
+#include <app/prompt_notice.h>
 #include <app/row_heights.h>
 #include <app/screenshot_paste.h>
 #include <app/source_control_view.h>
@@ -30,11 +31,26 @@ class Panels {
   void ask_to_close() { closing_ = true; }  // the window's close button
   bool may_close() const { return may_close_; }
  private:
+  struct PromptSubmission {                 // collected while drawing, sent afterwards
+    std::string id;
+    PromptAction action;
+  };
   void dock_layout(unsigned dockspace);
   void floor_panel();
   void command_panel();
   void prompt_tab();
   void user_prompts_tab();
+  void prompt_notice_window(unsigned dockspace);
+  void prompt_notice_card(const UserPrompt&, const PromptNoticeView&, float max_height,
+                          std::optional<PromptSubmission>&);
+  // The parts of a prompt's card, for the tab and the notice.
+  void prompt_title(const UserPrompt&, const std::string& state, float wrap_x);
+  void prompt_decision(const UserPrompt&, bool locked, std::optional<PromptSubmission>&);
+  void prompt_request(const UserPrompt&, float max_height);
+  void prompt_reply_field(const UserPrompt&, bool locked);
+  void prompt_reply_button(const UserPrompt&, bool locked, std::optional<PromptSubmission>&);
+  const std::string* prompt_error(const UserPrompt&) const;   // null if there is none
+  void send_response(const PromptSubmission&);
   bool command_modal_active() const;
   void stop_button(bool modal, float width, float height);
   void tasks_panel();
@@ -91,6 +107,9 @@ class Panels {
     std::string reply, error;
   };
   std::unordered_map<std::string, PromptResponse> prompt_responses_;
+  PromptNoticeState notice_;
+  std::string notice_drawn_;                // the prompt of the last frame
+  int notice_frames_ = 0;                   // how long its card has been on the screen, up to 2
   std::string attachment_error_, attachment_note_;
   std::int64_t attachment_note_until_ms_ = 0;
   AttachmentDraft prompt_attachments_, steering_attachments_;

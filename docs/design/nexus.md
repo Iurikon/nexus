@@ -1138,6 +1138,8 @@ roles, one line each; `max_tasks`; and these rules:
   results of its dependencies;
 - share work between providers, and have work reviewed by a different provider than
   the one that wrote it;
+- treat the usable ones of `claude`, `codex` and `gemini` as equals for every role, and
+  vary who gets which; left out with fewer than two of them;
 - writers that may run together need separate `paths`; paths are folders or files
   relative to the workspace;
 - anything that needs reviewed work depends on the review, not on the work;

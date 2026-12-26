@@ -657,6 +657,22 @@ request, folder, remaining time, `Allow once`, `Deny`. Oldest first. The tab rea
 card if it is not focused. It does not take keyboard focus. Neither button is the default for
 Enter. The agent's row shows `Waiting for you`.
 
+The oldest open request also stands in a floating notice over the app, near the top of the
+centre, whichever tab or panel is open. It draws the same parts and shares the reply draft with
+the tab. `src/app/prompt_notice.h` decides what it shows, without ImGui.
+
+- Gold frame, `An agent needs your permission` or `An agent has a question`, and `1 of 3` when
+  several wait. A newer request never replaces the one on the card; the next one follows when it
+  is answered or has expired.
+- Above docked and floating panels, below open menus, popups and dialogs. It never takes the
+  keyboard focus by itself, cannot be moved or docked, and is not saved in the layout.
+- About 560 px wide and at most about 60% of the window high. A long request scrolls inside, and
+  so does everything above the buttons if it still does not fit. The buttons stay visible.
+- The answer buttons work 500 ms after a request is on the screen, so that a double click on one request
+  does not answer the next. The reply field works at once.
+- `Later` reduces it to a strip, `2 requests wait for you` with `Show`. A new request opens the
+  card again. It is hidden while the run stops, after it, and in the history.
+
 ---
 
 ## 7. File ownership
