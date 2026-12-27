@@ -2,6 +2,7 @@
 #include <filesystem>
 #include <map>
 #include <string>
+#include <vector>
 
 #include <raylib.h>
 
@@ -23,8 +24,15 @@ class SpriteStore {
   ~SpriteStore();
   SpriteStore(const SpriteStore&) = delete;
   SpriteStore& operator=(const SpriteStore&) = delete;
+  bool load(int budget_ms);
+  const Strip* find(const std::string& name) const;
   const Strip& get(const std::string& name) const;
  private:
+  std::filesystem::path folder_;
+  Manifest manifest_;
+  std::vector<std::string> pending_;
+  std::size_t next_ = 0;
+  bool started_ = false;
   std::map<std::string, Strip> strips_;
 };
 

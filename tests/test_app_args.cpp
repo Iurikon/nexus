@@ -84,3 +84,121 @@ TEST_CASE("A2: the first error wins") {
   CHECK(parse_args({"--frames", "abc", "--wat"}).error == "Invalid value for --frames: abc");
   CHECK(parse_args({"--wat", "--frames", "abc"}).error == "Unknown option: --wat");
 }
+
+
+// docs/design/parallel-offices.md §5.2 and A20.
+TEST_CASE("A20 offices parse after all arguments and require demo screenshots") {
+  CHECK(parse_args({}).offices == 1);
+  SUBCASE("valid counts including both endpoints and reversed option order") {
+    for (const int count : {1, 2, 3, 4}) {
+      CAPTURE(count);
+      const auto args = parse_args(count == 3
+          ? std::vector<std::string>{"--demo", "--screenshot", "a.png", "--offices", "3"}
+          : std::vector<std::string>{"--offices", std::to_string(count), "--screenshot", "a.png", "--demo"});
+      CHECK(args.error.empty());
+      CHECK(args.offices == count);
+    }
+  }
+  SUBCASE("invalid office counts") {
+    for (const std::string value : {"0", "5", "x", "2.0"}) {
+      CAPTURE(value);
+      CHECK(parse_args({"--offices", value}).error == "Invalid value for --offices: " + value);
+    }
+  }
+  SUBCASE("missing count") {
+    CHECK(parse_args({"--demo", "--screenshot", "a.png", "--offices"}).error ==
+          "Missing value for --offices");
+  }
+  SUBCASE("requires both screenshot and demo even for one office") {
+    const std::string message = "--offices needs --demo and --screenshot";
+    CHECK(parse_args({"--offices", "1"}).error == message);
+    CHECK(parse_args({"--demo", "--offices", "2"}).error == message);
+    CHECK(parse_args({"--screenshot", "a.png", "--offices", "2"}).error == message);
+  }
+  SUBCASE("the unknown option error wins over the options dependency") {
+    CHECK(parse_args({"--offices", "2", "--bogus"}).error == "Unknown option: --bogus");
+  }
+}
+
+
+// docs/design/themes.md §7.4 and C10. Fields are compared in double brackets because doctest
+// cannot print an optional enum.
+TEST_CASE("C10 theme takes the three keys and needs no other option") {
+  using nexus::app::ThemeId;
+  CHECK_FALSE(parse_args({}).theme.has_value());
+  CHECK_FALSE(parse_args({}).switch_from.has_value());
+  CHECK((parse_args({"--theme", "nexus"}).theme == ThemeId::nexus));
+  CHECK((parse_args({"--theme", "taldarim"}).theme == ThemeId::taldarim));
+  const std::vector<std::vector<std::string>> lines = {
+      {"--theme", "nerazim"},
+      {"--demo", "--theme", "nerazim"},
+      {"--theme", "nerazim", "--screenshot", "a.png"},
+      {"--demo", "--screenshot", "a.png", "--theme", "nerazim", "--frames", "600"},
+      {"--theme", "taldarim", "--theme", "nerazim"},  // the last one counts
+  };
+  for (std::size_t i = 0; i < lines.size(); ++i) {
+    CAPTURE(i);
+    const AppArgs args = parse_args(lines[i]);
+    CHECK(args.error == "");
+    CHECK((args.theme == ThemeId::nerazim));
+    CHECK_FALSE(args.switch_from.has_value());
+  }
+}
+
+TEST_CASE("C10 a wrong or missing theme gives the exact error") {
+  for (const std::string value : {"Nerazim", "NEXUS", "zerg", "Tal'darim", "nerazim ", ""}) {
+    CAPTURE(value);
+    CHECK(parse_args({"--theme", value}).error == "Invalid value for --theme: " + value);
+    CHECK(parse_args({"--demo", "--screenshot", "a.png", "--switch-from", value}).error ==
+          "Invalid value for --switch-from: " + value);
+  }
+  CHECK(parse_args({"--theme"}).error == "Missing value for --theme");
+  CHECK(parse_args({"--demo", "--theme"}).error == "Missing value for --theme");
+  CHECK(parse_args({"--theme", "--demo"}).error == "Missing value for --theme");
+  CHECK(parse_args({"--switch-from"}).error == "Missing value for --switch-from");
+}
+
+TEST_CASE("C10 switch-from needs a demo screenshot, checked last") {
+  using nexus::app::ThemeId;
+  const AppArgs both =
+      parse_args({"--switch-from", "nexus", "--theme", "taldarim", "--demo", "--screenshot", "a.png"});
+  CHECK(both.error == "");
+  CHECK((both.switch_from == ThemeId::nexus));
+  CHECK((both.theme == ThemeId::taldarim));
+
+  // Without --theme the switch goes to nexus, which the app decides, not the parser.
+  const AppArgs alone = parse_args({"--demo", "--screenshot", "a.png", "--switch-from", "taldarim"});
+  CHECK(alone.error == "");
+  CHECK((alone.switch_from == ThemeId::taldarim));
+  CHECK_FALSE(alone.theme.has_value());
+
+  const std::string message = "--switch-from needs --demo and --screenshot";
+  CHECK(parse_args({"--switch-from", "nexus"}).error == message);
+  CHECK(parse_args({"--switch-from", "nexus", "--demo"}).error == message);
+  CHECK(parse_args({"--switch-from", "nexus", "--screenshot", "a.png"}).error == message);
+  // After all words, and after the check of --offices.
+  CHECK(parse_args({"--switch-from", "nexus", "--wat"}).error == "Unknown option: --wat");
+  CHECK(parse_args({"--switch-from", "nexus", "--offices", "2"}).error ==
+        "--offices needs --demo and --screenshot");
+}
+
+TEST_CASE("multi-root A21 demo screenshots accept a valueless flag") {
+  CHECK_FALSE(parse_args({}).multi_root);
+  auto args = parse_args({"--demo", "--screenshot", "a.png", "--multi-root"});
+  CHECK(args.error.empty());
+  CHECK(args.multi_root);
+  auto with_offices = parse_args({"--demo", "--screenshot", "a.png", "--offices", "2", "--multi-root"});
+  CHECK(with_offices.error.empty());
+  CHECK(with_offices.multi_root);
+  CHECK(with_offices.offices == 2);
+  CHECK(parse_args({"--multi-root"}).error ==
+        "--multi-root needs --demo and --screenshot");
+  CHECK(parse_args({"--screenshot", "a.png", "--multi-root"}).error ==
+        "--multi-root needs --demo and --screenshot");
+  CHECK(parse_args({"--demo", "--multi-root"}).error ==
+        "--multi-root needs --demo and --screenshot");
+  CHECK(parse_args({"--multi-root", "--switch-from", "nexus"}).error ==
+        "--switch-from needs --demo and --screenshot");
+  CHECK(parse_args({"--demo", "--screenshot", "a.png", "--multi-root", "3"}).error ==
+        "Unknown option: 3");
+}

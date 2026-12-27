@@ -48,10 +48,15 @@ GitAction discard_action(const FileRow&);
 struct DiscardPrompt { std::string title, text, button; };
 DiscardPrompt discard_prompt(const FileRow&, const GitStatus&);
 
+GitAction create_tag_action(const GitSnapshot&, std::string name);
+GitAction push_tag_action(const GitTag&, std::string remote);
+DiscardPrompt push_tag_prompt(const GitTag&, const std::string& remote);
+
 // ---- Actions ----
 
 // "" means enabled, otherwise the tooltip that says why not. state must be ready.
 struct ActionBlocks {
+  std::string create_tag, push_tag;
   std::string stage_all, unstage_all, commit, create_branch, switch_branch, fetch, pull, push;
 };
 ActionBlocks action_blocks(const GitSnapshot&, bool run_active, std::string_view message);

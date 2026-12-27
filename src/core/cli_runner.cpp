@@ -1,5 +1,8 @@
 #include <nexus/cli_runner.h>
 
+#include "https.h"
+#include "platform.h"
+#include "replace_file.h"
 #include "text_util.h"
 
 #include <algorithm>
@@ -19,13 +22,8 @@
 
 #include <nlohmann/json.hpp>
 
-#define NOMINMAX
-#define WIN32_LEAN_AND_MEAN
-#include <windows.h>
-
 namespace nexus {
 bool official_deepseek_origin(std::string_view url);
-HttpReply deepseek_http_get(std::string_view url, std::string_view bearer, std::stop_token);
 namespace {
 
 namespace fs = std::filesystem;
@@ -41,7 +39,7 @@ std::string ascii_lower(std::string_view text) {
 
 std::string_view variable(const HostEnv& host, std::string_view name) {
   for (const auto& [key, value] : host.vars)
-    if (equal_ignoring_case(key, name)) return value;
+    if (same_variable_name(key, name)) return value;
   return {};
 }
 
@@ -65,21 +63,27 @@ bool safe_config_folder(std::string_view id) {
            stem.back() >= '0' && stem.back() <= '9');
 }
 
+#ifdef _WIN32
 bool is_file(const fs::path& path) {
   std::error_code error;
   return fs::is_regular_file(path, error);
 }
+#endif
 
-fs::path find_in_path(const HostEnv& host, std::string_view executable) {
+fs::path find_in_path(const HostEnv& host, std::string_view name) {
+  const auto executable = program_name(name);
   std::string_view path = variable(host, "PATH");
   while (!path.empty()) {
-    const auto separator = path.find(';');
+    const auto separator = path.find(kPathListSeparator);
     auto part = trim(path.substr(0, separator));
     if (part.size() >= 2 && part.front() == '"' && part.back() == '"')
       part = part.substr(1, part.size() - 2);
     if (!part.empty()) {
       auto candidate = path_from_utf8(part) / executable;
-      if (is_file(candidate)) return candidate;
+#ifndef _WIN32
+      if (!candidate.is_absolute()) candidate.clear();   // "." would be whatever folder we are in
+#endif
+      if (is_program(candidate)) return candidate;
     }
     if (separator == path.npos) break;
     path.remove_prefix(separator + 1);
@@ -112,13 +116,28 @@ bool newer_version(std::string_view candidate, std::string_view previous) {
   });
 }
 
+// The parts of a VS Code extension that depend on the system. The Codex folders of macOS and
+// Linux are not verified; with a wrong one Codex is only not found there.
+#if defined(_WIN32)
+constexpr std::string_view kExtensionSuffix = "-win32-x64", kCodexFolder = "windows-x86_64";
+#elif defined(__APPLE__) && defined(__aarch64__)
+constexpr std::string_view kExtensionSuffix = "-darwin-arm64", kCodexFolder = "macos-aarch64";
+#elif defined(__APPLE__)
+constexpr std::string_view kExtensionSuffix = "-darwin-x64", kCodexFolder = "macos-x86_64";
+#elif defined(__aarch64__)
+constexpr std::string_view kExtensionSuffix = "-linux-arm64", kCodexFolder = "linux-aarch64";
+#else
+constexpr std::string_view kExtensionSuffix = "-linux-x64", kCodexFolder = "linux-x86_64";
+#endif
+
 fs::path find_extension(const HostEnv& host, CliKind kind) {
   if (host.home.empty()) return {};
   const std::string_view prefix = kind == CliKind::claude ? "anthropic.claude-code-" :
                                                            "openai.chatgpt-";
-  constexpr std::string_view suffix = "-win32-x64";
-  const fs::path executable = kind == CliKind::claude ? "resources/native-binary/claude.exe" :
-                                                       "bin/windows-x86_64/codex.exe";
+  constexpr std::string_view suffix = kExtensionSuffix;
+  const fs::path executable = kind == CliKind::claude
+                                  ? fs::path("resources/native-binary") / program_name("claude")
+                                  : fs::path("bin") / kCodexFolder / program_name("codex");
   fs::path best;
   std::string best_version;
   std::error_code error;
@@ -131,7 +150,7 @@ fs::path find_extension(const HostEnv& host, CliKind kind) {
         prefix.size(), name.size() - prefix.size() - suffix.size());
     if (!newer_version(version, best_version)) continue;
     auto candidate = it->path() / executable;
-    if (is_file(candidate)) {
+    if (is_program(candidate)) {
       best = std::move(candidate);
       best_version = version;
     }
@@ -139,6 +158,7 @@ fs::path find_extension(const HostEnv& host, CliKind kind) {
   return best;
 }
 
+#ifdef _WIN32
 fs::path find_local_antigravity(const HostEnv& host) {
   if (host.local_app_data.empty()) return {};
   auto candidate = host.local_app_data / "agy" / "bin" / "agy.exe";
@@ -164,6 +184,11 @@ fs::path find_local_codex(const HostEnv& host) {
   }
   return best;
 }
+#else
+// These places are only known on Windows.
+fs::path find_local_antigravity(const HostEnv&) { return {}; }
+fs::path find_local_codex(const HostEnv&) { return {}; }
+#endif
 
 struct ResolvedProvider {
   ProviderStatus status;
@@ -197,24 +222,35 @@ ResolvedProvider resolve_provider(const ProviderConfig& config, const HostEnv& h
 
   if (!config.exe.empty()) {
     auto candidate = path_from_utf8(config.exe);
+#ifdef _WIN32
     if (!equal_ignoring_case(path_to_utf8(candidate.extension()), ".exe")) {
       status.reason = "Only .exe files can be started";
       return resolved;
     }
-    if (!is_file(candidate)) {
+#endif
+    std::error_code error;
+    if (fs::status(candidate, error).type() == fs::file_type::not_found) {
       status.reason = "Executable not found: " + config.exe;
+      return resolved;
+    }
+    if (!is_program(candidate)) {
+#ifdef _WIN32
+      status.reason = "Executable not found: " + config.exe;
+#else
+      status.reason = "This file cannot be started: " + config.exe;
+#endif
       return resolved;
     }
     status.exe = std::move(candidate);
   } else if (antigravity) {
-    status.exe = find_in_path(host, "agy.exe");
+    status.exe = find_in_path(host, "agy");
     if (status.exe.empty()) status.exe = find_local_antigravity(host);
     if (status.exe.empty()) {
       status.reason = "Antigravity CLI not found";
       return resolved;
     }
   } else {
-    status.exe = find_in_path(host, claude ? "claude.exe" : "codex.exe");
+    status.exe = find_in_path(host, claude ? "claude" : "codex");
     if (status.exe.empty()) status.exe = find_extension(host, config.kind);
     if (!claude && status.exe.empty()) status.exe = find_local_codex(host);
     if (status.exe.empty()) {
@@ -238,7 +274,7 @@ Environment make_environment(const Config& config, const ProviderConfig* provide
                              const HostEnv& host, const std::optional<Secret>& key) {
   const auto is_key = [&](std::string_view name) {
     return std::ranges::any_of(config.providers, [&](const ProviderConfig& other) {
-      return !other.api_key_env.empty() && equal_ignoring_case(name, other.api_key_env);
+      return !other.api_key_env.empty() && same_variable_name(name, other.api_key_env);
     });
   };
   Environment env;
@@ -386,6 +422,48 @@ std::map<std::string, std::string> child_environment(const Config& config, std::
                           provider ? find_secret(host, provider->api_key_env) : std::nullopt);
 }
 
+namespace {
+
+bool same_folder_path(const fs::path& a, const fs::path& b) {
+  auto norm = [](const fs::path& p) {
+    std::string s = forward_slashes(path_to_utf8(p.lexically_normal()));
+    while (s.size() > 1 && s.back() == '/') {
+      if (s.size() == 3 && ((s[0] >= 'a' && s[0] <= 'z') || (s[0] >= 'A' && s[0] <= 'Z')) &&
+          s[1] == ':') {
+        break;
+      }
+      s.pop_back();
+    }
+    return s;
+  };
+  return same_path_name(norm(a), norm(b));
+}
+
+std::vector<WorkspaceFolder> other_folders(const TurnRequest& request) {
+  std::vector<WorkspaceFolder> out;
+  if (request.folders.empty()) return out;
+  for (const WorkspaceFolder& folder : request.folders) {
+    if (!same_folder_path(path_from_utf8(folder.path), request.workspace)) {
+      out.push_back(folder);
+    }
+  }
+  return out;
+}
+
+std::vector<WorkspaceFolder> writable_other_folders(const TurnRequest& request) {
+  std::vector<WorkspaceFolder> others = other_folders(request);
+  if (request.paths.empty()) return others;
+  std::vector<WorkspaceFolder> out;
+  for (const WorkspaceFolder& folder : others) {
+    if (scopes_overlap(request.folders, request.paths, {folder.name})) {
+      out.push_back(folder);
+    }
+  }
+  return out;
+}
+
+}  // namespace
+
 std::vector<std::string> cli_arguments(const Config& config, const TurnRequest& request,
                                        const fs::path& schema_file, PermissionChannel channel) {
   const auto* provider = provider_for(config, request.provider);
@@ -410,11 +488,21 @@ std::vector<std::string> cli_arguments(const Config& config, const TurnRequest& 
       if (channel == PermissionChannel::refuse) args.back() += ",Bash";
       args.insert(args.end(), {"--allowedTools", "Bash"});
     }
+    if (const auto others = other_folders(request); !others.empty()) {
+      args.push_back("--add-dir");
+      for (const WorkspaceFolder& folder : others) args.push_back(folder.path);
+    }
     args.insert(args.end(), {"--json-schema", request.schema});
   } else {
     args = {"exec", "--json", "--skip-git-repo-check", "-s",
-            write ? "workspace-write" : "read-only", "-C", path_to_utf8(request.workspace),
-            "--disable", "multi_agent_v2", "--disable", "apps"};
+            write ? "workspace-write" : "read-only", "-C", path_to_utf8(request.workspace)};
+    if (write) {
+      for (const WorkspaceFolder& folder : writable_other_folders(request)) {
+        args.push_back("--add-dir");
+        args.push_back(folder.path);
+      }
+    }
+    args.insert(args.end(), {"--disable", "multi_agent_v2", "--disable", "apps"});
     if (const int tokens = effective_auto_compact(*provider); tokens > 0)
       args.insert(args.end(), {"-c", "model_auto_compact_token_limit=" + std::to_string(tokens)});
     if (request.session.empty()) args.push_back("--no-subagents");
@@ -973,28 +1061,28 @@ bool valid_option(std::string_view value) {
   return !value.starts_with('-') && value.find('\0') == value.npos;
 }
 
+std::uint64_t next_temp_serial() {
+  static std::atomic<std::uint64_t> serial{0};
+  return serial.fetch_add(1, std::memory_order_relaxed) + 1;
+}
+
 // A schema belongs to one turn. Create it exclusively so overlapping runners
 // cannot overwrite or delete each other's input.
 class SchemaFile {
  public:
   ~SchemaFile() {
-    if (created_) DeleteFileW(path.c_str());
+    std::error_code ignored;
+    if (created_) fs::remove(path, ignored);
   }
 
   bool write(const fs::path& directory, std::uint64_t id, std::string_view schema) {
     std::error_code error;
     fs::create_directories(directory, error);
-    if (error || schema.size() > std::numeric_limits<DWORD>::max()) return false;
-    path = directory / (std::to_string(GetCurrentProcessId()) + "-" + std::to_string(id) + ".json");
-    const auto file = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW,
-                                  FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (file == INVALID_HANDLE_VALUE) return false;
-    created_ = true;
-    DWORD written = 0;
-    const bool success = WriteFile(file, schema.data(), static_cast<DWORD>(schema.size()),
-                                   &written, nullptr);
-    CloseHandle(file);
-    return success && written == schema.size();
+    if (error) return false;
+    path = directory / (std::to_string(process_id()) + "-" + std::to_string(id) + "-" +
+                        std::to_string(next_temp_serial()) + ".json");
+    created_ = write_new_file(path, schema);
+    return created_;
   }
 
   fs::path path;
@@ -1219,25 +1307,55 @@ bool host_allows(const NativeApprovalPolicy& policy, const TurnRequest& request,
 bool within(const fs::path& root, const fs::path& path) {
   auto part = path.begin();
   for (const auto& parent : root) {
-    if (part == path.end() || !equal_ignoring_case(path_to_utf8(parent), path_to_utf8(*part++)))
+    if (part == path.end() || !same_path_part(parent, *part++))
       return false;
   }
   return true;
 }
 
+#ifdef _WIN32
+// Only an absolute path with a drive letter, or a relative one. No network and no device.
+bool local_root(const fs::path& path) {
+  if (!path.has_root_name()) return !path.has_root_directory();
+  return path.is_absolute() && path.root_name().native().size() == 2 && path.root_name().native().back() == L':';
+}
+#endif
+
+// normalize_path reads a backslash as a separator. Where it is part of a name, the checked file
+// would not be the used one.
+bool foreign_separator(std::string_view path) {
+  return fs::path::preferred_separator != '\\' && path.find('\\') != path.npos;
+}
+
+bool goes_up(const fs::path& path) {
+  return std::ranges::any_of(path, [](const fs::path& part) { return part == ".."; });
+}
+
+// Windows removes `folder/..` from the text of a path. Other systems go into the folder first, so
+// after a link `..` is somewhere else, and the text must stay as the provider uses it.
+fs::path normal_form(const fs::path& path) {
+#ifndef _WIN32
+  if (goes_up(path)) return path;
+#endif
+  return path.lexically_normal();
+}
+
 bool within_scope(const TurnRequest& request, std::string_view path, bool file) {
+  if (foreign_separator(path)) return false;
   if (path.empty() || path.find_first_of("*?<>|\"") != path.npos ||
       std::ranges::any_of(path, [](unsigned char ch) { return ch < 0x20; })) return false;
   auto source = path_from_utf8(std::string(path));
   if (source.has_root_directory() && !source.is_absolute()) return false;
+#ifdef _WIN32
   if (source.has_root_name() &&
       (source.root_name().native().size() != 2 || source.root_name().native().back() != L':'))
     return false;
+#endif
   if (!source.has_root_name() && path.find(':') != path.npos) return false;
   for (const auto& part : source.relative_path()) {
     const auto text = path_to_utf8(part);
     if (text.empty() || text == ".") continue;
-    if (!normalize_path(text)) return false;
+    if (text == ".." || !normalize_path(text)) return false;   // so removing "." below is safe
     const auto stem = ascii_lower(text.substr(0, text.find('.')));
     if (stem == "con" || stem == "prn" || stem == "aux" || stem == "nul" ||
         stem == "conin$" || stem == "conout$" ||
@@ -1245,15 +1363,49 @@ bool within_scope(const TurnRequest& request, std::string_view path, bool file) 
          stem.back() >= '0' && stem.back() <= '9')) return false;
   }
   std::error_code error;
-  const auto root = fs::canonical(request.workspace, error);
-  if (error || !root.is_absolute()) return false;
+  const auto main_root = real_path(request.workspace, error);
+  if (error || !main_root.is_absolute()) return false;
   source = source.lexically_normal();
+
+  struct CanonicalRoot {
+    fs::path canon;
+    fs::path requested;
+    std::string name;
+  };
+  std::vector<CanonicalRoot> roots;
+  if (request.folders.empty()) {
+    roots.push_back({main_root, normal_form(request.workspace), {}});
+  } else {
+    for (const WorkspaceFolder& folder : request.folders) {
+      std::error_code ec;
+      const fs::path req = normal_form(path_from_utf8(folder.path));
+      const fs::path canon = real_path(req, ec);
+      if (!ec && canon.is_absolute()) roots.push_back({canon, req, folder.name});
+    }
+    if (roots.empty()) return false;
+  }
+
+  fs::path matched_root = main_root;
   if (source.is_absolute()) {
-    const auto requested_root = request.workspace.lexically_normal();
-    const auto& base = within(root, source) ? root : requested_root;
-    if (!within(base, source)) return false;
+    const CanonicalRoot* best = nullptr;
+    fs::path best_base;
+    std::ptrdiff_t best_depth = -1;
+    for (const CanonicalRoot& entry : roots) {
+      const fs::path* base = nullptr;
+      if (within(entry.canon, source)) base = &entry.canon;
+      else if (within(entry.requested, source)) base = &entry.requested;
+      if (!base) continue;
+      const std::ptrdiff_t depth = std::distance(base->begin(), base->end());
+      if (depth > best_depth) {
+        best_depth = depth;
+        best = &entry;
+        best_base = *base;
+      }
+    }
+    if (!best) return false;
+    matched_root = best->canon;
     auto part = source.begin();
-    std::advance(part, std::distance(base.begin(), base.end()));
+    std::advance(part, best_depth);
     fs::path relative;
     for (; part != source.end(); ++part) relative /= *part;
     source = std::move(relative);
@@ -1262,25 +1414,44 @@ bool within_scope(const TurnRequest& request, std::string_view path, bool file) 
   }
   if (file && (source.empty() || source == "." || !source.has_filename())) return false;
 
-  // Inspect from the workspace down, so new files can be validated even if
-  // unrelated ancestors of the workspace cannot be enumerated.
-  auto current = root;
+  // Inspect from the matched folder root down, so new files can be validated even if
+  // unrelated ancestors cannot be enumerated.
+  auto current = matched_root;
   for (auto part = source.begin(); part != source.end(); ++part) {
     current /= *part;
-    const auto attributes = GetFileAttributesW(current.c_str());
-    if (attributes == INVALID_FILE_ATTRIBUTES) {
-      const auto failure = GetLastError();
-      if (file && (failure == ERROR_FILE_NOT_FOUND || failure == ERROR_PATH_NOT_FOUND)) break;
-      return false;
-    }
-    if (attributes & FILE_ATTRIBUTE_REPARSE_POINT) return false;
-    if ((!file || std::next(part) != source.end()) && !(attributes & FILE_ATTRIBUTE_DIRECTORY))
+    std::error_code failure;
+    const auto type = fs::symlink_status(current, failure).type();
+    if (file && type == fs::file_type::not_found) break;
+    if (is_link(current)) return false;
+    const bool folder = type == fs::file_type::directory;
+    if (!folder && (!file || std::next(part) != source.end() || type != fs::file_type::regular))
       return false;
   }
   if (!file || request.paths.empty()) return true;
+  if (request.folders.empty()) {
+    return std::ranges::any_of(request.paths, [&](const std::string& scope) {
+      const auto normalized = normalize_path(scope);
+      return normalized && !normalized->empty() && within(path_from_utf8(*normalized), source);
+    });
+  }
+  const fs::path target_abs = (matched_root / source).lexically_normal();
   return std::ranges::any_of(request.paths, [&](const std::string& scope) {
     const auto normalized = normalize_path(scope);
-    return normalized && !normalized->empty() && within(path_from_utf8(*normalized), source);
+    if (!normalized || normalized->empty()) return false;
+    const std::size_t slash = normalized->find('/');
+    const std::string_view first = slash == std::string_view::npos
+                                       ? std::string_view(*normalized)
+                                       : std::string_view(*normalized).substr(0, slash);
+    const std::string_view rest = slash == std::string_view::npos
+                                      ? std::string_view{}
+                                      : std::string_view(*normalized).substr(slash + 1);
+    for (const CanonicalRoot& entry : roots) {
+      if (!equal_ignoring_case(entry.name, first)) continue;
+      const fs::path scope_abs =
+          rest.empty() ? entry.canon : (entry.canon / path_from_utf8(rest)).lexically_normal();
+      if (within(scope_abs, target_abs)) return true;
+    }
+    return false;
   });
 }
 
@@ -1293,13 +1464,11 @@ bool preview_text(std::string_view text) {
 bool local_tool_path(std::string_view text) {
   if (text.empty() || !preview_text(text) || text.find_first_of("*?<>|\"") != text.npos)
     return false;
+  if (foreign_separator(text)) return false;
   const auto path = path_from_utf8(text);
-  if (path.has_root_name()) {
-    if (!path.is_absolute() || path.root_name().native().size() != 2 ||
-        path.root_name().native().back() != L':') return false;
-  } else if (path.has_root_directory()) {
-    return false;
-  }
+#ifdef _WIN32
+  if (!local_root(path)) return false;
+#endif
   for (const auto& part : path.relative_path()) {
     const auto name = path_to_utf8(part);
     if (name.empty() || name == "." || name == "..") continue;
@@ -1363,11 +1532,18 @@ PermissionCheck claude_permission(const Config& config, const TurnRequest& turn,
   }
   // Existing files and directories both use the same canonical comparison.
   std::error_code ec;
-  const auto root = fs::canonical(turn.workspace, ec);
+  const auto root = real_path(turn.workspace, ec);
   if (ec) return deny("workspace is unavailable");
-  const auto resolved = fs::weakly_canonical(absolute, ec);
+  const auto resolved = weakly_real_path(absolute, ec);
   if (!ec && !local_tool_path(path_to_utf8(resolved))) return deny("invalid, network or device path");
   if (!ec && within(root, resolved)) return {PermissionVerdict::allow, {}, {}};
+  if (!ec && !turn.folders.empty()) {
+    for (const WorkspaceFolder& folder : turn.folders) {
+      std::error_code folder_ec;
+      const auto folder_root = real_path(path_from_utf8(folder.path), folder_ec);
+      if (!folder_ec && within(folder_root, resolved)) return {PermissionVerdict::allow, {}, {}};
+    }
+  }
   std::string preview = std::string(tool) + " " + shown_path;
   if (search) preview += "\nPattern: " + std::string(pattern);
   if (!preview_text(preview)) return deny("oversized preview");
@@ -1383,8 +1559,10 @@ constexpr std::string_view kGeminiSignIn =
 
 // agy writes this form of a Windows path: /C:/folder/file
 std::string_view windows_path(std::string_view path) {
+#ifdef _WIN32
   const auto letter = [](char ch) { return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z'); };
   if (path.size() >= 3 && path[0] == '/' && letter(path[1]) && path[2] == ':') path.remove_prefix(1);
+#endif
   return path;
 }
 
@@ -1394,11 +1572,11 @@ std::vector<std::string> antigravity_paths(const json& call, const json& input) 
   std::vector<std::string> paths;
   const auto add = [&](const json& value) {
     if (value.is_null()) return;
-    auto path = path_to_utf8(path_from_utf8(windows_path(string_value(value))).lexically_normal());
+    auto path = path_to_utf8(normal_form(path_from_utf8(windows_path(string_value(value)))));
     if (std::ranges::find(paths, path) == paths.end()) paths.push_back(std::move(path));
   };
   paths.push_back(path_to_utf8(
-      path_from_utf8(windows_path(string_field(input, "Path"))).lexically_normal()));
+      normal_form(path_from_utf8(windows_path(string_field(input, "Path"))))));
   for (const auto& [list, key] : {std::pair{&field(input, "Edits"), "Path"},
                                   std::pair{&field(call, "locations"), "path"},
                                   std::pair{&field(call, "content"), "path"}})
@@ -2058,6 +2236,33 @@ struct AppTurn {
                                const ProviderConfig& provider, std::stop_token stop);
 };
 
+// If `reported` is a list of folders that are all in `allowed`. The system follows links before
+// "..", so the folders are compared and not their texts. One that cannot be found is refused.
+bool only_allowed_roots(const json& reported, const std::vector<std::string>& allowed) {
+  const auto resolve = [](std::string_view text) -> std::optional<std::string> {
+    const auto path = path_from_utf8(text);
+    if (text.find('\0') != std::string_view::npos || !path.is_absolute()) return std::nullopt;
+    std::error_code error;
+    const auto resolved = real_path(path, error);
+    if (error) return std::nullopt;
+    return path_to_utf8(resolved);
+  };
+  if (!reported.is_array()) return false;
+  std::vector<std::string> approved;
+  for (const std::string& root : allowed) {
+    auto resolved = resolve(root);
+    if (!resolved) return false;
+    approved.push_back(std::move(*resolved));
+  }
+  return std::ranges::all_of(reported, [&](const json& root) {
+    if (!root.is_string()) return false;
+    const auto resolved = resolve(string_value(root));
+    return resolved && std::ranges::any_of(approved, [&](const std::string& path) {
+      return same_path_name(*resolved, path);
+    });
+  });
+}
+
 std::optional<TurnEvent> AppTurn::run(ProcessSpec process, const TurnRequest& request,
                                      const ProviderConfig& provider, std::stop_token stop) {
   const auto prompt = std::move(process.stdin_text);
@@ -2077,7 +2282,14 @@ std::optional<TurnEvent> AppTurn::run(ProcessSpec process, const TurnRequest& re
   if (!provider.model.empty()) thread_params["model"] = provider.model;
   if (!request.session.empty()) thread_params["threadId"] = request.session;
   json sandbox{{"type", write ? "workspaceWrite" : "readOnly"}, {"networkAccess", false}};
-  if (write) sandbox["writableRoots"] = json::array({cwd});
+  std::vector<std::string> allowed_roots;
+  if (write) {
+    allowed_roots.push_back(cwd);
+    for (const WorkspaceFolder& folder : writable_other_folders(request)) {
+      allowed_roots.push_back(folder.path);
+    }
+    sandbox["writableRoots"] = allowed_roots;
+  }
 
   const auto fallback = [&]() -> std::optional<TurnEvent> {
     if (steering) steering->unsupported();
@@ -2266,13 +2478,7 @@ std::optional<TurnEvent> AppTurn::run(ProcessSpec process, const TurnRequest& re
           field(effective, "networkAccess") != false) return fallback();
       if (write) {
         const auto& roots = field(effective, "writableRoots");
-        if (!roots.is_null() && (!roots.is_array() ||
-            std::ranges::any_of(roots, [&](const json& root) {
-              if (!root.is_string()) return true;
-              return !equal_ignoring_case(
-                  path_to_utf8(path_from_utf8(string_value(root)).lexically_normal()),
-                  path_to_utf8(request.workspace.lexically_normal()));
-            }))) return fallback();
+        if (!roots.is_null() && !only_allowed_roots(roots, allowed_roots)) return fallback();
       }
       const auto named_model = string_field(result, "model");
       if (provider.model.empty() || provider.model == named_model) thread_model = named_model;
@@ -2368,16 +2574,14 @@ AccountReply read_codex_account(ProcessSpec process, std::stop_token stop) {
 
 // agy has no tool that lists a folder, and commands need the user. Broad folders come
 // first, so that a big workspace is cut at its depths.
-std::string workspace_listing(const fs::path& root) {
-  constexpr std::size_t limit = 32 * 1024;
+void append_folder_listing(const fs::path& root, std::string_view root_prefix, std::size_t limit,
+                           Clock::time_point until, std::string& out, bool& cut) {
   static const std::set<std::string, std::less<>> skipped{
       ".git", ".hg", ".svn", ".vs", ".idea", ".cache", ".nexus", ".venv", "venv", "node_modules",
       "__pycache__", "build", "dist", "out", "target", "bin", "obj"};
-  const auto until = Clock::now() + 2s;
-  std::string text;
-  bool cut = false;
   std::deque<fs::path> folders{fs::path{}};
-  while (!folders.empty() && !cut) {
+  const std::size_t start_size = out.size();
+  while (!folders.empty()) {
     const auto folder = std::move(folders.front());
     folders.pop_front();
     std::vector<fs::path> files, inner;
@@ -2386,33 +2590,66 @@ std::string workspace_listing(const fs::path& root) {
          end; !error && it != end; it.increment(error)) {
       if (Clock::now() >= until || files.size() + inner.size() >= 4000) {
         cut = true;
-        break;
+        return;
       }
-      const auto attributes = GetFileAttributesW(it->path().c_str());
-      if (attributes == INVALID_FILE_ATTRIBUTES || (attributes & FILE_ATTRIBUTE_REPARSE_POINT)) continue;
+      std::error_code ignored;
+      const auto type = it->symlink_status(ignored).type();
+      if (is_link(it->path()) || (type != fs::file_type::regular && type != fs::file_type::directory))
+        continue;
       const auto name = it->path().filename();
-      if (!(attributes & FILE_ATTRIBUTE_DIRECTORY)) files.push_back(name);
+      if (type == fs::file_type::regular) files.push_back(name);
       else if (!skipped.contains(ascii_lower(path_to_utf8(name)))) inner.push_back(folder / name);
     }
     std::ranges::sort(files);
     std::ranges::sort(inner);
     std::move(inner.begin(), inner.end(), std::back_inserter(folders));
     if (files.empty()) continue;
-    auto line = folder.empty() ? std::string("./") : utf8_from_wide(folder.generic_wstring()) + "/";
+    std::string line;
+    if (root_prefix.empty()) {
+      line = folder.empty() ? std::string("./") : forward_slashes(path_to_utf8(folder)) + "/";
+    } else {
+      line = std::string(root_prefix);
+      if (!folder.empty()) line += forward_slashes(path_to_utf8(folder)) + "/";
+    }
     line += ": ";
     for (std::size_t i = 0; i < files.size(); ++i) {
       const auto name = path_to_utf8(files[i]);
-      if (text.size() + line.size() + name.size() + 2 > limit) {
+      if ((out.size() - start_size) + line.size() + name.size() + 2 > limit) {
         cut = true;
-        break;
+        out += line + "\n";
+        return;
       }
       if (i) line += ", ";
       line += name;
     }
-    text += line + "\n";
+    out += line + "\n";
+  }
+}
+
+std::string workspace_listing(const TurnRequest& request) {
+  constexpr std::size_t limit = 32 * 1024;
+  const auto until = Clock::now() + 2s;
+  std::string text;
+  bool cut = false;
+  if (request.folders.empty()) {
+    append_folder_listing(request.workspace, {}, limit, until, text, cut);
+    if (text.empty()) return {};
+    return "\n\nYou have no tool that lists folders. These are the files of the workspace, "
+           "without build and dependency folders" +
+           std::string(cut ? ", and the list is not complete" : "") + ":\n" + text;
+  }
+  std::size_t remaining = limit;
+  for (std::size_t i = 0; i < request.folders.size(); ++i) {
+    const std::size_t left = request.folders.size() - i;
+    const std::size_t budget = remaining / left;
+    const std::size_t before = text.size();
+    append_folder_listing(path_from_utf8(request.folders[i].path),
+                          request.folders[i].name + "/", budget, until, text, cut);
+    const std::size_t used = text.size() - before;
+    remaining = used >= remaining ? 0 : remaining - used;
   }
   if (text.empty()) return {};
-  return "\n\nYou have no tool that lists folders. These are the files of the workspace, "
+  return "\n\nYou have no tool that lists folders. These are the files of the workspace folders, "
          "without build and dependency folders" +
          std::string(cut ? ", and the list is not complete" : "") + ":\n" + text;
 }
@@ -2427,7 +2664,7 @@ std::string antigravity_settings(bool write) {
 }
 
 // Other turns may be reading the file, so it is replaced only when it differs.
-bool write_antigravity_settings(const fs::path& path, std::uint64_t id, const std::string& text) {
+bool write_antigravity_settings(const fs::path& path, const std::string& text) {
   const auto current = [&] {
     std::ifstream in(path, std::ios::binary);
     return std::string{std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()} == text;
@@ -2436,16 +2673,8 @@ bool write_antigravity_settings(const fs::path& path, std::uint64_t id, const st
   std::error_code error;
   fs::create_directories(path.parent_path(), error);
   if (error) return false;
-  auto fresh = path;
-  fresh += "." + std::to_string(GetCurrentProcessId()) + "-" + std::to_string(id) + ".tmp";
-  {
-    std::ofstream out(fresh, std::ios::binary | std::ios::trunc);
-    out << text;
-    out.close();
-    if (!out) return false;
-  }
-  if (!MoveFileExW(fresh.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING)) DeleteFileW(fresh.c_str());
-  return current();
+  std::string detail;
+  return replace_file(path, text, detail) || current();
 }
 
 TurnEvent antigravity_failure(const json& error) {
@@ -2576,9 +2805,9 @@ class AcpApprovals {
     if (check.verdict == PermissionVerdict::ask && pending.tool == "read_file" &&
         std::ranges::all_of(antigravity_paths(pending.call, input), [&](const std::string& path) {
           std::error_code error;
-          const auto resolved = fs::weakly_canonical(path_from_utf8(path), error);
+          const auto resolved = weakly_real_path(path_from_utf8(path), error);
           if (error) return false;
-          const auto root = fs::weakly_canonical(skills_, error);
+          const auto root = weakly_real_path(skills_, error);
           return !error && within(root, resolved);
         })) return {PermissionVerdict::allow, {}, {}};
     return check;
@@ -2646,11 +2875,11 @@ class AcpTurn {
         emit_(std::move(emit)), stop_(stop) {}
 
   // `folder` is private to Nexus: it holds the rules and agy's own copy of the sessions.
-  TurnEvent run(ProcessSpec process, const fs::path& folder, std::uint64_t id) {
+  TurnEvent run(ProcessSpec process, const fs::path& folder) {
     const bool write = request_.access == Access::write;
     const std::string rules = write ? "write" : "read";
     const auto home = folder / "antigravity-cli";
-    if (!write_antigravity_settings(home / rules / "settings.json", id, antigravity_settings(write)))
+    if (!write_antigravity_settings(home / rules / "settings.json", antigravity_settings(write)))
       return finished(TurnOutcome::unavailable, "Could not write the Gemini permission rules");
     auto prompt = std::move(process.stdin_text);
     process.stdin_text.clear();
@@ -2676,7 +2905,7 @@ class AcpTurn {
   std::string instructions() const {
     std::string text;
     const bool write = request_.access == Access::write;
-    if (request_.session.empty()) text += workspace_listing(request_.workspace);
+    if (request_.session.empty()) text += workspace_listing(request_);
     if (!write)
       text += "\n\nThis turn is read-only. Commands and changes to files are refused. Read files "
               "with read_file.";
@@ -2697,11 +2926,39 @@ class AcpTurn {
     if (!reply) return broken();
     if (const auto& error = field(*reply, "error"); error.is_object()) return antigravity_failure(error);
 
+    const auto& init_result = field(*reply, "result");
+    const bool supports_additional =
+        field(field(field(init_result, "agentCapabilities"), "sessionCapabilities"),
+              "additionalDirectories")
+            .is_object();
+
     const bool resume = !request_.session.empty();
+    const char* method = resume ? "session/resume" : "session/new";
     json params{{"cwd", path_to_utf8(request_.workspace)}, {"mcpServers", json::array()}};
     if (resume) params["sessionId"] = request_.session;
-    reply = call(resume ? "session/resume" : "session/new", params);
+    const auto others = other_folders(request_);
+    bool sent_additional = false;
+    if (!others.empty()) {
+      if (supports_additional) {
+        json dirs = json::array();
+        for (const WorkspaceFolder& folder : others) dirs.push_back(folder.path);
+        params["additionalDirectories"] = std::move(dirs);
+        sent_additional = true;
+      } else {
+        emit_(event_with_text(TurnEventKind::notice,
+                              "Gemini was not told about the other folders of this workspace"));
+      }
+    }
+    reply = call(method, params);
     if (!reply) return broken();
+    if (const auto& error = field(*reply, "error");
+        error.is_object() && sent_additional && field(error, "code") == -32602) {
+      params.erase("additionalDirectories");
+      emit_(event_with_text(TurnEventKind::notice,
+                            "Gemini was not told about the other folders of this workspace"));
+      reply = call(method, params);
+      if (!reply) return broken();
+    }
     if (const auto& error = field(*reply, "error"); error.is_object()) {
       auto end = antigravity_failure(error);
       end.session_lost = resume && missing_antigravity_session(error);
@@ -3006,7 +3263,7 @@ struct CliTurnRunner::Impl {
   struct AccountJob {
     std::mutex mutex;
     std::condition_variable_any wake;
-    bool requested = false;
+    bool requested = false, urgent = false;
     std::jthread worker;
   };
   struct AccountEntry {
@@ -3023,6 +3280,7 @@ struct CliTurnRunner::Impl {
   }
 
   void publish_account(AccountTelemetry);
+  void request_account(std::string_view provider, bool urgent);
   void probe_loop(const ProviderConfig&, AccountJob&, std::stop_token);
   AccountTelemetry probe(const ProviderConfig&, std::stop_token);
   TurnEvent run(std::uint64_t id, const TurnRequest&, LiveSteering*, ApprovalMailbox&, std::stop_token);
@@ -3096,9 +3354,7 @@ AccountTelemetry CliTurnRunner::Impl::probe(const ProviderConfig& provider, std:
       ProcessSpec process;
       process.exe = resolved.status.exe;
       process.cwd = data_dir(host);
-      std::error_code error;
-      fs::create_directories(process.cwd, error);
-      if (error) return failure("Could not start " + name);
+      if (!make_private_folder(process.cwd)) return failure("Could not start " + name);
       process.env = make_environment(config, &provider, host, resolved.key);
       auto reply = codex ? read_codex_account(std::move(process), stop)
                          : read_antigravity_account(std::move(process), stop);
@@ -3137,9 +3393,9 @@ void CliTurnRunner::Impl::probe_loop(const ProviderConfig& provider, AccountJob&
   auto next = Clock::time_point::min();
   std::unique_lock lock(job.mutex);
   while (job.wake.wait(lock, stop, [&] { return job.requested; }) && !stop.stop_requested()) {
-    if (Clock::now() < next) job.wake.wait_until(lock, stop, next, [] { return false; });
+    if (Clock::now() < next) job.wake.wait_until(lock, stop, next, [&] { return job.urgent; });
     if (stop.stop_requested()) break;
-    job.requested = false;
+    job.requested = job.urgent = false;
     next = Clock::now() + 10s;
     lock.unlock();
     AccountTelemetry result;
@@ -3213,10 +3469,11 @@ TurnEvent CliTurnRunner::Impl::run(std::uint64_t id, const TurnRequest& request,
     attach_windows(value, std::move(windows));
     publish_account(std::move(value));
   };
+  make_private_folder(data_dir(host));   // if this fails, so do the folders in it
   if (provider->kind == CliKind::antigravity) {
     process.args = cli_arguments(config, request, {});
     AcpTurn acp(config, request, *provider, mailbox, secrets, stream_secrets, report_model, emit, stop);
-    return redact_event(acp.run(std::move(process), data_dir(host) / "providers" / provider->id, id),
+    return redact_event(acp.run(std::move(process), data_dir(host) / "providers" / provider->id),
                         stream_secrets);
   }
   if (provider->kind == CliKind::codex) {
@@ -3436,19 +3693,27 @@ SteerOffer CliTurnRunner::steer(std::uint64_t turn, std::string_view id, std::st
 }
 
 void CliTurnRunner::refresh_account(std::string_view provider) {
-  const auto* config = provider_for(impl_->config, provider);
-  if (!config) return;
-  if (!reads_usage(account_meter(*config))) return;
-  auto& job = impl_->account_jobs[config->id];
+  impl_->request_account(provider, false);
+}
+
+void CliTurnRunner::refresh_account_now(std::string_view provider) {
+  impl_->request_account(provider, true);
+}
+
+void CliTurnRunner::Impl::request_account(std::string_view provider, bool urgent) {
+  const auto* settings = provider_for(config, provider);
+  if (!settings || !reads_usage(account_meter(*settings))) return;
+  auto& job = account_jobs[settings->id];
   try {
     if (!job) {
       job = std::make_unique<Impl::AccountJob>();
-      job->worker = std::jthread([impl = impl_.get(), config, work = job.get()](std::stop_token stop) {
-        impl->probe_loop(*config, *work, stop);
+      job->worker = std::jthread([this, settings, work = job.get()](std::stop_token stop) {
+        probe_loop(*settings, *work, stop);
       });
     }
     const std::lock_guard lock(job->mutex);
     job->requested = true;
+    job->urgent |= urgent;
     job->wake.notify_one();
   } catch (const std::exception&) {
     job.reset();

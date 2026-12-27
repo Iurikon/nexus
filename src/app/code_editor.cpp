@@ -1,5 +1,7 @@
 #include <app/code_editor.h>
+#include <app/office_ids.h>
 #include <app/theme.h>
+#include <app/worker.h>
 #include <app/workspace_tools.h>
 
 #if __has_include(<app/editor_tab.h>)
@@ -54,12 +56,6 @@ bool keyword(std::string_view token) {
   return std::ranges::find(names, token) != std::end(names);
 }
 
-std::string display_label(std::string text) {
-  for (std::size_t pos = 0; (pos = text.find("##", pos)) != text.npos; pos += 4)
-    text.replace(pos, 2, "#\xE2\x80\x8B#");
-  return text;
-}
-
 enum class Token { text, comment, string, number, keyword };
 
 struct Span { std::size_t end; Token token; };
@@ -109,8 +105,8 @@ void draw_source(ImGuiWindow& child, ImGuiID input, std::string_view text,
   draw->PushClipRect({x, clip.Min.y}, clip.Max, false);
   bool comment = false;
   std::size_t start = 0;
-  static constexpr std::array<std::uint32_t, 5> colors{
-      palette::ivory, 0xA1B3C9, palette::success, palette::gold_light, palette::violet_light};
+  const std::array<std::uint32_t, 5> colors{
+      palette::ivory, palette::syntax_type, palette::success, palette::gold_light, palette::violet_light};
   for (int index = 0; start <= text.size(); ++index) {
     const float y = top + index * height;
     if (y >= clip.Max.y) break;
@@ -160,10 +156,15 @@ void draw_source(ImGuiWindow& child, ImGuiID input, std::string_view text,
   draw->PopClipRect();
 }
 
-void file_tree(CodeEditor& editor, WorkspaceFiles& files, const std::string& path) {
+void file_tree(CodeEditor& editor, FolderFiles& files, const std::string& path) {
   auto [it, fresh] = editor.folders.try_emplace(path);
-  if (fresh) it->second.entries = files.list(path, it->second.error);
-  const auto& folder = it->second;
+  if (fresh) it->second.loading = check_on_worker(files.lister(path));
+  if (check_ready(it->second.loading)) it->second.listing = it->second.loading.get();
+  if (it->second.loading.valid()) {
+    ImGui::TextDisabled("Loading...");
+    return;
+  }
+  const auto& folder = it->second.listing;
   if (!folder.error.empty()) ImGui::TextWrapped("%s", folder.error.c_str());
   else if (folder.entries.empty()) ImGui::TextDisabled("No files");
   for (const auto& entry : folder.entries) {
@@ -179,6 +180,30 @@ void file_tree(CodeEditor& editor, WorkspaceFiles& files, const std::string& pat
       if (ImGui::Selectable(label.c_str(), editor.selected == entry.path) &&
           files.open_file(entry.path, editor.error) == ToolResult::ok) {
         editor.select_next = files.opened_path();
+      }
+    }
+    ImGui::PopID();
+  }
+}
+
+// With several folders each is a node of its own.
+void workspace_tree(CodeEditor& editor, FolderFiles& files) {
+  if (!files.several()) file_tree(editor, files, "");
+  for (const WorkspaceFolder& folder : files.folders()) {
+    ImGui::PushID(folder.name.c_str());
+    const auto label = display_label(folder.name);
+    if (folder.missing) {
+      const float beside_the_arrow = files.several() ? ImGui::GetTreeNodeToLabelSpacing() : 0;
+      ImGui::SetCursorPosX(ImGui::GetCursorPosX() + beside_the_arrow);
+      ImGui::TextDisabled("%s (not found)", label.c_str());
+      ImGui::SetItemTooltip("%s", folder.path.c_str());
+    } else if (files.several()) {
+      const bool open = ImGui::TreeNodeEx(label.c_str(), ImGuiTreeNodeFlags_SpanAvailWidth |
+                                                             ImGuiTreeNodeFlags_DefaultOpen);
+      ImGui::SetItemTooltip("%s", folder.path.c_str());
+      if (open) {
+        file_tree(editor, files, folder.name);
+        ImGui::TreePop();
       }
     }
     ImGui::PopID();
@@ -223,7 +248,7 @@ void find_match(CodeEditor& editor, const EditorDocument& doc, bool backwards) {
   editor.select_at = editor.search_offset;
 }
 
-void draw_buffer(CodeEditor& editor, WorkspaceFiles& files, const EditorDocument& document) {
+void draw_buffer(CodeEditor& editor, FolderFiles& files, const EditorDocument& document) {
   bool next = false, previous = false;
   if (ImGui::Shortcut(ImGuiMod_Ctrl | ImGuiKey_S)) files.save_file(document.path, editor.error);
   if (ImGui::Shortcut(ImGuiMod_Ctrl | ImGuiKey_F)) {
@@ -294,7 +319,7 @@ void draw_buffer(CodeEditor& editor, WorkspaceFiles& files, const EditorDocument
   ImGui::PopFont();
 }
 
-void close_buffers(WorkspaceFiles& files) {
+void close_buffers(FolderFiles& files) {
   while (!files.documents().empty()) {
     std::string ignored;
     const auto path = files.documents().back().path;
@@ -304,7 +329,7 @@ void close_buffers(WorkspaceFiles& files) {
 
 }  // namespace
 
-void CodeEditor::draw(WorkspaceFiles& files, bool& open, bool enabled) {
+void CodeEditor::draw(FolderFiles& files, bool& open, bool enabled, int slot) {
   if (!open) return;
   // A dirty editor is a docked tab whose close prompt is still open: asking
   // ImGui to keep the tab alive lets the prompt settle before the tab leaves.
@@ -312,6 +337,7 @@ void CodeEditor::draw(WorkspaceFiles& files, bool& open, bool enabled) {
   if (files.has_dirty()) window_flags |= ImGuiWindowFlags_UnsavedDocument;
   bool requested_open = true;
   const bool visible = ImGui::Begin(kEditorTitle, &requested_open, window_flags);
+  std::optional<OfficeIds> ids(std::in_place, slot);
   if (!requested_open) {
     if (files.has_dirty()) close_window = true;
     else {
@@ -322,14 +348,14 @@ void CodeEditor::draw(WorkspaceFiles& files, bool& open, bool enabled) {
 
   if (visible && open) {
     if (!enabled) ImGui::TextDisabled("Code Editor is unavailable in demo");
-    else if (files.workspace().empty()) ImGui::TextDisabled("Choose a workspace folder");
+    else if (!files.usable()) ImGui::TextDisabled("Choose a workspace folder");
     else {
       const float width = ImGui::GetContentRegionAvail().x;
       const float tree_width = std::clamp(width * 0.28f, px(66), px(255));
       if (ImGui::BeginChild("Workspace files", {tree_width, 0}, ImGuiChildFlags_Borders |
                                                                ImGuiChildFlags_ResizeX)) {
         if (cut_button("Refresh files", ButtonKind::normal)) folders.clear();
-        file_tree(*this, files, "");
+        workspace_tree(*this, files);
       }
       ImGui::EndChild();
       ImGui::SameLine();
@@ -361,9 +387,9 @@ void CodeEditor::draw(WorkspaceFiles& files, bool& open, bool enabled) {
             ImGuiTabItemFlags flags = doc.dirty ? ImGuiTabItemFlags_NoAssumedClosure : ImGuiTabItemFlags_None;
             if (doc.path == select_next) flags |= ImGuiTabItemFlags_SetSelected;
             // Windows filenames may contain ImGui's separator. Keep the
-            // displayed path distinct from the stable ID.
+            // displayed path distinct from the stable ID (ImHashData ignores "###").
             const auto label = display_label(doc.path) + (doc.dirty ? " *" : "") +
-                               "###" + std::to_string(ImHashStr(doc.path.c_str()));
+                               "###" + std::to_string(ImHashData(doc.path.data(), doc.path.size()));
             if (ImGui::BeginTabItem(label.c_str(), &tab_open, flags)) {
               if (selected != doc.path) {
                 selected = doc.path;
@@ -432,13 +458,14 @@ void CodeEditor::draw(WorkspaceFiles& files, bool& open, bool enabled) {
     }
     ImGui::EndPopup();
   }
+  ids.reset();
   ImGui::End();
 }
 
-void WorkspaceTools::draw_editor(bool& open) {
+void WorkspaceTools::draw_editor(bool& open, int slot) {
   if (!open) return;
   if (!editor_) editor_ = std::make_unique<CodeEditor>();
-  editor_->draw(files_, open, enabled_);
+  editor_->draw(files_, open, enabled_, slot);
 }
 
 }  // namespace nexus::app

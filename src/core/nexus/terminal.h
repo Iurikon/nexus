@@ -13,6 +13,8 @@ namespace nexus::app {
 
 struct TerminalSize { int cols, rows; };
 struct TerminalSpec { std::filesystem::path cwd, exe; std::vector<std::string> args; };
+TerminalSpec user_shell(const std::filesystem::path& workspace);
+
 enum class TerminalPhase { stopped, starting, running, exited, failed };
 struct TerminalUpdate {
   TerminalPhase phase;

@@ -20,39 +20,16 @@ unsigned long long hash(std::string_view s) {
   return h;
 }
 
-// Starts this program again as a sleeper. With share_output it holds stdout open.
-DWORD start_grandchild(bool share_output) {
-  std::wstring exe(32768, L'\0');
-  exe.resize(GetModuleFileNameW(nullptr, exe.data(), static_cast<DWORD>(exe.size())));
-  std::wstring command = L"\"" + exe + L"\" sleep";
-  STARTUPINFOW start{};
-  start.cb = sizeof start;
-  if (share_output) {
-    start.dwFlags = STARTF_USESTDHANDLES;
-    start.hStdOutput = GetStdHandle(STD_OUTPUT_HANDLE);
-    start.hStdError = GetStdHandle(STD_ERROR_HANDLE);
-    SetHandleInformation(start.hStdOutput, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);
-    SetHandleInformation(start.hStdError, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);
-  }
-  PROCESS_INFORMATION info{};
-  if (!CreateProcessW(exe.c_str(), command.data(), nullptr, nullptr, share_output,
-                      CREATE_NO_WINDOW, nullptr, nullptr, &start, &info))
-    return 0;
-  CloseHandle(info.hThread);
-  CloseHandle(info.hProcess);
-  return info.dwProcessId;
-}
-
-void print_pids(DWORD grandchild) {
-  fake::out("child " + std::to_string(GetCurrentProcessId()) + "\n");
+void print_pids(unsigned long grandchild) {
+  fake::out("child " + std::to_string(fake::pid()) + "\n");
   if (grandchild) fake::out("grandchild " + std::to_string(grandchild) + "\n");
 }
 
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
   fake::binary_streams();
-  const auto args = fake::arguments();
+  const auto args = fake::arguments(argc, argv);
   const std::string mode = args.empty() ? "" : args[0];
 
   if (mode == "args") {
@@ -74,7 +51,7 @@ int main() {
   if (mode == "split") {
     for (const std::string_view piece : {"a\xC4", "\x8D" "b\r", "\nsecond\n\n\r\nla", "st"}) {
       fake::out(piece);
-      Sleep(60);
+      fake::sleep_ms(60);
     }
     return 0;
   }
@@ -92,40 +69,45 @@ int main() {
     return 0;
   }
   if (mode == "sleep") {
-    Sleep(fake::kMaxLifeMs);
+    fake::sleep_ms(fake::kMaxLifeMs);
     return 0;
   }
   if (mode == "pid-sleep") {
     print_pids(0);
-    Sleep(fake::kMaxLifeMs);
+    fake::sleep_ms(fake::kMaxLifeMs);
     return 0;
   }
   if (mode == "tree-sleep") {
-    print_pids(start_grandchild(false));
-    Sleep(fake::kMaxLifeMs);
+    print_pids(fake::spawn_self("sleep", false));
+    fake::sleep_ms(fake::kMaxLifeMs);
+    return 0;
+  }
+  if (mode == "tree-setsid") {
+    print_pids(fake::spawn_self("sleep", false, true));
+    fake::sleep_ms(fake::kMaxLifeMs);
     return 0;
   }
   if (mode == "tree-exit") {
-    print_pids(start_grandchild(true));
+    print_pids(fake::spawn_self("sleep", true));
     return 0;
   }
   if (mode == "chatty") {                // chatty <ms>: a line every 50 ms, 1.2 s on stdout, then 1.2 s on stderr
     print_pids(0);
-    const DWORD total = args.size() > 1 ? std::stoul(args[1]) : fake::kMaxLifeMs;
-    const auto start = GetTickCount64();
-    for (int i = 0; GetTickCount64() - start < total; ++i) {
+    const unsigned long total = args.size() > 1 ? std::stoul(args[1]) : fake::kMaxLifeMs;
+    const auto start = fake::ticks_ms();
+    for (int i = 0; fake::ticks_ms() - start < total; ++i) {
       (i / 24) % 2 ? fake::err("tick\n") : fake::out("tick\n");
-      Sleep(50);
+      fake::sleep_ms(50);
     }
     return 0;
   }
   if (mode == "sleep-split") {           // sleep-split <first_ms> <second_ms>: start, pause, mid, pause, done
-    const DWORD first = args.size() > 1 ? std::stoul(args[1]) : 300;
-    const DWORD second = args.size() > 2 ? std::stoul(args[2]) : 300;
+    const unsigned long first = args.size() > 1 ? std::stoul(args[1]) : 300;
+    const unsigned long second = args.size() > 2 ? std::stoul(args[2]) : 300;
     fake::out("start\n");
-    Sleep(first);
+    fake::sleep_ms(first);
     fake::out("mid\n");
-    Sleep(second);
+    fake::sleep_ms(second);
     fake::out("done\n");
     return 0;
   }
@@ -139,8 +121,8 @@ int main() {
     return 0;
   }
   if (mode == "ignore-stdin") {
-    CloseHandle(GetStdHandle(STD_INPUT_HANDLE));
-    Sleep(100);
+    fake::close_stdin();
+    fake::sleep_ms(100);
     fake::out("done\n");
     return 0;
   }

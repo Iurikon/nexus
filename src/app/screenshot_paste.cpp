@@ -10,9 +10,7 @@
 #include <system_error>
 #include <utility>
 
-#if defined(_WIN32)
-#include <process.h>
-#endif
+#include <platform.h>
 
 namespace nexus::app {
 
@@ -122,11 +120,22 @@ std::uint64_t next_temp_counter() {
   return counter.fetch_add(1, std::memory_order_relaxed);
 }
 
-long current_process_id() {
+// Gives the file its name, but never replaces another one.
+bool publish(const std::filesystem::path& from, const std::filesystem::path& to) {
 #if defined(_WIN32)
-  return static_cast<long>(_getpid());
+  return _wrename(from.c_str(), to.c_str()) == 0;
 #else
-  return 0;
+  std::error_code ec;
+  std::filesystem::create_hard_link(from, to, ec);   // fails if the name is taken
+  if (!ec) {
+    std::filesystem::remove(from, ec);
+    return true;
+  }
+  // Some drives have no hard links. Only this program writes names like these.
+  std::error_code taken;
+  if (std::filesystem::symlink_status(to, taken).type() != std::filesystem::file_type::not_found) return false;
+  std::filesystem::rename(from, to, ec);
+  return !ec;
 #endif
 }
 
@@ -448,7 +457,7 @@ std::string compose_message(std::string_view typed, const AttachmentDraft& draft
       "saved in the workspace at:";
   for (const Attachment& item : draft.items) {
     block += "\n- ";
-    block += item.relative_path;
+    block += item.absolute_path.empty() ? item.relative_path : item.absolute_path;
   }
 
   if (is_blank(typed)) return block;
@@ -483,7 +492,7 @@ std::optional<Attachment> save_screenshot(const std::filesystem::path& workspace
     return std::nullopt;
   }
 
-  const std::string temp_name = ".shot-tmp-" + std::to_string(current_process_id()) + "-" +
+  const std::string temp_name = ".shot-tmp-" + std::to_string(process_id()) + "-" +
                                 std::to_string(next_temp_counter()) + ".tmp";
   const fs::path temp_path = screenshots_dir / temp_name;
 
@@ -524,12 +533,7 @@ std::optional<Attachment> save_screenshot(const std::filesystem::path& workspace
   for (std::uint32_t ordinal = 1; ordinal <= 9999; ++ordinal) {
     const std::string name = screenshot_filename(now_ms, image.png, ordinal);
     const fs::path destination = screenshots_dir / name;
-#if defined(_WIN32)
-    const int rename_result = _wrename(temp_path.c_str(), destination.c_str());
-#else
-    const int rename_result = std::rename(temp_path.string().c_str(), destination.string().c_str());
-#endif
-    if (rename_result == 0) {
+    if (publish(temp_path, destination)) {
       published = name;
       break;
     }

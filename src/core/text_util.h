@@ -17,8 +17,12 @@ std::string_view first_line(std::string_view);   // without its line ending
 // Never fail: broken input becomes U+FFFD.
 std::wstring wide_from_utf8(std::string_view);
 std::string utf8_from_wide(std::wstring_view);
+std::string with_valid_utf8(std::string);
 
-// Compares UTF-8 text the way Windows compares file and variable names.
+bool is_utf8(std::string_view);
+
+// Compares UTF-8 text the way Windows compares file and variable names. Other systems fold
+// ASCII letters only. For labels and folder names; paths need same_path_name of platform.h.
 bool equal_ignoring_case(std::string_view, std::string_view);
 
 }  // namespace nexus

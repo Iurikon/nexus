@@ -6,9 +6,7 @@
 // account HTTP adapter.
 #include <doctest/doctest.h>
 
-#define NOMINMAX
-#define WIN32_LEAN_AND_MEAN
-#include <windows.h>
+#include "platform_support.h"
 
 #include <algorithm>
 #include <atomic>
@@ -81,8 +79,10 @@ struct Machine {
   Machine() {
     static int count = 0;
     root = fs::temp_directory_path() /
-           ("nexus-provider-live-" + std::to_string(GetCurrentProcessId()) + "-" +
+           ("nexus-provider-live-" + std::to_string(nexus_test::test_process_id()) + "-" +
             std::to_string(++count));
+    fs::create_directories(root);
+    root = fs::canonical(root);  // the temporary folder can be reached through a link
     local = root / "local";
     home = root / "home";
     log = root / "log";
@@ -90,7 +90,7 @@ struct Machine {
     for (const fs::path& folder : {local, home, log, workspace}) fs::create_directories(folder);
     host.home = home;
     host.local_app_data = local;
-    host.vars["SystemRoot"] = "C:\\Windows";
+    nexus_test::add_base_env(host.vars);
     host.vars["NEXUS_FAKE_LOG"] = utf8(log);
     host.registry = [this](EnvScope, std::string_view name) -> std::optional<std::string> {
       const auto it = user.find(std::string(name));
@@ -112,7 +112,7 @@ ProviderConfig claude_provider() {
   p.id = "claude";
   p.label = "Claude";
   p.kind = CliKind::claude;
-  p.exe = (fs::path(NEXUS_FAKES) / "fake_cli.exe").string();
+  p.exe = nexus_test::fake_program("fake_cli").string();
   return p;
 }
 
@@ -121,7 +121,7 @@ ProviderConfig deepseek_provider() {
   p.id = "deepseek";
   p.label = "DeepSeek";
   p.kind = CliKind::claude;
-  p.exe = (fs::path(NEXUS_FAKES) / "fake_cli.exe").string();
+  p.exe = nexus_test::fake_program("fake_cli").string();
   p.api_key_env = "DEEPSEEK_API_KEY";
   p.base_url = "https://api.deepseek.com/anthropic";
   return p;
@@ -132,7 +132,7 @@ ProviderConfig codex_provider() {
   p.id = "codex";
   p.label = "Codex";
   p.kind = CliKind::codex;
-  p.exe = (fs::path(NEXUS_FAKES) / "fake_codex_server.exe").string();
+  p.exe = nexus_test::fake_program("fake_codex_server").string();
   return p;
 }
 
@@ -658,7 +658,7 @@ TEST_CASE("DeepSeek probe is enabled only for deepseek on the official HTTPS ori
   const ProviderConfig other = {.id = "other",
                                 .label = "Other",
                                 .kind = CliKind::claude,
-                                .exe = (fs::path(NEXUS_FAKES) / "fake_cli.exe").string(),
+                                .exe = nexus_test::fake_program("fake_cli").string(),
                                 .api_key_env = "DEEPSEEK_API_KEY",
                                 .base_url = "https://api.deepseek.com/anthropic"};
   std::vector<Case> cases = {
@@ -1931,15 +1931,16 @@ void run_turn(CliTurnRunner& runner, const Machine& m, std::uint64_t id, const s
   REQUIRE(end->outcome == TurnOutcome::ok);
 }
 
-// How many servers got a usage read and have ended: only then can their log be opened alone.
+// How many servers got a usage read and have ended.
 int ended_reads(const Machine& m) {
   int ended = 0;
   for (const auto& entry : fs::directory_iterator(m.log)) {
     if (read_file(entry.path()).find("account/rateLimits/read") == std::string::npos) continue;
-    const HANDLE file = CreateFileW(entry.path().c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING,
-                                    FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (file == INVALID_HANDLE_VALUE) continue;
-    CloseHandle(file);
+    const std::string name = utf8(entry.path().filename());
+    if (name.starts_with("appserver-") && name.ends_with(".jsonl")) {
+      const unsigned long pid = std::stoul(name.substr(10, name.size() - 16));
+      if (nexus_test::process_alive(pid)) continue;
+    }
     ++ended;
   }
   return ended;
@@ -2010,8 +2011,9 @@ TEST_CASE("U11, U13j the next Codex read keeps, replaces or clears; one without 
     provider.exe = utf8(exe);
     return provider;
   };
-  const fs::path not_a_program = files.root / "not-a-program.exe";
+  const fs::path not_a_program = files.root / nexus_test::program_filename("not-a-program");
   write_file(not_a_program, "not a program");
+  nexus_test::make_executable(not_a_program);
   ProviderConfig second_codex = codex_provider();
   second_codex.id = "codex-2";
   struct Unanswered {
@@ -2023,7 +2025,7 @@ TEST_CASE("U11, U13j the next Codex read keeps, replaces or clears; one without 
       {"close", codex_provider(), "Codex closed before reporting usage"},
       {"silent", codex_provider(), "Codex did not answer in time"},
       {"close", with_exe(not_a_program), "Could not start Codex"},
-      {"close", with_exe(files.root / "missing.exe"), "Codex is not available"},
+      {"close", with_exe(files.root / nexus_test::program_filename("missing")), "Codex is not available"},
       {R"("error":{"code":-32000,"message":"secret-token-123"})", second_codex, kReadFailed},
   };
   std::vector<std::unique_ptr<CodexReads>> failing;
@@ -2628,4 +2630,137 @@ TEST_CASE("R9 a missing Codex thread marks the session lost and does not fall ba
   CHECK(end->outcome == TurnOutcome::failed);
   CHECK(end->session_lost);
   CHECK_FALSE(has_exec_log(m.log));
+}
+
+// Multi-root R5 of docs/design/multi-root-workspaces.md §5.8.
+TEST_CASE("multi-root R5 Codex app server writableRoots for write and read tasks") {
+  auto make_folders = [](const Machine& m) {
+    const fs::path second = m.root / "second";
+    const fs::path third = m.root / "third";
+    fs::create_directories(second);
+    fs::create_directories(third);
+    return std::vector<WorkspaceFolder>{
+        {"main", utf8(fs::canonical(m.workspace))},
+        {"second", utf8(fs::canonical(second))},
+        {"third", utf8(fs::canonical(third))},
+    };
+  };
+
+  SUBCASE("write task in second sends main and second; accepted when server echoes second") {
+    Machine m;
+    const auto folders = make_folders(m);
+    m.host.vars["NEXUS_FAKE_CODEX_THREAD_ROOTS"] =
+        json::array({folders[0].path, folders[1].path}).dump();
+    CliTurnRunner runner(with({codex_provider()}), m.host);
+    TurnRequest r = write_request(m, "codex", "hello");
+    r.folders = folders;
+    r.paths = {"second/a.txt"};
+    runner.start(1, r);
+    const auto turns = collect(runner, 1);
+    REQUIRE(turns.count(1) == 1);
+    CHECK(last_of(turns.at(1), TurnEventKind::finished)->outcome == TurnOutcome::ok);
+    CHECK_FALSE(has_exec_log(m.log));
+    bool checked_turn_start = false;
+    for (const json& entry : server_log(m.log)) {
+      if (entry.value("dir", "") != "in") continue;
+      if (entry["msg"].value("method", "") != "turn/start") continue;
+      CHECK(entry["msg"]["params"]["sandboxPolicy"]["type"] == "workspaceWrite");
+      const auto& roots = entry["msg"]["params"]["sandboxPolicy"]["writableRoots"];
+      REQUIRE(roots.is_array());
+      CHECK(roots.size() == 2);
+      CHECK(same_path_text(roots[0].get<std::string>(), folders[0].path));
+      CHECK(same_path_text(roots[1].get<std::string>(), folders[1].path));
+      checked_turn_start = true;
+    }
+    CHECK(checked_turn_start);
+  }
+
+  SUBCASE("a returned root counts as the folder it leads to") {
+    Machine m;
+    const auto folders = make_folders(m);
+    // <root>/to-second leads to the approved folder; <root>/link leads to <root>/away/inner.
+    const fs::path to_second = m.root / "to-second";
+    const fs::path link = m.root / "link";
+    fs::create_directories(m.root / "away" / "inner");
+    fs::create_directories(m.root / "away" / "second");
+    REQUIRE(nexus_test::make_folder_link(to_second, m.root / "second"));
+    REQUIRE(nexus_test::make_folder_link(link, m.root / "away" / "inner"));
+    std::string reported;
+    bool accepted = false;
+    SUBCASE("a link to an approved folder is accepted") {
+      reported = utf8(to_second);
+      accepted = true;
+    }
+    SUBCASE("a link to another folder is refused") { reported = utf8(link); }
+    SUBCASE("a folder that does not exist is refused") { reported = utf8(m.root / "gone"); }
+    SUBCASE("a relative path is refused") { reported = "second"; }
+#ifndef _WIN32
+    // Windows removes ".." from the text before it follows links; other systems do not. As text
+    // both of these are <root>/second.
+    SUBCASE("a link and .. that lead outside are refused") {
+      reported = utf8(m.root) + "/link/../second";
+    }
+    SUBCASE("a missing folder and .. are refused") {
+      reported = utf8(m.root) + "/gone/../second";
+    }
+#endif
+    CAPTURE(reported);
+    m.host.vars["NEXUS_FAKE_CODEX_THREAD_ROOTS"] =
+        json::array({folders[0].path, reported}).dump();
+    CliTurnRunner runner(with({codex_provider()}), m.host);
+    TurnRequest r = write_request(m, "codex", "hello");
+    r.folders = folders;
+    r.paths = {"second/a.txt"};
+    runner.start(1, r);
+    const auto turns = collect(runner, 1);
+    nexus_test::remove_folder_link(to_second);
+    nexus_test::remove_folder_link(link);
+    REQUIRE(turns.count(1) == 1);
+    CHECK(last_of(turns.at(1), TurnEventKind::finished)->outcome == TurnOutcome::ok);
+    bool turn_start = false;
+    for (const json& entry : server_log(m.log))
+      if (entry.value("dir", "") == "in" && entry["msg"].value("method", "") == "turn/start")
+        turn_start = true;
+    CHECK(turn_start == accepted);
+    CHECK(has_exec_log(m.log) != accepted);
+  }
+
+  SUBCASE("server reply with third root falls back to codex exec") {
+    Machine m;
+    const auto folders = make_folders(m);
+    m.host.vars["NEXUS_FAKE_CODEX_THREAD_ROOTS"] =
+        json::array({folders[0].path, folders[2].path}).dump();
+    CliTurnRunner runner(with({codex_provider()}), m.host);
+    TurnRequest r = write_request(m, "codex", "hello");
+    r.folders = folders;
+    r.paths = {"second/a.txt"};
+    runner.start(1, r);
+    const auto turns = collect(runner, 1);
+    REQUIRE(turns.count(1) == 1);
+    CHECK(last_of(turns.at(1), TurnEventKind::finished)->outcome == TurnOutcome::ok);
+    CHECK(has_exec_log(m.log));
+  }
+
+  SUBCASE("read task sends no writableRoots") {
+    Machine m;
+    const auto folders = make_folders(m);
+    CliTurnRunner runner(with({codex_provider()}), m.host);
+    TurnRequest r = request(m, "codex", "hello");
+    r.folders = folders;
+    runner.start(1, r);
+    const auto turns = collect(runner, 1);
+    REQUIRE(turns.count(1) == 1);
+    CHECK(last_of(turns.at(1), TurnEventKind::finished)->outcome == TurnOutcome::ok);
+    CHECK_FALSE(has_exec_log(m.log));
+    int turn_starts = 0;
+    for (const json& entry : server_log(m.log)) {
+      if (entry.value("dir", "") != "in") continue;
+      if (entry["msg"].value("method", "") != "turn/start") continue;
+      const json& policy = entry["msg"]["params"]["sandboxPolicy"];
+      CHECK(policy["type"] == "readOnly");
+      CHECK_FALSE(policy.contains("writableRoots"));
+      ++turn_starts;
+    }
+    CHECK(turn_starts == 1);
+  }
 }

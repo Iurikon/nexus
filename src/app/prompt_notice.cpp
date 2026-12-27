@@ -44,4 +44,8 @@ void restore_notice(PromptNoticeState& state, std::int64_t now_ms) {
   state.armed_at_ms = now_ms + kPromptArmMs;
 }
 
+void rearm_notice(PromptNoticeState& state, std::int64_t now_ms) {
+  state.armed_at_ms = now_ms + kPromptArmMs;
+}
+
 }  // namespace nexus::app

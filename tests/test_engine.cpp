@@ -1363,17 +1363,17 @@ TEST_CASE("N12: tasks of an unavailable provider move before the plan is shown")
   Rig rig;
   std::vector<std::string> expected;
   std::string moved;
-  SUBCASE("to the available provider with the fewest tasks") {
+  SUBCASE("in fallback order: codex, gemini, claude, others, deepseek") {
     rig.providers[1].available = false;
     rig.on_plan({task("t1"), task("t2"), task("t3", {{"provider", "codex"}}),
                  task("t4", {{"provider", ""}})});
-    expected = {"claude", "claude", "deepseek", "deepseek"};
+    expected = {"claude", "claude", "claude", "claude"};
     moved = "t3";
   }
-  SUBCASE("ties go by the order of the settings, and nothing named is moved") {
+  SUBCASE("empty provider uses fallback order and nothing named is moved") {
     rig.on_plan({task("t1", {{"provider", ""}}), task("t2", {{"provider", ""}}),
                  task("t3", {{"provider", ""}})});
-    expected = {"claude", "codex", "deepseek"};
+    expected = {"codex", "codex", "codex"};
   }
   REQUIRE(rig.run());
 
@@ -1539,9 +1539,9 @@ TEST_CASE("N13: a reply of the lead that reaches a limit runs again elsewhere") 
           "lead:plan t1:work t2:work lead:reply lead:reply t2:continue lead:summary");
   CHECK(rig.turns("lead", P::reply)[0]->provider == "claude");
 
-  // Codex comes first in the settings, but it has two tasks and DeepSeek has none.
+  // Lead falls back in order (codex, gemini, claude) and never moves to DeepSeek.
   const TurnRequest& again = *rig.turns("lead", P::reply)[1];
-  CHECK(again.provider == "deepseek");
+  CHECK(again.provider == "codex");
   CHECK(again.session == "");
   CHECK(has(again.prompt, kPrompt));
   CHECK(has(again.prompt, "Which colour?"));
@@ -1552,8 +1552,8 @@ TEST_CASE("N13: a reply of the lead that reaches a limit runs again elsewhere") 
 
   CHECK(has(rig.turns("t2", P::continue_)[0]->prompt, "Blue."));
   CHECK(rig.count(EventKind::message_sent) == 2);  // the question once, and its answer
-  CHECK(rig.turns("lead", P::summary)[0]->provider == "deepseek");
-  CHECK(rig.turns("lead", P::summary)[0]->session == "session-of-lead-deepseek");
+  CHECK(rig.turns("lead", P::summary)[0]->provider == "codex");
+  CHECK(rig.turns("lead", P::summary)[0]->session == "session-of-lead-codex");
   CHECK(rig.count(EventKind::notice) == 1);
   CHECK(rig.notices_of("lead") == 1);
   CHECK(rig.state.status == RunStatus::done);
@@ -1646,7 +1646,7 @@ TEST_CASE("N13e: a waiting agent goes on with its own provider after that is out
   rig.on("t3", P::reply, ok(report({{"report", "Blue."}}), 300));
   REQUIRE(rig.run());
   REQUIRE(rig.purposes("t2") == "work work");
-  CHECK(rig.turns("t2")[1]->provider == "deepseek");
+  CHECK(rig.turns("t2")[1]->provider == "codex");
   REQUIRE(rig.purposes("t1") == "work continue");
   CHECK(rig.place(EventKind::turn_finished, "t2", "work") <
         rig.place(EventKind::turn_started, "t1", "continue"));
@@ -2576,4 +2576,103 @@ TEST_CASE("PR13 the task prompt states the new permission rule") {
   const std::string prompt = rig.turns("t1", P::work)[0]->prompt;
   CHECK(has(prompt, nexus_test::kTaskPermissionRule));
   CHECK_FALSE(has(prompt, "Nobody can answer a prompt or a permission request while you work."));
+}
+
+TEST_CASE("multi-root P2 workspace section reaches the plan, task and takeover prompts") {
+  Rig rig;
+  rig.request.workspace = "C:/Work/app";
+  rig.request.folders = {{"app", "C:/Work/app"}, {"server", "C:/Work/server"}};
+  rig.on_plan({writer("t1", {})});
+  rig.on("lead", P::summary, ends(TurnOutcome::limited, "Usage limit reached"));
+  rig.on("lead", P::summary, ok(report({{"report", "Done."}})));
+  REQUIRE(rig.run());
+
+  const std::string section =
+      "## Workspace folders\n\n"
+      "The workspace has 2 folders. In plans and reports, a path starts with the name of its "
+      "folder, such as `app/<path>`.\n\n"
+      "- `app`: C:/Work/app (working directory)\n"
+      "- `server`: C:/Work/server\n\n"
+      "Use absolute paths in your tools. Before you work in a folder, read the `AGENTS.md` or "
+      "`CLAUDE.md` at its top, if there is one.";
+  const auto lead = rig.turns("lead");
+  const auto work = rig.turns("t1", P::work);
+  REQUIRE(lead.size() == 3);
+  REQUIRE(work.size() == 1);
+  REQUIRE(lead.back()->provider == "codex");
+  for (const auto* turn : {lead.front(), lead.back()}) {
+    CAPTURE(turn->prompt);
+    CHECK(has(turn->prompt, section + "\n\n## Request of the user"));
+    CHECK(has(turn->prompt, "on one workspace with several folders"));
+  }
+  CHECK(has(lead.front()->prompt,
+            "Paths are folders or files and start with the name of a workspace folder. "
+            "The name alone means that whole folder. An empty list means all folders."));
+  const auto& prompt = work.front()->prompt;
+  const auto working = prompt.find("Working in the Nexus");
+  const auto folders = prompt.find(section);
+  REQUIRE(working != std::string::npos);
+  REQUIRE(folders != std::string::npos);
+  REQUIRE(folders > 0);
+  CHECK(prompt.find("\n## ", working) == folders - 1);
+  CHECK(has(prompt, "starting with the name of its workspace folder."));
+  CHECK(has(prompt, "in all folders of the workspace."));
+  CHECK(work.front()->folders == rig.request.folders);
+}
+
+TEST_CASE("multi-root P3 plain workspace retains the one-folder prompt wording") {
+  Rig rig;
+  rig.on_plan({writer("t1", {})});
+  rig.on("lead", P::summary, ends(TurnOutcome::limited, "Usage limit reached"));
+  rig.on("lead", P::summary, ok(report({{"report", "Done."}})));
+  REQUIRE(rig.run());
+  const auto lead = rig.turns("lead");
+  const auto work = rig.turns("t1", P::work);
+  REQUIRE(lead.size() == 3);
+  REQUIRE(work.size() == 1);
+  for (const auto* turn : {lead.front(), lead.back(), work.front()}) {
+    CHECK_FALSE(has(turn->prompt, "## Workspace folders"));
+  }
+  CHECK(has(lead.front()->prompt, "on one workspace folder"));
+  CHECK(has(lead.back()->prompt, "on one workspace folder"));
+  CHECK(has(lead.front()->prompt,
+            "Paths are folders or files relative to the workspace. An empty list means the whole workspace."));
+  CHECK(has(work.front()->prompt, "relative to the workspace."));
+  CHECK(has(work.front()->prompt, "in the whole workspace."));
+}
+
+TEST_CASE("multi-root P4 writers in separate roots run together but nested writers wait") {
+  Rig rig;
+  bool concurrent = false;
+  SUBCASE("separate roots with the same relative path") {
+    rig.request.workspace = "C:/w/app";
+    rig.request.folders = {{"app", "C:/w/app"}, {"server", "C:/w/server"}};
+    rig.on_plan({writer("t1", {"app/src"}), writer("t2", {"server/src"})});
+    concurrent = true;
+  }
+  SUBCASE("the same subtree under two names") {
+    rig.request.workspace = "C:/w/mono";
+    rig.request.folders = {{"mono", "C:/w/mono"}, {"web", "C:/w/mono/web"}, {"srv", "D:/srv"}};
+    rig.on_plan({writer("t1", {"mono"}), writer("t2", {"web/a"})});
+  }
+  REQUIRE(rig.run());
+  CHECK(rig.status("t1") == TaskStatus::done);
+  CHECK(rig.status("t2") == TaskStatus::done);
+  CHECK(rig.together("t1", "t2") == concurrent);
+}
+
+TEST_CASE("multi-root P5 changed-file summary uses named paths and warns on both escapes") {
+  Rig rig;
+  rig.request.workspace = "C:/w/app";
+  rig.request.folders = {{"app", "C:/w/app"}, {"server", "C:/w/server"}};
+  rig.on_plan({writer("t1", {"server/src"})});
+  rig.on("t1", P::work, ok(report({{"files_changed", list({
+      R"(C:\w\server\src\a)", "server/b", "src/c"})}})));
+  REQUIRE(rig.run());
+  const auto summaries = rig.turns("lead", P::summary);
+  REQUIRE(summaries.size() == 1);
+  CHECK(has(summaries.front()->prompt, "Files changed: server/src/a, server/b, src/c"));
+  CHECK(rig.notices_of("t1") == 2);
+  CHECK(rig.noticed("Changed server/b, which is outside its paths: server/src"));
+  CHECK(rig.noticed("Changed src/c, which is outside its paths: server/src"));
 }

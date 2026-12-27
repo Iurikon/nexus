@@ -444,6 +444,14 @@ std::string to_line(const Event& event) {
   if (event.kind == EventKind::run_started) {
     text("parent", event.parent);
     for (const auto& [id, model] : event.models) line["models"][id] = model_json(model);
+    if (!event.folders.empty()) {
+      ordered_json folders = ordered_json::array();
+      for (const WorkspaceFolder& folder : event.folders) {
+        folders.push_back({{"name", folder.name}, {"path", folder.path}});
+      }
+      line["folders"] = std::move(folders);
+    }
+    text("workspace_file", event.workspace_file);
   }
   if (event.tokens) {
     const auto count = [](const std::optional<std::int64_t>& value) -> ordered_json {
@@ -534,6 +542,20 @@ std::optional<Event> event_from_line(std::string_view line) {
         event.models.emplace(id, std::move(model));
       }
     }
+    if (const auto folders = object.find("folders"); folders != object.end()) {
+      if (!folders->is_array()) return std::nullopt;
+      for (const json& item : *folders) {
+        if (!item.is_object() || !item.contains("name") || !item.contains("path")) {
+          return std::nullopt;
+        }
+        WorkspaceFolder folder;
+        if (!read_value(item["name"], folder.name) || !read_value(item["path"], folder.path)) {
+          return std::nullopt;
+        }
+        event.folders.push_back(std::move(folder));
+      }
+    }
+    if (!read(object, "workspace_file", event.workspace_file)) return std::nullopt;
   }
   const bool opened = event.kind == EventKind::prompt_opened;
   if (opened || event.kind == EventKind::prompt_changed) {
@@ -665,6 +687,8 @@ void apply(RunState& run, const Event& event) {
       run.parent = event.parent;
       run.configured_models = event.models;
       run.workspace = event.ref;
+      run.folders = event.folders;
+      run.workspace_file = event.workspace_file;
       AgentState& lead = run.agents.emplace_back();
       lead.id = "lead";
       lead.title = "Lead";

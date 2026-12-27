@@ -14,6 +14,7 @@
 
 #include <app/agent_windows.h>
 #include <app/markdown_view.h>
+#include <app/office_ids.h>
 #include <app/source_control_model.h>
 #include <app/theme.h>
 #include <nexus/config.h>
@@ -125,6 +126,7 @@ struct SourceControlView::Impl {
   explicit Impl(bool demo) : demo(demo) {}
 
   const bool demo;
+  const int folder_id = next_folder_tool_id();
   std::filesystem::path workspace;
   std::unique_ptr<GitService> service;
   std::shared_ptr<const GitSnapshot> snap = std::make_shared<GitSnapshot>();
@@ -156,18 +158,21 @@ struct SourceControlView::Impl {
   std::uint64_t create_id = 0;
   bool close_popups = false;
 
+  std::string new_tag, tag_remote;
+  std::uint64_t create_tag_id = 0;
+
   // Notices
   std::string start_error;
   std::uint64_t dismissed_id = 0, seen_last_id = 0;
   std::int64_t done_until_ms = 0;
   bool details_open = false;
 
-  struct Discard {
-    FileRow row;
+  struct Confirmation {
+    GitAction action;
     DiscardPrompt prompt;
     bool opened = false;
   };
-  std::optional<Discard> discard;
+  std::optional<Confirmation> confirmation;
 
   // The diff pane measures a diff once for each snapshot.
   std::uint64_t measured_version = 0;
@@ -180,7 +185,7 @@ struct SourceControlView::Impl {
   bool want_refresh = false, want_cancel = false;
 
   void set_workspace(std::filesystem::path path);
-  void draw(bool& open, bool run_active);
+  void draw(bool& open, bool run_active, int slot, FolderChoice* choice);
   void take_snapshot();
   void rebuild_rows();
   void select(std::size_t index);
@@ -192,6 +197,7 @@ struct SourceControlView::Impl {
   void draw_empty(const EmptyState&);
   void top_row(const ActionBlocks&);
   void branch_popup(const ActionBlocks&);
+  void tag_popup(const ActionBlocks&);
   void remote_popup(const ActionBlocks&);
   void changes_list(float height);
   void file_line(std::size_t index, float height);
@@ -200,10 +206,12 @@ struct SourceControlView::Impl {
   void file_pane();
   void commit_pane();
   void diff_view(const GitDiff&, bool single_file);
-  void discard_question();
+  void action_question();
 
   std::string busy_reason() const { return snap->running ? "Wait for the current git command." : ""; }
-  void ask_discard(const FileRow& row) { discard = Discard{row, discard_prompt(row, snap->status)}; }
+  void ask_discard(const FileRow& row) {
+    confirmation = Confirmation{discard_action(row), discard_prompt(row, snap->status)};
+  }
   void push(std::string remote) {
     GitAction action;
     action.op = GitOp::push;
@@ -228,12 +236,14 @@ void SourceControlView::Impl::set_workspace(std::filesystem::path path) {
   message.clear();
   reload_message = true;
   new_branch.clear();
-  commit_id = create_id = 0;
+  new_tag.clear();
+  tag_remote.clear();
+  commit_id = create_id = create_tag_id = 0;
   start_error.clear();
   dismissed_id = seen_last_id = 0;
   done_until_ms = 0;
   details_open = false;
-  discard.reset();
+  confirmation.reset();
   close_popups = true;
   if (service) {
     service->set_workspace(workspace);
@@ -260,6 +270,10 @@ void SourceControlView::Impl::take_snapshot() {
       reload_message = true;
     }
     commit_id = 0;
+  }
+  if (last.id == create_tag_id) {
+    if (last.ok) new_tag = suggested_git_tag(snap->tags);
+    create_tag_id = 0;
   }
   if (last.id == create_id) {
     if (last.ok) new_branch.clear();
@@ -336,6 +350,7 @@ void SourceControlView::Impl::run_requests() {
     const std::uint64_t id = service->start(*action, start_error);
     if (action->op == GitOp::commit) commit_id = id;
     if (action->op == GitOp::create_branch) create_id = id;
+    if (action->op == GitOp::create_tag) create_tag_id = id;
   }
   if (std::exchange(want_refresh, false)) {
     idle_since_ms = now_ms;
@@ -348,14 +363,19 @@ void SourceControlView::Impl::run_requests() {
 
 // --- Window --------------------------------------------------------------------------
 
-void SourceControlView::Impl::draw(bool& open, bool run_active) {
+void SourceControlView::Impl::draw(bool& open, bool run_active, int slot, FolderChoice* choice) {
   bool keep_open = true;
   // It never takes the keyboard by itself. Panels focuses it when the user asks for it.
   const bool visible = ImGui::Begin(kSourceControlWindowName, &keep_open,
                                     ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoFocusOnAppearing |
                                         ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
+  std::optional<OfficeIds> ids(std::in_place, slot);
   if (visible) {
     decorate_panel();
+    if (choice) folder_list(choice->names, choice->chosen);
+  }
+  if (choice) ImGui::PushID(folder_id);
+  if (visible) {
     if (!demo) {
       const int frame = ImGui::GetFrameCount();
       want_refresh |= last_visible_frame != frame - 1 || std::exchange(workspace_changed, false);
@@ -375,7 +395,9 @@ void SourceControlView::Impl::draw(bool& open, bool run_active) {
     }
     content(run_active);
   }
-  discard_question();   // also when the tab is hidden behind it
+  action_question();   // also when the tab is hidden behind it
+  if (choice) ImGui::PopID();
+  ids.reset();
   ImGui::End();
   if (visible) {
     run_requests();
@@ -472,8 +494,9 @@ void SourceControlView::Impl::top_row(const ActionBlocks& blocks) {
   const char* const fetch_text = icons ? ICON_FA_CLOUD_ARROW_DOWN "##fetch" : "Fetch##fetch";
   const char* const pull_text = icons ? ICON_FA_ARROW_DOWN "##pull" : "Pull##pull";
   const char* const refresh_text = icons ? ICON_FA_ROTATE "##refresh" : "Refresh##refresh";
-  const float buttons = button_width(fetch_text) + button_width(pull_text) + button_width(push_text.c_str()) +
-                        button_width(refresh_text) + 3 * gap;
+  constexpr const char* tags = ICON_FA_TAG "##tags";
+  const float buttons = button_width(tags) + button_width(fetch_text) + button_width(pull_text) + button_width(push_text.c_str()) +
+                        button_width(refresh_text) + 4 * gap;
 
   const float room = std::max(width - buttons - gap, px(40));
   const std::string branch = branch_label(status), sync = sync_label(status);
@@ -514,6 +537,16 @@ void SourceControlView::Impl::top_row(const ActionBlocks& blocks) {
   }
   ImGui::SameLine();
   ImGui::SetCursorPosX(start + std::max(width - buttons, branch_w + gap));
+  if (cut_button(tags, ButtonKind::normal)) {
+    new_tag = suggested_git_tag(snap->tags);
+    tag_remote.clear();
+    ImGui::OpenPopup("tags");
+  }
+  tooltip("Tags");
+  ImGui::SetNextWindowPos({ImGui::GetItemRectMin().x, ImGui::GetItemRectMax().y + px(2)},
+                          ImGuiCond_Appearing);
+  tag_popup(blocks);
+  ImGui::SameLine();
   if (action_button(fetch_text, ButtonKind::normal, blocks.fetch, icons ? "Fetch" : "")) {
     queued.emplace().op = GitOp::fetch;
   }
@@ -534,6 +567,86 @@ void SourceControlView::Impl::top_row(const ActionBlocks& blocks) {
   ImGui::SameLine();
   if (cut_button(refresh_text, ButtonKind::normal)) want_refresh = true;
   tooltip(icons ? "Refresh (F5)" : "F5");
+}
+
+void SourceControlView::Impl::tag_popup(const ActionBlocks& blocks) {
+  if (!ImGui::BeginPopup("tags")) return;
+  if (close_popups || ImGui::IsKeyPressed(ImGuiKey_Escape, false)) {
+    ImGui::CloseCurrentPopup();
+    ImGui::EndPopup();
+    return;
+  }
+  const float gap = ImGui::GetStyle().ItemSpacing.x;
+  const float field_width = px(200);
+  const float width = field_width + gap + button_width("Create");
+  ImGui::SetNextItemWidth(field_width);
+  const bool enter = ImGui::InputTextWithHint("##new_tag", "Tag name", &new_tag,
+                                              ImGuiInputTextFlags_EnterReturnsTrue);
+  ImGui::SameLine();
+  const bool valid = valid_git_tag_name(new_tag);
+  const std::string invalid = valid ? "" : "That is not a valid tag name.";
+  const bool create = action_button("Create", ButtonKind::normal,
+                                    blocks.create_tag.empty() ? invalid : blocks.create_tag,
+                                    "Create a local tag on the current commit.");
+  if (!valid) small_text(palette::error, invalid, true);
+  if ((create || enter) && valid && blocks.create_tag.empty()) {
+    queued = create_tag_action(*snap, new_tag);
+  }
+  if (snap->last && !snap->last->ok && snap->last->action.op == GitOp::create_tag &&
+      snap->last->id != dismissed_id) small_text(palette::error, snap->last->error.text, true);
+
+  const auto& remotes = snap->remotes;
+  if (std::ranges::find(remotes, tag_remote) == remotes.end()) {
+    tag_remote = std::ranges::find(remotes, "origin") != remotes.end() ? "origin" :
+                 remotes.empty() ? "" : remotes.front();
+  }
+  if (remotes.size() > 1) {
+    ImGui::SetNextItemWidth(field_width);
+    if (ImGui::BeginCombo("Remote", git_display_text(tag_remote).c_str())) {
+      for (std::size_t i = 0; i < remotes.size(); ++i) {
+        ImGui::PushID(static_cast<int>(i));
+        const auto& remote = remotes[i];
+        if (ImGui::Selectable("##remote", remote == tag_remote)) tag_remote = remote;
+        const ImVec2 at = ImGui::GetItemRectMin();
+        const auto label = git_display_text(remote);
+        ImGui::GetWindowDrawList()->AddText(at, packed(ivory), label.c_str());
+        if (remote == tag_remote) ImGui::SetItemDefaultFocus();
+        ImGui::PopID();
+      }
+      ImGui::EndCombo();
+    }
+  }
+
+  if (snap->tags.empty()) {
+    small_text(ivory_shade, "No tags yet");
+  } else {
+    const float row_height = ImGui::GetFrameHeightWithSpacing();
+    const float list_height = std::min(row_height * static_cast<float>(snap->tags.size()), px(260));
+    if (ImGui::BeginChild("tag_list", {width, list_height})) {
+      ImGuiListClipper clipper;
+      clipper.Begin(static_cast<int>(snap->tags.size()), row_height);
+      while (clipper.Step()) {
+        for (int i = clipper.DisplayStart; i < clipper.DisplayEnd; ++i) {
+          const auto& tag = snap->tags[static_cast<std::size_t>(i)];
+          ImGui::PushID(i);
+          const float button = button_width("Push");
+          const float label_width = ImGui::GetContentRegionAvail().x - button - gap;
+          ImGui::AlignTextToFramePadding();
+          const auto label = git_display_text(tag.name) + "  " + git_display_text(tag.commit.substr(0, 7));
+          coloured(ivory, fit_text(label, label_width));
+          tooltip(label);
+          ImGui::SameLine(ImGui::GetCursorStartPos().x + label_width + gap);
+          if (!queued && action_button("Push", ButtonKind::normal, blocks.push_tag)) {
+            confirmation = Confirmation{push_tag_action(tag, tag_remote), push_tag_prompt(tag, tag_remote)};
+          }
+          ImGui::PopID();
+        }
+      }
+    }
+    ImGui::EndChild();
+  }
+  if (confirmation) ImGui::CloseCurrentPopup();
+  ImGui::EndPopup();
 }
 
 void SourceControlView::Impl::branch_popup(const ActionBlocks& blocks) {
@@ -1097,18 +1210,18 @@ void SourceControlView::Impl::diff_view(const GitDiff& diff, bool single_file) {
 
 // --- Discard -------------------------------------------------------------------------
 
-void SourceControlView::Impl::discard_question() {
-  constexpr const char* id = "##discard_question";
-  if (discard && !std::exchange(discard->opened, true)) ImGui::OpenPopup(id);
+void SourceControlView::Impl::action_question() {
+  constexpr const char* id = "##source_control_question";
+  if (confirmation && !std::exchange(confirmation->opened, true)) ImGui::OpenPopup(id);
   if (!ImGui::IsPopupOpen(id)) return;
   ImGui::SetNextWindowPos(ImGui::GetMainViewport()->GetCenter(), ImGuiCond_Always, {0.5f, 0.5f});
   ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(px(22), px(18)));
   if (ImGui::BeginPopupModal(id, nullptr, ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoTitleBar |
                                               ImGuiWindowFlags_NoSavedSettings)) {
-    if (!discard) {   // another workspace
+    if (!confirmation) {   // another workspace
       ImGui::CloseCurrentPopup();
     } else {
-      const DiscardPrompt& prompt = discard->prompt;
+      const DiscardPrompt& prompt = confirmation->prompt;
       ImGui::PushFont(fonts().strong, kTitleSize);
       coloured(gold, prompt.title);
       ImGui::PopFont();
@@ -1124,9 +1237,9 @@ void SourceControlView::Impl::discard_question() {
       // Enter and Space work only while the keyboard cursor shows, and a click before had hidden it.
       if (ImGui::IsWindowAppearing()) ImGui::SetNavCursorVisible(true);
       const bool cancelled = cancel || ImGui::IsKeyPressed(ImGuiKey_Escape, false);
-      if (confirmed && !cancelled) queued = discard_action(discard->row);
+      if (confirmed && !cancelled) queued = std::move(confirmation->action);
       if (confirmed || cancelled) {
-        discard.reset();
+        confirmation.reset();
         ImGui::CloseCurrentPopup();
       }
     }
@@ -1144,9 +1257,14 @@ void SourceControlView::set_workspace(std::filesystem::path workspace) {
   impl_->set_workspace(std::move(workspace));
 }
 
-void SourceControlView::draw(bool& open, bool run_active, std::int64_t now_ms) {
+std::filesystem::path SourceControlView::root() const {
+  return impl_->snap->state == GitRepoState::ready ? impl_->snap->root : std::filesystem::path{};
+}
+
+void SourceControlView::draw(bool& open, bool run_active, std::int64_t now_ms, int slot,
+                             FolderChoice* choice) {
   impl_->now_ms = now_ms;
-  impl_->draw(open, run_active);
+  impl_->draw(open, run_active, slot, choice);
 }
 
 }  // namespace nexus::app

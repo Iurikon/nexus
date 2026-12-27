@@ -34,24 +34,11 @@ bool same_path(const std::string& a, const std::string& b) {
 }
 
 void append_log(const std::string& path, const std::string& line) {
-  if (path.empty()) return;
-  HANDLE file = CreateFileW(fake::widen(path).c_str(), FILE_APPEND_DATA,
-                            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
-                            OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-  if (file == INVALID_HANDLE_VALUE) return;
-  DWORD written = 0;
-  WriteFile(file, line.data(), static_cast<DWORD>(line.size()), &written, nullptr);
-  CloseHandle(file);
+  fake::append_file(path, line);
 }
 
 void write_marker(const std::string& path, const std::string& text) {
-  if (path.empty()) return;
-  HANDLE file = CreateFileW(fake::widen(path).c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr,
-                            CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-  if (file == INVALID_HANDLE_VALUE) return;
-  DWORD written = 0;
-  WriteFile(file, text.data(), static_cast<DWORD>(text.size()), &written, nullptr);
-  CloseHandle(file);
+  fake::overwrite_file(path, text);
 }
 
 std::size_t command_index(const std::vector<std::string>& args) {
@@ -93,15 +80,15 @@ std::string status_bytes(const std::string& untracked, bool staged = false) {
 
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
   fake::binary_streams();
-  const std::vector<std::string> args = fake::arguments();
+  const std::vector<std::string> args = fake::arguments(argc, argv);
   const std::size_t command_at = command_index(args);
   const std::string command = command_at < args.size() ? args[command_at] : "";
-  const std::string mode = fake::env(L"NEXUS_FAKE_GIT_MODE");
-  const std::string log_path = fake::env(L"NEXUS_FAKE_GIT_LOG");
-  const std::string started_path = fake::env(L"NEXUS_FAKE_GIT_STARTED");
-  const std::string pid = std::to_string(GetCurrentProcessId());
+  const std::string mode = fake::env("NEXUS_FAKE_GIT_MODE");
+  const std::string log_path = fake::env("NEXUS_FAKE_GIT_LOG");
+  const std::string started_path = fake::env("NEXUS_FAKE_GIT_STARTED");
+  const std::string pid = std::to_string(fake::pid());
 
   std::string joined = command;
   for (std::size_t i = command_at + 1; i < args.size(); ++i) joined += " " + args[i];
@@ -131,20 +118,20 @@ int main() {
 
   if (mode == "hang-fetch" && command == "fetch") {
     write_marker(started_path, pid);
-    Sleep(5000);
+    fake::sleep_ms(5000);
     return finish(0);
   }
   if (mode == "hang-commit" && command == "commit") {
     write_marker(started_path, pid);
-    Sleep(5000);
+    fake::sleep_ms(5000);
     return finish(0);
   }
   if (mode == "switch-slow-status" && command == "status") {
-    const std::string old_dir = fake::env(L"NEXUS_FAKE_GIT_OLD_DIR");
-    const std::string new_dir = fake::env(L"NEXUS_FAKE_GIT_NEW_DIR");
+    const std::string old_dir = fake::env("NEXUS_FAKE_GIT_OLD_DIR");
+    const std::string new_dir = fake::env("NEXUS_FAKE_GIT_NEW_DIR");
     if (same_path(cwd, old_dir)) {
       write_marker(started_path, pid);
-      Sleep(5000);
+      fake::sleep_ms(5000);
       fake::out(status_bytes("old.txt"));
       return finish(0);
     }
@@ -154,10 +141,10 @@ int main() {
     }
   }
 
-  const std::string slow_command = fake::env(L"NEXUS_FAKE_GIT_SLOW_COMMAND");
+  const std::string slow_command = fake::env("NEXUS_FAKE_GIT_SLOW_COMMAND");
   if (!slow_command.empty() && command == slow_command) {
-    const std::string delay = fake::env(L"NEXUS_FAKE_GIT_DELAY_MS");
-    if (!delay.empty()) Sleep(static_cast<DWORD>(std::stoul(delay)));
+    const std::string delay = fake::env("NEXUS_FAKE_GIT_DELAY_MS");
+    if (!delay.empty()) fake::sleep_ms(std::stoul(delay));
   }
 
   if (command == "rev-parse") {
@@ -172,6 +159,25 @@ int main() {
     fake::out("origin\n");
     return finish(0);
   }
-  // for-each-ref, log, show and every mutation succeed with no output.
+  if (command == "for-each-ref") {
+    const bool asks_tags = std::any_of(args.begin() + static_cast<std::ptrdiff_t>(command_at),
+                                       args.end(), [](const std::string& a) {
+                                         return a == "refs/tags" || a.starts_with("refs/tags/");
+                                       });
+    if (asks_tags) {
+      const std::string tag_name = fake::env("NEXUS_FAKE_GIT_TAG");
+      if (!tag_name.empty()) {
+        std::string rec = tag_name;
+        rec.push_back('\0');
+        rec += "0123456789abcdef0123456789abcdef01234567";
+        rec.push_back('\0');
+        rec.push_back('\0');
+        rec.push_back('\n');
+        fake::out(rec);
+      }
+    }
+    return finish(0);
+  }
+  // log, show and every mutation succeed with no output.
   return finish(0);
 }

@@ -1393,3 +1393,33 @@ TEST_CASE("V3 a pending agent and a changed provider use that provider's values;
     CHECK(info->model_reported);
   }
 }
+
+TEST_CASE("multi-root S1 run_started round trips workspace roots and rejects malformed roots") {
+  Event event = run_started();
+  CHECK_FALSE(line_as_json(event).contains("folders"));
+  CHECK_FALSE(line_as_json(event).contains("workspace_file"));
+  event.ref = "C:/Work/app";
+  event.workspace_file = "C:/Work/project.code-workspace";
+  event.folders = {{"app", "C:/Work/app"}, {"server", "C:/Work/server"}};
+  auto line = line_as_json(event);
+  CHECK(line.at("ref") == "C:/Work/app");
+  CHECK(line.at("workspace_file") == "C:/Work/project.code-workspace");
+  CHECK(line.at("folders") ==
+        json::parse(R"([{"name":"app","path":"C:/Work/app"},{"name":"server","path":"C:/Work/server"}])"));
+  const auto decoded = event_from_line(line.dump());
+  REQUIRE(decoded.has_value());
+  CHECK(decoded->folders == event.folders);
+  CHECK(decoded->workspace_file == event.workspace_file);
+  RunState state;
+  apply(state, *decoded);
+  CHECK(state.folders == event.folders);
+  CHECK(state.workspace_file == event.workspace_file);
+  for (const auto* invalid : {"7", "[7]", R"([{"name":"app"}])", R"([{"name":0,"path":"x"}])"}) {
+    CAPTURE(invalid);
+    line["folders"] = json::parse(invalid);
+    CHECK_FALSE(event_from_line(line.dump()).has_value());
+  }
+  event.folders.clear();
+  CHECK_FALSE(line_as_json(event).contains("folders"));
+  CHECK(line_as_json(event).at("workspace_file") == "C:/Work/project.code-workspace");
+}

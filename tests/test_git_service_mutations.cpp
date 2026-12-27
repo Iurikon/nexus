@@ -301,7 +301,12 @@ TEST_CASE("check 23: subfolder workspace shows the whole repository; linked and 
     const fs::path repo = env.make_repo("repo");
     const fs::path wt = env.root / "broken";
     env.git_ok(repo, {"worktree", "add", "-q", "-b", "broken", utf8(wt)});
-    write_bytes(wt / ".git", "gitdir: " + utf8(env.root / "missing-gitdir") + "\n");
+    const std::string broken_gitdir = "gitdir: " + utf8(env.root / "missing-gitdir") + "\n";
+    std::error_code rm_err;
+    REQUIRE(fs::remove(wt / ".git", rm_err));
+    REQUIRE(!rm_err);
+    write_bytes(wt / ".git", broken_gitdir);
+    REQUIRE(read_bytes(wt / ".git") == broken_gitdir);
     GitService service(env.service_options());
     service.set_workspace(wt);
     const Snap snap = wait_refresh(service);

@@ -1,21 +1,16 @@
 // Done checks R1 to R10 of docs/design/nexus.md, and the rules under `nexus/process.h`.
-#define NOMINMAX
-#define WIN32_LEAN_AND_MEAN
-#include <windows.h>
-#include <shellapi.h>
-#include <tlhelp32.h>
+#include "platform_support.h"
 
 #include <doctest/doctest.h>
 #include <nexus/process.h>
 
+#include <algorithm>
 #include <atomic>
 #include <barrier>
 #include <cstdio>
 #include <fstream>
 #include <stop_token>
 #include <thread>
-
-#pragma comment(lib, "shell32.lib")
 
 using namespace std::chrono_literals;
 using nexus::ProcessExit;
@@ -59,7 +54,7 @@ class Watchdog {
             if (Clock::now() > end) {
               std::fprintf(stderr, "WATCHDOG: %s did not return\n", what);
               std::fflush(stderr);
-              TerminateProcess(GetCurrentProcess(), 99);
+              nexus_test::end_now(99);
             }
             std::this_thread::sleep_for(20ms);
           }
@@ -69,18 +64,12 @@ class Watchdog {
   std::jthread thread_;
 };
 
-std::string variable(const char* name) {
-  char buffer[4096];
-  const DWORD n = GetEnvironmentVariableA(name, buffer, sizeof buffer);
-  return n < sizeof buffer ? std::string(buffer, n) : std::string();
-}
-
 ProcessSpec child(std::vector<std::string> args) {
   ProcessSpec spec;
-  spec.exe = std::filesystem::path(NEXUS_FAKES) / "fake_child.exe";
+  spec.exe = nexus_test::fake_program("fake_child");
   spec.args = std::move(args);
   spec.cwd = std::filesystem::temp_directory_path();
-  spec.env = {{"SystemRoot", variable("SystemRoot")}};
+  nexus_test::add_base_env(spec.env);
   spec.total_timeout = 10s;              // a second guard; tests of limits set their own
   return spec;
 }
@@ -107,53 +96,44 @@ Result run(const ProcessSpec& spec, std::stop_token stop = {},
   return r;
 }
 
-// A process leaves its job a moment before its handle is signalled.
-constexpr DWORD kSettleMs = 250;
+// A process leaves its job/tree a moment before its exit is visible.
+constexpr unsigned long kSettleMs = 250;
 
-// Opens the processes that a child names in lines like "child 123" while they live, so
-// that a pid used again later cannot confuse the test.
+// Tracks the processes that a child names in lines like "child 123".
 class Family {
  public:
   ~Family() {
-    for (const HANDLE h : handles_) {
-      if (WaitForSingleObject(h, 0) == WAIT_TIMEOUT) TerminateProcess(h, 98);
-      CloseHandle(h);
+    for (const unsigned long pid : pids_) {
+      if (nexus_test::process_alive(pid)) nexus_test::kill_process(pid);
     }
   }
   void see(std::string_view line) {
     for (const std::string_view tag : {"child ", "grandchild "}) {
       if (!line.starts_with(tag)) continue;
-      const DWORD pid = std::stoul(std::string(line.substr(tag.size())));
-      if (const HANDLE h = OpenProcess(SYNCHRONIZE | PROCESS_TERMINATE, FALSE, pid))
-        handles_.push_back(h);
+      const unsigned long pid = std::stoul(std::string(line.substr(tag.size())));
+      if (pid != 0) pids_.push_back(pid);
     }
   }
-  std::size_t size() const { return handles_.size(); }
-  bool gone_within(DWORD ms) const {
-    const auto end = GetTickCount64() + ms;
-    for (const HANDLE h : handles_) {
-      const auto now = GetTickCount64();
-      if (WaitForSingleObject(h, now < end ? static_cast<DWORD>(end - now) : 0) != WAIT_OBJECT_0)
-        return false;
+  std::size_t size() const { return pids_.size(); }
+  bool gone_within(unsigned long ms) const {
+    const auto end = Clock::now() + std::chrono::milliseconds(ms);
+    for (const unsigned long pid : pids_) {
+      const auto now = Clock::now();
+      const auto left = now < end
+                            ? std::chrono::duration_cast<std::chrono::milliseconds>(end - now)
+                            : 0ms;
+      if (!nexus_test::wait_process_gone(pid, left)) return false;
     }
     return true;
   }
 
  private:
-  std::vector<HANDLE> handles_;
+  std::vector<unsigned long> pids_;
 };
 
 // Fakes that this program started and that still live, also those that never wrote a line.
 int living_children() {
-  int count = 0;
-  const HANDLE all = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-  PROCESSENTRY32W entry{};
-  entry.dwSize = sizeof entry;
-  for (BOOL more = Process32FirstW(all, &entry); more; more = Process32NextW(all, &entry))
-    count += entry.th32ParentProcessID == GetCurrentProcessId() &&
-             std::wstring_view(entry.szExeFile) == L"fake_child.exe";
-  CloseHandle(all);
-  return count;
+  return static_cast<int>(nexus_test::child_pids_named("fake_child").size());
 }
 
 unsigned long long hash(std::string_view s) {      // FNV-1a, as in fake_child
@@ -187,6 +167,8 @@ TEST_CASE("R1 the child receives awkward arguments unchanged") {
   CHECK(r.exit.code == 0);
 }
 
+#ifdef _WIN32
+// Windows-only: quote_arguments and CommandLineToArgvW exist only on Windows.
 TEST_CASE("R1 quote_arguments is undone by CommandLineToArgvW") {
   const std::filesystem::path exe = L"C:\\Program Files\\some tool\\x.exe";
   const std::wstring line = nexus::quote_arguments(exe, kAwkward);
@@ -202,6 +184,7 @@ TEST_CASE("R1 quote_arguments is undone by CommandLineToArgvW") {
   CHECK((got == expected));
 }
 
+// Windows-only: CreateProcessW has a 32,767-character command-line limit.
 TEST_CASE("a command line over 32,767 characters does not start") {
   Watchdog dog("long command line");
   const Result r = run(child({"args", std::string(33'000, 'x')}));
@@ -209,27 +192,51 @@ TEST_CASE("a command line over 32,767 characters does not start") {
   CHECK(r.exit.error == "Command line too long");
   CHECK(r.lines.empty());
 }
+#endif
+
+TEST_CASE("C3 shell metacharacters reach the child verbatim without invoking a shell") {
+  Watchdog dog("C3");
+  const auto work = std::filesystem::temp_directory_path() /
+                    ("nexus-c3-" + std::to_string(nexus_test::test_process_id()));
+  std::filesystem::create_directories(work);
+  ProcessSpec spec = child({"args", "a b", "$(touch x)", ";ls", "\"q\"", ""});
+  spec.cwd = work;
+  const Result r = run(spec);
+  const bool touched = std::filesystem::exists(work / "x");
+  std::error_code ignored;
+  std::filesystem::remove_all(work, ignored);
+  CHECK(r.exit.reason == Reason::exited);
+  CHECK(r.exit.code == 0);
+  CHECK((r.lines == std::vector<std::string>{"[a b]", "[$(touch x)]", "[;ls]", "[\"q\"]", "[]"}));
+  CHECK_FALSE(touched);
+}
 
 TEST_CASE("the child gets exactly the given environment and working folder") {
   Watchdog dog("environment");
-  SetEnvironmentVariableA("NEXUS_TEST_PARENT_ONLY", "1");
+  nexus_test::set_variable("NEXUS_TEST_PARENT_ONLY", "1");
   ProcessSpec spec = child({"where"});
+  const std::string dir_name =
+      "nexus-\xC4\x8D \xC5\xA1-" + std::to_string(nexus_test::test_process_id());
   spec.cwd = std::filesystem::temp_directory_path() /
-             (L"nexus-\u010D \u0161-" + std::to_wstring(GetCurrentProcessId()));
+             std::filesystem::path(std::u8string(dir_name.begin(), dir_name.end()));
   std::filesystem::create_directories(spec.cwd);
+  std::error_code ec;
+  const auto canonical_cwd = std::filesystem::canonical(spec.cwd, ec);
+  if (!ec) spec.cwd = canonical_cwd;
   spec.env["b_lower"] = "2";
   spec.env["NAME"] = "\xC4\x8D=\xC5\xA1";
   const Result r = run(spec);
-  SetEnvironmentVariableA("NEXUS_TEST_PARENT_ONLY", nullptr);
-  std::filesystem::remove(spec.cwd);
+  nexus_test::unset_variable("NEXUS_TEST_PARENT_ONLY");
+  std::filesystem::remove(spec.cwd, ec);
 
   REQUIRE(r.lines.size() >= 1);
   const auto cwd = spec.cwd.u8string();
   CHECK(r.lines[0] == "cwd " + std::string(cwd.begin(), cwd.end()));
   std::vector<std::string> variables(r.lines.begin() + 1, r.lines.end());
   std::sort(variables.begin(), variables.end());
-  std::vector<std::string> expected = {"NAME=\xC4\x8D=\xC5\xA1",
-                                       "SystemRoot=" + variable("SystemRoot"), "b_lower=2"};
+  std::vector<std::string> expected;
+  for (const auto& [k, v] : spec.env) expected.push_back(k + "=" + v);
+  std::sort(expected.begin(), expected.end());
   CHECK(variables == expected);
 }
 
@@ -371,13 +378,64 @@ TEST_CASE("output on stdout or stderr resets the idle time") {
   CHECK(r.ms >= 2500);
 }
 
-TEST_CASE("R7 a program that does not exist") {
+TEST_CASE("C2/R4 cancelling ends a grandchild even after setsid") {
+  Watchdog dog("C2");
+  Family family;
+  std::atomic<bool> ready = false;
+  std::atomic<long long> stopped_at = 0;
+  const auto start = Clock::now();
+  std::stop_source stop;
+  std::jthread stopper([&](std::stop_token quit) {
+    while (!ready && !quit.stop_requested()) std::this_thread::sleep_for(5ms);
+    // Let the grandchild live past a scan interval so ProcessTree records it.
+    std::this_thread::sleep_for(1s);
+    stopped_at = ms_since(start);
+    stop.request_stop();
+  });
+  const Result r = run(child({"tree-setsid"}), stop.get_token(), [&](std::string_view line) {
+    family.see(line);
+    if (line.starts_with("grandchild ")) ready = true;
+  });
+  const long long returned_at = ms_since(start);
+  stopper.request_stop();
+  stopper.join();
+
+  REQUIRE(family.size() == 2);
+  CHECK(r.exit.reason == Reason::cancelled);
+  CHECK(returned_at - stopped_at < 7000);
+  CHECK(family.gone_within(kSettleMs));
+}
+
+TEST_CASE("C4 two children started at once: the first ends without waiting for the second") {
+  Watchdog dog("C4");
+  std::barrier gate(2);
+  std::stop_source stop_slow;
+  Result fast, slow;
+  std::jthread slow_thread([&] {
+    gate.arrive_and_wait();
+    slow = run(child({"pid-sleep"}), stop_slow.get_token());
+  });
+  gate.arrive_and_wait();
+  const auto started = Clock::now();
+  fast = run(child({"args", "hi"}));
+  const auto elapsed = ms_since(started);
+  stop_slow.request_stop();
+  slow_thread.join();
+  CHECK(fast.exit.reason == Reason::exited);
+  CHECK(fast.lines == std::vector<std::string>{"[hi]"});
+  CHECK(elapsed < 2000);
+}
+
+TEST_CASE("R7/C5 a program that does not exist") {
   Watchdog dog("R7");
   ProcessSpec spec = child({});
-  spec.exe = std::filesystem::path(NEXUS_FAKES) / "no_such_program.exe";
+  spec.exe = nexus_test::fake_program("no_such_program");
   const Result r = run(spec);
   CHECK(r.exit.reason == Reason::start_failed);
   CHECK_FALSE(r.exit.error.empty());
+#ifndef _WIN32
+  CHECK(r.exit.error.starts_with("Cannot start "));
+#endif
 }
 
 TEST_CASE("R8 exit code and stderr are reported") {
@@ -453,6 +511,8 @@ TEST_CASE("R9a eight starts at once, all stopped at once, leave no child") {
   }
 }
 
+#ifdef _WIN32
+// Windows-only: Win32 inheritable handle test via CreatePipe/PeekNamedPipe.
 TEST_CASE("R9 a child inherits no handle but its own three pipes") {
   Watchdog dog("handle inheritance");
   SECURITY_ATTRIBUTES inheritable{sizeof inheritable, nullptr, TRUE};
@@ -481,7 +541,7 @@ TEST_CASE("R9 a child inherits no handle but its own three pipes") {
 
 // Not a test by itself: R10 starts this program again to run it, and kills it.
 TEST_CASE("R10 host" * doctest::skip()) {
-  const std::string file = variable("NEXUS_R10_FILE");
+  const std::string file = nexus_test::variable("NEXUS_R10_FILE");
   if (file.empty()) return;
   run(child({"pid-sleep"}), {}, [&](std::string_view line) {
     std::ofstream(file + ".tmp") << line;
@@ -489,13 +549,13 @@ TEST_CASE("R10 host" * doctest::skip()) {
   });
 }
 
+// Windows-only: Job Object JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE tears down children on TerminateProcess.
 TEST_CASE("R10 the child dies with the program that runs it") {
   Watchdog dog("R10");
   const auto file = std::filesystem::temp_directory_path() /
-                    ("nexus-r10-" + std::to_string(GetCurrentProcessId()));
+                    ("nexus-r10-" + std::to_string(nexus_test::test_process_id()));
   std::filesystem::remove(file);
-  std::wstring exe(32768, L'\0');
-  exe.resize(GetModuleFileNameW(nullptr, exe.data(), static_cast<DWORD>(exe.size())));
+  const std::wstring exe = nexus_test::current_executable().wstring();
   std::wstring command = L"\"" + exe + L"\" --no-skip \"--test-case=R10 host\"";
   SetEnvironmentVariableW(L"NEXUS_R10_FILE", file.c_str());
   STARTUPINFOW start{};
@@ -527,6 +587,7 @@ TEST_CASE("R10 the child dies with the program that runs it") {
   REQUIRE(child_ran);
   CHECK(family.gone_within(2000));
 }
+#endif
 
 // ---- ProcessInput: duplex children (docs/design/nexus-live-workspace.md, process.h) ----
 
@@ -534,10 +595,10 @@ namespace {
 
 ProcessSpec duplex(std::vector<std::string> args) {
   ProcessSpec spec;
-  spec.exe = std::filesystem::path(NEXUS_FAKES) / "fake_duplex.exe";
+  spec.exe = nexus_test::fake_program("fake_duplex");
   spec.args = std::move(args);
   spec.cwd = std::filesystem::temp_directory_path();
-  spec.env = {{"SystemRoot", variable("SystemRoot")}};
+  nexus_test::add_base_env(spec.env);
   spec.total_timeout = 10s;
   return spec;
 }

@@ -1,8 +1,11 @@
+#include <thread>
 #include <app/panels.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <filesystem>
+#include <fstream>
 #include <utility>
 
 #include <extras/IconsFontAwesome6.h>
@@ -13,8 +16,14 @@
 #include <app/agent_windows.h>
 #include <app/chrome.h>
 #include <app/markdown_view.h>
+#include <app/office_ids.h>
 #include <app/source_control_model.h>
 #include <app/theme.h>
+#include <app/version.h>
+#include <app/worker.h>
+#include <app/workspace_model.h>
+
+#include <platform.h>
 
 namespace nexus::app {
 namespace {
@@ -191,7 +200,7 @@ bool same(const ProviderConfig& a, const ProviderConfig& b) {
          a.auto_compact_tokens == b.auto_compact_tokens;
 }
 
-bool same_settings(const Config& a, const Config& b) {   // last_workspace is not a setting
+bool same_settings(const Config& a, const Config& b) {   // the workspace and theme are saved separately
   const Limits &x = a.limits, &y = b.limits;
   return a.lead == b.lead && a.allow_shell == b.allow_shell && x.max_parallel == y.max_parallel &&
          x.max_tasks == y.max_tasks && x.max_reviews == y.max_reviews &&
@@ -234,16 +243,37 @@ bool centre_has_other_window(ImGuiDockNode* centre) {
 
 constexpr const char* kNoticeCard = "Prompt notice";
 constexpr const char* kNoticeStrip = "Prompt notice strip";
+constexpr const char* kOfficeNotice = "Office notice";
+constexpr const char* kStopTitle = "Stop the run?";
+constexpr const char* kFilesTitle = "Unsaved files";
+constexpr const char* kOpenTitle = "Open this workspace?";
+constexpr const char* kStoppingTitle = "Stopping the agents...";
+constexpr const char* kStoppingElsewhere = "stopping";   // chat belongs to a closing office
 
-// Puts the notice above all panels and below open menus, popups and dialogs. raised: a panel that
+std::string read_run_parent(const std::filesystem::path& runs_folder, const std::string& id) {
+  if (id.empty() || id == "." || id == ".." || id.find_first_of("/\\:") != std::string::npos) return {};
+  std::error_code ignored;
+  const std::filesystem::path file = runs_folder / id / "events.jsonl";
+  if (!std::filesystem::is_regular_file(file, ignored)) return {};
+  std::ifstream in(file, std::ios::binary);
+  for (std::string line; std::getline(in, line);) {
+    const auto ev = event_from_line(line);
+    if (ev && ev->kind == EventKind::run_started) return ev->parent;
+  }
+  return {};
+}
+
+// Puts the notices above all panels and below open menus, popups and dialogs. raised: a panel that
 // comes above the other panels, null if none. False: there is no notice.
 bool sort_windows(ImGuiContext& context, const ImGuiWindow* raised) {
   const ImGuiWindow* const card = ImGui::FindWindowByName(kNoticeCard);
   const ImGuiWindow* const strip = ImGui::FindWindowByName(kNoticeStrip);
-  if (!(card && card->Active) && !(strip && strip->Active)) return false;
+  const ImGuiWindow* const office = ImGui::FindWindowByName(kOfficeNotice);
+  const auto shown = [](const ImGuiWindow* window) { return window && window->Active; };
+  if (!shown(card) && !shown(strip) && !shown(office)) return false;
   const auto rank = [&](const ImGuiWindow* window) {   // children stay with their window
     const ImGuiWindow* const root = window->RootWindow;
-    if (root == card || root == strip) return 2;
+    if (root == card || root == strip || root == office) return 2;
     if (root->Active && (root->Flags & ImGuiWindowFlags_Popup)) return 3;
     return raised && root->RootWindowDockTree == raised->RootWindowDockTree ? 1 : 0;
   };
@@ -372,11 +402,11 @@ void draw_report(const RunState& run, const Report& report) {
 
 }  // namespace
 
-Panels::Panels(Session& session, FloorView& floor, void* window, std::string selected, bool demo)
-    : session_(session), floor_(floor), window_(window), selected_(std::move(selected)),
-      tools_(!demo), source_control_(demo), demo_(demo), workspace_draft_(session.workspace()) {
-  tools_.set_workspace(path_from_utf8(session_.workspace()));
-  source_control_.set_workspace(path_from_utf8(session_.workspace()));
+Panels::Panels(SessionOptions options, FloorView& floor, void* window, std::string selected, bool demo)
+    : options_(std::move(options)), floor_(floor), window_(window), demo_(demo) {
+  options_.hub = std::make_shared<SessionHub>();
+  office_ = &add_office({options_.workspace, {}, {}}, std::nullopt);
+  office_->selected = std::move(selected);
   const auto add_hook = [](ImGuiContextHookType type, ImGuiContextHookCallback callback) {
     ImGuiContextHook hook;
     hook.Type = type;
@@ -388,33 +418,209 @@ Panels::Panels(Session& session, FloorView& floor, void* window, std::string sel
   add_hook(ImGuiContextHookType_RenderPost, restore_chosen_panel);
 }
 
+Panels::~Panels() {
+  if (workspace_check_ && workspace_check_->writes) {
+    // Time to finish a file that is being written. A slow drive can keep the worker longer, and
+    // the end of the process then ends it, so what nobody uses is deleted here.
+    workspace_check_->result.wait_for(std::chrono::seconds(1));
+    if (workspace_check_->untitled) workspace_check_->untitled->drop();
+  }
+  for (const auto& office : offices_) {   // all at the same time; Retirer waits for them
+    office->retire_tools();
+  }
+}
+
+// --- Offices -----------------------------------------------------------------------
+
+std::optional<int> Panels::next_slot() const {
+  std::vector<int> taken;
+  for (const auto& office : offices_) taken.push_back(office->slot);
+  for (const LeavingOffice& office : leaving_) {
+    if (now_ms_ - office.closing_ms < kWarpOutMs) taken.push_back(office.slot);
+  }
+  return free_slot(taken);
+}
+
+Office& Panels::add_office(NewOffice start, std::optional<std::int64_t> opened_ms) {
+  SessionOptions options = options_;
+  options.workspace = std::move(start.workspace);
+  options.prepared_workspace = std::move(start.prepared);
+  options_.demo_folders.clear();            // only the first office of a demo has several
+  offices_.push_back(std::make_unique<Office>(++last_office_id_, next_slot().value_or(0),
+                                              std::move(options), demo_, retirer_,
+                                              start.prepared_roots));
+  offices_.back()->opened_ms = opened_ms;
+  return *offices_.back();
+}
+
+Office* Panels::find_office(int id) const {
+  const auto found = std::ranges::find_if(offices_, [id](const auto& office) { return office->id == id; });
+  return found == offices_.end() ? nullptr : found->get();
+}
+
+std::vector<Office*> Panels::by_slot() const {
+  std::vector<Office*> offices;
+  for (const auto& office : offices_) offices.push_back(office.get());
+  std::ranges::sort(offices, {}, &Office::slot);
+  return offices;
+}
+
+void Panels::open_demo_office(std::int64_t opened_ms) {
+  if (!next_slot()) return;
+  std::vector<std::string> used;
+  for (const auto& office : offices_) used.push_back(office->session->workspace());
+  add_office({demo_folder(used), {}, {}}, opened_ms);
+  floor_.show_all(opened_ms);
+}
+
+void Panels::update() {
+  for (const auto& office : offices_) office->session->update();
+  for (LeavingOffice& office : leaving_) {
+    if (!office.session) continue;
+    office.session->update();
+    if (office.session->busy()) continue;
+    office.last_run = office.session->run();
+    office.session.reset();                 // waits for nothing now
+    read_histories_again();                 // its chat can be opened elsewhere
+  }
+  // Also when no frame is drawn, because the window was minimized meanwhile.
+  if (closing_ && closing_->stage == Closing::Stage::stopping && !working()) may_close_ = true;
+}
+
+bool Panels::working() const {
+  return std::ranges::any_of(offices_, [](const auto& office) { return office->session->busy(); }) ||
+         std::ranges::any_of(leaving_, [](const LeavingOffice& office) { return office.session != nullptr; });
+}
+
+void Panels::read_histories_again() {
+  for (const auto& office : offices_) office->history_loaded = false;
+}
+
+void Panels::ask_switch(int id, bool reveal) {
+  if (!command_modal_active() && id != office_->id) switch_ = Switch{id, true, reveal};
+}
+
+void Panels::ask_close(int id) {
+  if (command_modal_active() || !several()) return;
+  ask_switch(id, true);
+  close_office_ = id;
+}
+
+void Panels::switch_to(Office& next) {
+  if (&next == office_) return;
+  ImGui::ClearActiveID();
+  ImGui::ClosePopupsExceptModals();
+  clear_markdown_cache();                   // two idle offices both have an empty run id
+  next.agent_windows.take_windows(office_->agent_windows);
+  office_->focus_prompt = false;
+  rearm_notice(next.notice, now_ms_);
+  next.notice_drawn.clear();
+  next.notice_frames = 0;
+  next.history_loaded = false;
+  office_ = &next;
+  switched_ = true;
+}
+
+void Panels::close_office(Office& office) {
+  const std::vector<Office*> order = by_slot();
+  const auto other = std::ranges::find_if(order, [&](const Office* item) { return item != &office; });
+  if (other == order.end()) return;         // the last one stays
+  if (&office == office_) switch_to(**other);
+  office.session->cancel();
+  office.retire_tools();
+  leaving_.push_back({office.id, office.slot, now_ms_, office.name, std::move(office.session), {}});
+  std::erase_if(offices_, [&](const auto& item) { return item.get() == &office; });
+  read_histories_again();
+}
+
+// The questions begin here, and an office whose questions are answered is closed.
+void Panels::start_closing() {
+  if (closing_ && closing_->stage == Closing::Stage::done) {
+    if (Office* const office = find_office(closing_->office)) close_office(*office);
+    closing_.reset();
+  }
+  // The window's close button goes before the question about one office.
+  if (std::exchange(close_asked_, false) && (!closing_ || closing_->office != 0)) closing_.emplace();
+  if (const int id = std::exchange(close_office_, 0); id != 0 && !closing_ && id == office_->id && several()) {
+    closing_.emplace().office = id;
+  }
+}
+
+void Panels::start_frame() {
+  switched_ = false;
+  std::erase_if(leaving_, [&](const LeavingOffice& office) {
+    return !office.session && now_ms_ - office.closing_ms >= kWarpOutMs;
+  });
+
+  // In the frame that asked, a question may have come up. It belongs to the office it is about.
+  if (const auto wanted = std::exchange(switch_, std::nullopt);
+      wanted && !(wanted->by_user && command_modal_active())) {
+    if (Office* const next = find_office(wanted->office)) {
+      if (wanted->reveal) floor_.reveal(next->slot, now_ms_);
+      switch_to(*next);
+    }
+  }
+  start_closing();
+  poll_workspace_check();
+
+  if (auto problem = new_office_dialog_.take_error(); !problem.empty()) office_->workspace_error = std::move(problem);
+  if (const auto path = new_office_dialog_.take()) open_workspace(*path, true);   // sets new_office_ later
+  if (auto start = std::exchange(new_office_, std::nullopt);
+      start && next_slot() && !command_modal_active()) {
+    Office& office = add_office(std::move(*start), now_ms_);
+    floor_.show_all(now_ms_);
+    switch_to(office);
+    office.show_prompt_tab = true;
+    focus_in_ = 2;                          // the prompt gets the keyboard, as after the start
+  }
+
+  bool runs_changed = false;
+  for (const auto& office : offices_) {
+    const bool busy = office->session->busy();
+    if (busy != office->was_busy) {
+      runs_changed = true;
+      if (busy) office->last_steering_id.clear();
+    }
+    if (!busy) office->stopping = false;
+    office->was_busy = busy;
+  }
+  if (runs_changed) read_histories_again();
+
+  std::vector<std::string> places;
+  for (const auto& office : offices_) places.push_back(office_place(office->session->workspace_info()));
+  const std::vector<std::string> names = office_names(places);
+  for (std::size_t i = 0; i < offices_.size(); ++i) {
+    Office& office = *offices_[i];
+    office.name = names[i];
+    office.sign = office_sign(office.session->run(), office.was_busy, now_ms_);
+  }
+}
+
 std::string Panels::agent_name(const std::string& id) const {
-  return name_in(session_.run(), id);
+  return name_in(session().run(), id);
 }
 
 void Panels::call_for_attention() {
-  const RunState& run = session_.run();
-  if (!session_.busy()) announced_.clear();
-  if (!session_.busy() || !run.live) return;
-  for (const UserPrompt& prompt : run.prompts) {
-    if (prompt.state == PromptState::pending && announced_.insert(prompt.id).second) ask_attention(window_);
+  for (const auto& office : offices_) {
+    const RunState& run = office->session->run();
+    if (!office->session->busy()) office->announced.clear();
+    if (!office->session->busy() || !run.live) continue;
+    for (const UserPrompt& prompt : run.prompts) {
+      if (prompt.state == PromptState::pending && office->announced.insert(prompt.id).second) {
+        ask_attention(window_);
+      }
+    }
   }
 }
 
 void Panels::draw(std::int64_t now_ms) {
   now_ms_ = now_ms;
-  if (shown_run_ != session_.run().id || shown_scale_ != px(1)) {
-    shown_run_ = session_.run().id;
+  start_frame();
+  if (shown_run_ != session().run().id || shown_scale_ != px(1)) {
+    shown_run_ = session().run().id;
     shown_scale_ = px(1);
     clear_markdown_cache();
   }
-  const bool busy = session_.busy();
-  if (busy != was_busy_) {
-    history_loaded_ = false;
-    if (busy) last_steering_id_.clear();
-  }
-  if (!busy) stopping_ = false;
-  was_busy_ = busy;
 
   const ImGuiViewport* const viewport = ImGui::GetMainViewport();
   ImGui::SetNextWindowPos(viewport->WorkPos);
@@ -427,6 +633,7 @@ void Panels::draw(std::int64_t now_ms) {
   ImGui::PopStyleVar();
   const ImGuiID dockspace = ImGui::GetID("dock");
   if (std::exchange(first_draw_, false)) {   // before dock_layout, which writes a place itself
+    show_providers_first_ = ImGui::FindWindowSettingsByID(ImHashStr("Scores")) == nullptr;
     const bool saved_place = ImGui::FindWindowSettingsByID(ImHashStr(kSourceControlWindowName)) != nullptr;
     source_control_state_ = source_control_start(demo_, saved_place);
     floor_first_ = source_control_state_.dock_pending;
@@ -450,25 +657,34 @@ void Panels::draw(std::int64_t now_ms) {
   ImGui::End();
 
   // --select names an agent before the plan exists, so wait for it during planning.
-  const RunState& run = session_.run();
-  std::erase_if(prompt_responses_, [&](const auto& entry) {
-    return run.viewing_history || std::ranges::find(run.prompts, entry.first, &UserPrompt::id) ==
-                                      run.prompts.end();
-  });
-  if (!selected_.empty() && run.status != RunStatus::idle && run.status != RunStatus::planning &&
-      !run.agent(selected_)) {
-    selected_.clear();
+  for (const auto& office : offices_) {
+    const RunState& run = office->session->run();
+    std::erase_if(office->prompt_responses, [&](const auto& entry) {
+      return run.viewing_history || std::ranges::find(run.prompts, entry.first, &UserPrompt::id) ==
+                                        run.prompts.end();
+    });
+    if (!office->selected.empty() && run.status != RunStatus::idle && run.status != RunStatus::planning &&
+        !run.agent(office->selected)) {
+      office->selected.clear();
+    }
   }
+  ImGuiWindow* const office_notice_win = ImGui::FindWindowByName(kOfficeNotice);
+  const bool over_office_notice = office_notice_win && office_notice_win->WasActive &&
+                                  ImGui::GetCurrentContext()->HoveredWindow == office_notice_win;
+  const bool saved_click = ImGui::GetIO().MouseClicked[0];
+  if (over_office_notice) ImGui::GetIO().MouseClicked[0] = false;
+
   floor_panel();
   tasks_panel();
   history_panel();
   providers_panel();
+  scores_panel();
   agent_panel();
   settings_panel();
   command_panel();
-  const std::string before_subagents = selected_;
-  agent_windows_.draw(session_.run(), session_.config(), now_ms_, selected_);
-  if (!selected_.empty() && selected_ != before_subagents) focus_reports_ = true;
+  const std::string before_subagents = office_->selected;
+  office_->agent_windows.draw(session().run(), session().config(), now_ms_, office_->selected, office_->slot);
+  if (!office_->selected.empty() && office_->selected != before_subagents) office_->focus_reports = true;
   sync_centre_flags(find_central_node(dockspace), centre_tab_bar());
   // Both tools are tabs beside Floor and are docked, drawn, focused and observed alike.
   const auto centre_tab = [dockspace](EditorTabState& state, const char* name, const auto& draw_window) {
@@ -485,10 +701,14 @@ void Panels::draw(std::int64_t now_ms) {
     observe_editor_tab(state, open, open && current && window && window->DockNode == current);
   };
   centre_tab(source_control_state_, kSourceControlWindowName,
-             [&](bool& open) { source_control_.draw(open, session_.busy(), now_ms_); });
-  centre_tab(editor_state_, kEditorWindowName, [&](bool& open) { tools_.draw_editor(open); });
-  close_question();
-  dirty_question();
+             [&](bool& open) { source_control_panel(open); });
+  // Its unsaved files decide what a worker may write, so there must be no new ones meanwhile.
+  ImGui::BeginDisabled(workspace_check_ && workspace_check_->writes);
+  centre_tab(editor_state_, kEditorWindowName, [&](bool& open) { office_->tools->draw_editor(open, office_->slot); });
+  ImGui::EndDisabled();
+  workspace_question();
+  opening_question();
+  closing_question();
 
   if (focus_in_ > 0 && --focus_in_ == 0) {   // when all panels are in their place
     if (new_layout_) {
@@ -497,9 +717,29 @@ void Panels::draw(std::int64_t now_ms) {
     new_layout_ = false;
     if (std::exchange(floor_first_, false) && !editor_state_.open) ImGui::SetWindowFocus("Floor");
     ImGui::SetWindowFocus("Command");
-    focus_prompt_ = true;
+    office_->focus_prompt = true;
   }
   prompt_notice_window(dockspace);
+  if (over_office_notice) ImGui::GetIO().MouseClicked[0] = saved_click;
+  office_notice(dockspace);
+}
+
+void Panels::source_control_panel(bool& open) {
+  const std::vector<WorkspaceFolder> folders = existing_folders(office_->workspace.folders);
+  FolderChoice choice;
+  for (std::size_t i = 0; i < folders.size(); ++i) {
+    choice.names.push_back(folders[i].name);
+    if (folders[i].path == office_->source_control_folder) choice.chosen = static_cast<int>(i);
+  }
+  const std::string folder = folders.empty() ? "" : folders[static_cast<std::size_t>(choice.chosen)].path;
+  SourceControlView& view = office_->source_control(folder);
+  const std::filesystem::path root = view.root();
+  const bool run_active = session().busy() ||
+                          session().folder_in_use(root.empty() ? path_from_utf8(folder) : root);
+  view.draw(open, run_active, now_ms_, office_->slot, folders.size() > 1 ? &choice : nullptr);
+  if (!folders.empty()) {
+    office_->source_control_folder = folders[static_cast<std::size_t>(choice.chosen)].path;
+  }
 }
 
 void Panels::dock_layout(unsigned dockspace) {
@@ -529,6 +769,8 @@ void Panels::dock_layout(unsigned dockspace) {
   ImGui::DockBuilderDockWindow("Running Subagents", left);
   ImGui::DockBuilderDockWindow("History", left);
   ImGui::DockBuilderDockWindow("Providers", left_bottom);
+  ImGui::DockBuilderDockWindow("Scores", left_bottom);
+  show_providers_first_ = true;
   ImGui::DockBuilderDockWindow("Agent", right);
   ImGui::DockBuilderDockWindow(AgentWindows::activity_window, right);
   ImGui::DockBuilderDockWindow("Settings", right);
@@ -538,6 +780,388 @@ void Panels::dock_layout(unsigned dockspace) {
 }
 
 // --- Floor -------------------------------------------------------------------------
+
+std::vector<FloorRoom> Panels::floor_rooms() const {
+  std::vector<FloorRoom> rooms;
+  for (const auto& office : offices_) {
+    FloorRoom room{office->id, office->slot, &office->session->run(), office->selected,
+                   office->name, office->sign, office.get() == office_};
+    if (office->opened_ms && now_ms_ - *office->opened_ms < kWarpInMs) {
+      room.warp = Warp::in;
+      room.warp_ms = now_ms_ - *office->opened_ms;
+    }
+    rooms.push_back(std::move(room));
+  }
+  for (const LeavingOffice& office : leaving_) {
+    const std::int64_t elapsed = now_ms_ - office.closing_ms;
+    if (elapsed >= kWarpOutMs) continue;    // its slot may have a new office
+    rooms.push_back({office.id, office.slot, &office.run(), {}, office.name,
+                     office_sign(office.run(), office.session != nullptr, now_ms_), false, Warp::out, elapsed});
+  }
+  return rooms;
+}
+
+// Another office gets its selection at once and becomes active in the next frame.
+void Panels::floor_action(const FloorAction& action) {
+  using Kind = FloorAction::Kind;
+  if (action.kind == Kind::none) return;
+  if (action.kind == Kind::nothing) {
+    office_->selected.clear();
+    return;
+  }
+  Office* const target = find_office(action.office);
+  if (!target) return;
+  const bool active = target == office_;
+  if (!active) {
+    if (command_modal_active()) return;
+    ask_switch(target->id, false);          // a click on the floor never moves the camera
+  }
+  if (action.kind == Kind::room) {
+    if (active) target->selected.clear();
+    return;
+  }
+  const RunState& run = target->session->run();
+  target->selected = action.agent;
+  if (action.kind == Kind::bubble) {
+    target->agent_windows.open_activity(run, action.agent);
+  } else if (run.agent(action.agent)) {
+    target->focus_reports = true;
+    ImGui::SetWindowFocus("Agent");
+  }
+}
+
+void Panels::new_office_item() {
+  const bool room = next_slot().has_value();
+  ImGui::BeginDisabled(command_modal_active() || !room);
+  if (ImGui::MenuItem("New office")) {
+    if (demo_) {
+      std::vector<std::string> used;
+      for (const auto& office : offices_) used.push_back(office->session->workspace());
+      new_office_ = NewOffice{demo_folder(used), {}, {}};
+    } else {
+      new_office_dialog_.open(window_, session().workspace());
+    }
+  }
+  ImGui::EndDisabled();
+  if (!room && ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip | ImGuiHoveredFlags_AllowWhenDisabled)) {
+    ImGui::SetTooltip("At most %d offices can be open.", kMaxOffices);
+  }
+}
+
+namespace {
+
+// A menu entry that says why it is disabled.
+void explain(const std::string& reason) {
+  if (!reason.empty() &&
+      ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip | ImGuiHoveredFlags_AllowWhenDisabled)) {
+    ImGui::SetTooltip("%s", reason.c_str());
+  }
+}
+
+bool menu_entry(const char* label, const std::string& blocked) {
+  const bool chosen = ImGui::MenuItem(label, nullptr, false, blocked.empty());
+  explain(blocked);
+  return chosen;
+}
+
+// Where a dialog for workspace files starts: beside the open one, else in the main folder.
+std::string dialog_start(const Workspace& workspace) {
+  if (!workspace.file.empty() && !workspace.untitled) {
+    return path_to_utf8(path_from_utf8(workspace.file).parent_path());
+  }
+  const std::vector<WorkspaceFolder> folders = existing_folders(workspace.folders);
+  return folders.empty() ? "" : folders.front().path;
+}
+
+// A path that is too long loses its beginning, as its end says more.
+std::string fit_path(std::string_view path, float width) {
+  if (ImGui::CalcTextSize(path.data(), path.data() + path.size()).x <= width) return std::string(path);
+  std::string text;
+  do {
+    path.remove_prefix(1);
+    while (!path.empty() && (static_cast<unsigned char>(path.front()) & 0xC0) == 0x80) path.remove_prefix(1);
+    text = "..." + std::string(path);
+  } while (!path.empty() && ImGui::CalcTextSize(text.c_str()).x > width);
+  return text;
+}
+
+}  // namespace
+
+void Panels::workspace_menu() {
+  if (!ImGui::BeginMenu("Workspace", !command_modal_active())) return;
+  const Workspace workspace = session().workspace_info();
+  const WorkspaceBlocks blocks = workspace_blocks(workspace, session().busy(), demo_);
+  if (menu_entry("Open Workspace from File...", blocks.open)) open_dialog(DialogKind::open_workspace);
+  const std::string full = "At most " + std::to_string(kMaxOffices) + " offices can be open.";
+  if (menu_entry("Open Workspace in New Office...", demo_ ? "Not available in demo mode" : next_slot() ? "" : full)) {
+    new_office_dialog_.open(window_, dialog_start(workspace), DialogKind::open_workspace);
+  }
+  recent_menu(blocks.open);
+  ImGui::Separator();
+  if (menu_entry("Add Folder to Workspace...", blocks.add)) open_dialog(DialogKind::add_folder);
+  if (ImGui::BeginMenu("Remove Folder from Workspace", blocks.remove.empty())) {
+    for (const WorkspaceFolder& folder : workspace.folders) {
+      ImGui::PushID(folder.name.c_str());
+      const std::string label = display_label(folder.name) + (folder.missing ? " (not found)" : "");
+      if (ImGui::MenuItem(label.c_str())) {
+        change_workspace({.kind = WorkspaceChangeKind::remove, .path = folder.path});
+      }
+      ImGui::SetItemTooltip("%s", folder.path.c_str());
+      ImGui::PopID();
+    }
+    ImGui::EndMenu();
+  } else {
+    explain(blocks.remove);
+  }
+  if (menu_entry("Save Workspace As...", blocks.save_as)) open_dialog(DialogKind::save_workspace);
+  ImGui::EndMenu();
+}
+
+void Panels::recent_menu(const std::string& blocked) {
+  if (!ImGui::BeginMenu("Open Recent", blocked.empty())) {
+    explain(blocked);
+    return;
+  }
+  if (ImGui::IsWindowAppearing() && !recent_check_.valid()) {
+    recent_check_ = check_on_worker([entries = session().config().recent_workspaces,
+                                     directory = data_dir(options_.host) / "workspaces"] {
+      std::vector<RecentWorkspace> recent;
+      std::error_code ec;
+      const auto untitled = weakly_real_path(directory, ec);
+      for (const auto& entry : entries) {
+        const auto path = path_from_utf8(entry);
+        if (!ec && is_workspace_file(entry)) {
+          std::error_code parent_error;
+          const auto parent = weakly_real_path(path.parent_path(), parent_error);
+          if (!parent_error && same_path(path_to_utf8(parent), path_to_utf8(untitled))) {
+            std::string ignored;
+            if (const auto loaded = load_workspace(path, ignored)) {
+              recent.push_back({entry, folders_title(loaded->folders) + " (Untitled)"});
+            }
+            continue;
+          }
+        }
+        recent.push_back({entry, entry});
+      }
+      return recent;
+    });
+  }
+  if (check_ready(recent_check_)) recent_ = recent_check_.get();
+  if (recent_check_.valid()) ImGui::TextDisabled("Loading recent workspaces...");
+  else if (recent_.empty()) ImGui::TextDisabled("No recent workspaces");
+  const float width = std::min(px(420), ImGui::GetMainViewport()->WorkSize.x * 0.5f);
+  std::string chosen;
+  for (std::size_t i = 0; !recent_check_.valid() && i < recent_.size(); ++i) {
+    ImGui::PushID(static_cast<int>(i));
+    if (ImGui::MenuItem(display_label(fit_path(recent_[i].title, width)).c_str())) chosen = recent_[i].path;
+    ImGui::SetItemTooltip("%s", recent_[i].path.c_str());
+    ImGui::PopID();
+  }
+  ImGui::EndMenu();
+  if (!chosen.empty()) open_workspace(chosen);
+}
+
+bool Panels::begin_office_menu(const char* label) const {
+  const bool any_waiting = std::ranges::any_of(offices_, [](const auto& office) {
+    return office->sign.tone == SignTone::waiting;
+  });
+  if (any_waiting) ImGui::PushStyleColor(ImGuiCol_Text, rgba(gold));
+  const bool open = ImGui::BeginMenu(label);
+  if (any_waiting) ImGui::PopStyleColor();
+  return open;
+}
+
+void Panels::office_popup_tabs() {
+  for (const Office* const office : by_slot()) {
+    if (office_tab(*office, px(180))) ImGui::CloseCurrentPopup();
+  }
+}
+
+// Horizontal ImGui menu items include spacing on each side of the text.
+static float menu_item_width(const char* label) {
+  return ImGui::CalcTextSize(label, nullptr, true).x + 2 * ImGui::GetStyle().ItemSpacing.x;
+}
+
+// The menu bar is shared, so it is outside the ids of the office.
+void Panels::office_menu() {
+  const bool modal = command_modal_active();
+  if (!several()) {
+    office_tab_scroll_ = 0;
+    return;
+  }
+
+  const std::vector<Office*> ordered = by_slot();
+  const float gap = px(4);
+  const float count = static_cast<float>(ordered.size());
+  const float min_tab = px(60);
+  const float min_total = count * min_tab + (count - 1) * gap;
+  const float avail = ImGui::GetContentRegionAvail().x - px(12);
+  ImGui::SetCursorPosX(ImGui::GetCursorPosX() + px(8));
+  ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(gap, ImGui::GetStyle().ItemSpacing.y));
+
+  if (avail >= min_total) {
+    office_tab_scroll_ = 0;
+    const float width = std::floor(std::clamp((avail - (count - 1) * gap) / count, min_tab, px(150)));
+    ImGui::BeginDisabled(modal);
+    for (std::size_t i = 0; i < ordered.size(); ++i) {
+      if (i > 0) ImGui::SameLine();
+      office_tab(*ordered[i], width);
+    }
+    ImGui::EndDisabled();
+    ImGui::PopStyleVar();
+    return;
+  }
+
+  // Narrow menu bar: keep tabs in the menu bar at 60 px minimum with < / > scroll controls,
+  // or fall back to a compact Offices menu when the bar cannot fit even one 60 px tab + arrows.
+  const float bar = ImGui::GetFrameHeight();
+  const float arrow_w = px(18);
+  const float min_scroll_w = min_tab + 2 * arrow_w + 2 * gap;
+  if (avail < min_scroll_w) {
+    ImGui::PopStyleVar();
+    ImGui::BeginDisabled(modal);
+    const float menu_avail = ImGui::GetCurrentWindow()->ClipRect.Max.x - ImGui::GetCursorScreenPos().x;
+    const char* const label = menu_avail >= menu_item_width("Offices")
+                                  ? "Offices###offices"
+                                  : ICON_FA_ELLIPSIS "###offices";
+    if (begin_office_menu(label)) {
+      office_popup_tabs();
+      ImGui::EndMenu();
+    }
+    ImGui::EndDisabled();
+    return;
+  }
+
+  const float viewport_w = std::floor(avail - 2 * arrow_w - 2 * gap);
+  const float max_scroll = std::max(0.0f, min_total - viewport_w);
+  const float step = min_tab + gap;
+  if (switched_) {
+    for (std::size_t i = 0; i < ordered.size(); ++i) {
+      if (ordered[i] != office_) continue;
+      const float left = static_cast<float>(i) * step;
+      if (left < office_tab_scroll_) office_tab_scroll_ = left;
+      else if (left + min_tab > office_tab_scroll_ + viewport_w) {
+        office_tab_scroll_ = left + min_tab - viewport_w;
+      }
+      break;
+    }
+  }
+  office_tab_scroll_ = std::clamp(office_tab_scroll_, 0.0f, max_scroll);
+
+  const auto scroll_arrow = [&](const char* id, const char* tip, bool left, bool disabled) {
+    ImGui::BeginDisabled(modal || disabled);
+    const bool clicked = ImGui::InvisibleButton(id, {arrow_w, bar}, ImGuiButtonFlags_EnableNav);
+    const bool hot = ImGui::IsItemHovered();
+    const bool focus = ImGui::IsItemFocused() && ImGui::GetIO().NavVisible;
+    if (hot || focus) ImGui::SetTooltip("%s", tip);
+    const ImVec2 min = ImGui::GetItemRectMin(), max = ImGui::GetItemRectMax();
+    const float height = std::round(bar - px(4));
+    const ImVec2 box_min{min.x, std::round(min.y + (bar - height) / 2)};
+    const ImVec2 box_max{max.x, box_min.y + height};
+    ImDrawList* const list = ImGui::GetWindowDrawList();
+    draw_cut_rect(list, box_min, box_max, px(4),
+                  packed(hot ? chrome::hover : chrome::tab, disabled ? 0.5f : 1.0f),
+                  focus ? packed(cyan) : packed(gold_deep, disabled ? 0.35f : 0.6f));
+    const ImVec2 c{(box_min.x + box_max.x) / 2, (box_min.y + box_max.y) / 2};
+    const float dx = px(3), dy = px(4);
+    const ImU32 ink = ImGui::GetColorU32(rgba(hot ? ivory : ivory_shade, disabled ? 0.45f : 0.9f));
+    if (left) {
+      list->AddLine({c.x + dx / 2, c.y - dy}, {c.x - dx / 2, c.y}, ink, px(1.5f));
+      list->AddLine({c.x - dx / 2, c.y}, {c.x + dx / 2, c.y + dy}, ink, px(1.5f));
+    } else {
+      list->AddLine({c.x - dx / 2, c.y - dy}, {c.x + dx / 2, c.y}, ink, px(1.5f));
+      list->AddLine({c.x + dx / 2, c.y}, {c.x - dx / 2, c.y + dy}, ink, px(1.5f));
+    }
+    ImGui::EndDisabled();
+    return clicked;
+  };
+
+  if (scroll_arrow("##tabs_left", "Earlier offices", true, office_tab_scroll_ <= 0.5f)) {
+    office_tab_scroll_ = std::max(0.0f, office_tab_scroll_ - step);
+  }
+  ImGui::SameLine();
+
+  ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
+  ImGui::BeginChild("##office_tabs", {viewport_w, bar}, ImGuiChildFlags_None,
+                    ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse |
+                        ImGuiWindowFlags_NoBackground);
+  ImGui::SetScrollX(office_tab_scroll_);
+  if (!modal && ImGui::IsWindowHovered(ImGuiHoveredFlags_AllowWhenBlockedByActiveItem) &&
+      ImGui::GetIO().MouseWheel != 0) {
+    office_tab_scroll_ = std::clamp(office_tab_scroll_ - ImGui::GetIO().MouseWheel * step, 0.0f, max_scroll);
+    ImGui::SetScrollX(office_tab_scroll_);
+  }
+  ImGui::BeginDisabled(modal);
+  for (std::size_t i = 0; i < ordered.size(); ++i) {
+    if (i > 0) ImGui::SameLine();
+    office_tab(*ordered[i], min_tab);
+  }
+  ImGui::EndDisabled();
+  ImGui::EndChild();
+  ImGui::PopStyleVar();
+
+  ImGui::SameLine();
+  if (scroll_arrow("##tabs_right", "More offices", false, office_tab_scroll_ >= max_scroll - 0.5f)) {
+    office_tab_scroll_ = std::min(max_scroll, office_tab_scroll_ + step);
+  }
+  ImGui::PopStyleVar();
+}
+
+bool Panels::office_tab(const Office& office, float width) {
+  const bool active = &office == office_, waiting = office.sign.tone == SignTone::waiting;
+  const float close_w = px(20), pad = px(7), mark = px(15);
+  const float bar = ImGui::GetFrameHeight(), height = std::round(bar - px(4));
+  ImGui::PushID(office.slot);
+  const ImVec2 min{ImGui::GetCursorScreenPos().x, std::round(ImGui::GetCursorScreenPos().y + (bar - height) / 2)};
+  const ImVec2 max{min.x + width, min.y + height};
+  ImDrawList* const list = ImGui::GetWindowDrawList();
+  list->ChannelsSplit(2);                   // the buttons decide how the tab under them looks
+  list->ChannelsSetCurrent(1);
+
+  bool acted = false;
+  const float line = ImGui::GetTextLineHeight(), middle = (min.y + max.y) / 2;
+  const auto focused = [] { return ImGui::IsItemFocused() && ImGui::GetIO().NavVisible; };
+  if (ImGui::InvisibleButton("office", {width - close_w, bar}, ImGuiButtonFlags_EnableNav)) {
+    ask_switch(office.id, true);
+    acted = true;
+  }
+  const bool tab_hot = ImGui::IsItemHovered(), tab_focus = focused();
+  if (ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip) || tab_focus) {
+    const std::string folders = folder_lines(office.session->workspace_info().folders);
+    ImGui::SetTooltip("%s\n%s\n%s", office.name.c_str(), folders.empty() ? "No folder" : folders.c_str(),
+                      office.sign.status.c_str());
+  }
+  ImGui::SameLine(0, 0);
+  if (ImGui::InvisibleButton("close", {close_w, bar}, ImGuiButtonFlags_EnableNav)) {
+    ask_close(office.id);
+    acted = true;
+  }
+  const bool close_hot = ImGui::IsItemHovered(), close_focus = focused();
+  if (ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip) || close_focus) ImGui::SetTooltip("Close this office");
+
+  if (waiting) {
+    list->AddText(fonts().text, px(kSmallSize), {min.x + pad - px(1), middle - px(kSmallSize) / 2},
+                  packed(sign_colour(office.sign.tone)), ICON_FA_BELL);
+  } else {
+    draw_status(list, {min.x + pad + px(5), middle}, px(5), sign_mark(office.sign.tone), now_ms_);
+  }
+  const float text_x = min.x + pad + mark;
+  list->AddText({text_x, middle - line / 2}, ImGui::GetColorU32(rgba(active ? ivory : ivory_shade)),
+                fit_text(office.name, max.x - close_w - text_x).c_str());
+  const ImVec2 centre{max.x - close_w / 2 - px(1), middle};
+  const float arm = px(3.5f);
+  const ImU32 cross = close_hot || close_focus ? packed(palette::error) : ImGui::GetColorU32(rgba(ivory_shade, 0.8f));
+  list->AddLine({centre.x - arm, centre.y - arm}, {centre.x + arm, centre.y + arm}, cross, px(1.4f));
+  list->AddLine({centre.x - arm, centre.y + arm}, {centre.x + arm, centre.y - arm}, cross, px(1.4f));
+
+  list->ChannelsSetCurrent(0);
+  const bool lit = tab_hot || close_hot;
+  draw_cut_rect(list, min, max, px(5), packed(active ? navy : lit ? chrome::hover : chrome::tab),
+                tab_focus || close_focus ? packed(cyan) : active ? packed(gold) : packed(gold_deep, 0.6f));
+  list->ChannelsMerge();
+  ImGui::PopID();
+  return acted;
+}
 
 void Panels::floor_panel() {
   ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
@@ -554,24 +1178,47 @@ void Panels::floor_panel() {
       const ImRect bar = ImGui::GetCurrentWindow()->MenuBarRect();   // on a shelf, like the tabs
       ImGui::GetWindowDrawList()->AddRectFilled({bar.Min.x, bar.Max.y - std::round(px(chrome::kShelf))},
                                                 bar.Max, packed(navy));
-      agent_windows_.menu();
-      if (ImGui::BeginMenu("View")) {
-        if (ImGui::MenuItem("Code Editor")) request_editor_open(editor_state_);
-        if (ImGui::MenuItem(kSourceControlWindowName)) request_editor_open(source_control_state_);
-        ImGui::EndMenu();
+      const auto fixed_items = [&] {
+        office_->agent_windows.menu();
+        if (ImGui::BeginMenu("View")) {
+          if (ImGui::MenuItem("Code Editor")) request_editor_open(editor_state_);
+          if (ImGui::MenuItem(kSourceControlWindowName)) request_editor_open(source_control_state_);
+          ImGui::EndMenu();
+        }
+        workspace_menu();
+        new_office_item();
+      };
+      const float menu_avail = ImGui::GetCurrentWindow()->ClipRect.Max.x - ImGui::GetCursorScreenPos().x;
+      const float fixed_width = menu_item_width("Windows") + menu_item_width("View") +
+                                menu_item_width("Workspace") + menu_item_width("New office");
+      const float offices_width = several() ? px(8) + menu_item_width(ICON_FA_ELLIPSIS) : 0;
+      if (menu_avail >= fixed_width + offices_width) {
+        fixed_items();
+        office_menu();
+      } else {
+        const bool icon_only = menu_avail < menu_item_width("Menu");
+        if (icon_only) ImGui::PushStyleVarX(ImGuiStyleVar_ItemSpacing, 0);
+        const bool open = begin_office_menu(icon_only ? ICON_FA_ELLIPSIS "###floor_menu" : "Menu###floor_menu");
+        if (icon_only) ImGui::PopStyleVar();
+        if (open) {
+          fixed_items();
+          if (several()) {
+            ImGui::SeparatorText("Offices");
+            ImGui::BeginDisabled(command_modal_active());
+            office_popup_tabs();
+            ImGui::EndDisabled();
+          }
+          ImGui::EndMenu();
+        } else if (ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip)) {
+          ImGui::SetTooltip("Floor menu");
+        }
       }
       ImGui::EndMenuBar();
     }
     ImGui::PopStyleColor(2);
+    const OfficeIds ids(office_->slot);
     const ImVec2 origin = ImGui::GetCursorScreenPos(), size = ImGui::GetContentRegionAvail();
-    const FloorAction action = floor_.draw(session_.run(), session_.config(), now_ms_, selected_);
-    if (action.kind == FloorAction::Kind::bubble) {
-      agent_windows_.open_activity(session_.run(), action.agent);
-    } else if (action.kind == FloorAction::Kind::desk && session_.run().agent(action.agent)) {
-      selected_ = action.agent;
-      focus_reports_ = true;
-      ImGui::SetWindowFocus("Agent");
-    }
+    floor_action(floor_.draw(floor_rooms(), session().config(), now_ms_));
 
     ImDrawList* const list = ImGui::GetWindowDrawList();
     const ImVec2 at{origin.x + px(24), origin.y + px(16)};
@@ -579,7 +1226,9 @@ void Panels::floor_panel() {
     const float below = at.y + px(kTitleSize) + px(8);
     list->AddRectFilledMultiColor({at.x, below}, {at.x + px(190), below + px(1.5f)}, packed(gold),
                                   packed(gold_deep, 0), packed(gold_deep, 0), packed(gold));
-    const char* const keys = "Drag to pan    Wheel to zoom    F fits the room";
+    const char* const keys =
+        several() ? "Drag to pan    Wheel to zoom    F fits all offices    Shift+F fits this one"
+                  : "Drag to pan    Wheel to zoom    F fits the room";
     ImGui::PushFont(nullptr, kSmallSize - 1);
     const ImVec2 extent = ImGui::CalcTextSize(keys);
     if (extent.x + px(48) < size.x) {
@@ -597,109 +1246,371 @@ void Panels::floor_panel() {
 
 // --- Command -----------------------------------------------------------------------
 
-void Panels::commit_workspace(const std::string& path) {
-  const std::string previous = session_.workspace();
-  workspace_error_.clear();
-  if (!session_.select_workspace(path, workspace_error_)) return;
-  workspace_draft_ = session_.workspace();
-  if (previous != session_.workspace()) {
-    tools_.set_workspace(path_from_utf8(session_.workspace()));
-    source_control_.set_workspace(path_from_utf8(session_.workspace()));
-    clear_attachment_state();
+Office* Panels::office_with(const std::string& file) const {
+  const auto found = std::ranges::find_if(offices_, [&](const auto& office) {
+    const std::string& open = office->workspace.file;
+    return !open.empty() && same_path(open, file);
+  });
+  return found == offices_.end() ? nullptr : found->get();
+}
+
+void Panels::open_dialog(DialogKind kind) {
+  const Workspace& workspace = session().workspace_info();
+  const bool file = kind == DialogKind::open_workspace || kind == DialogKind::save_workspace;
+  office_->folder_dialog.open(window_, file ? dialog_start(workspace) : session().workspace(), kind,
+                              kind == DialogKind::save_workspace ? save_name(workspace) : "");
+}
+
+void Panels::take_dialog(const std::string& path) {
+  using Kind = WorkspaceChangeKind;
+  switch (office_->folder_dialog.kind()) {
+    case DialogKind::folder:
+      office_->workspace_draft = path;
+      open_workspace(path);
+      break;
+    case DialogKind::open_workspace: open_workspace(path); break;
+    case DialogKind::add_folder: change_workspace({.kind = Kind::add, .path = path}); break;
+    case DialogKind::save_workspace: change_workspace({.kind = Kind::save_as, .path = path}); break;
   }
 }
 
-void Panels::request_workspace(std::string path) {
-  if (session_.busy()) {
-    workspace_error_ = "A run is active";
+void Panels::open_workspace(const std::string& path, bool new_office) {
+  if (!new_office && session().busy()) {
+    office_->workspace_error = "A run is active";
     return;
   }
-  std::error_code path_error;
-  const auto candidate = path_from_utf8(path);
-  const bool same_folder = !session_.workspace().empty() && candidate.is_absolute() &&
-                           std::filesystem::equivalent(candidate, path_from_utf8(session_.workspace()), path_error);
-  if (!demo_ && tools_.has_dirty() && !same_folder && candidate.is_absolute() &&
-      std::filesystem::is_directory(candidate, path_error)) {
-    pending_workspace_ = std::move(path);
-    workspace_error_.clear();
+  check_open(path, new_office,
+             is_workspace_file(path) && must_confirm(session().config().recent_workspaces, path));
+}
+
+namespace {
+
+// On a worker: what the editor needs to know of the folders.
+std::vector<PreparedWorkspaceRoot> prepare_roots(const std::vector<WorkspaceFolder>& folders) {
+  std::vector<PreparedWorkspaceRoot> roots;
+  for (const WorkspaceFolder& folder : existing_folders(folders)) {
+    roots.push_back(prepare_workspace_root(path_from_utf8(folder.path)));
+  }
+  return roots;
+}
+
+// On a worker: the folders that a change would leave, as the file is now. Null: it cannot be read.
+std::optional<std::vector<WorkspaceFolder>> staying_folders(const Workspace& current,
+                                                            const Office::PendingChange& change,
+                                                            std::string& problem) {
+  std::vector<WorkspaceFolder> folders = current.folders;
+  if (!current.file.empty()) {
+    auto loaded = load_workspace(path_from_utf8(current.file), problem);
+    if (!loaded) return std::nullopt;
+    folders = std::move(loaded->folders);
+  } else {
+    std::error_code ignored;
+    for (WorkspaceFolder& folder : folders) {
+      folder.missing = !std::filesystem::is_directory(path_from_utf8(folder.path), ignored);
+    }
+  }
+  if (change.kind == WorkspaceChangeKind::remove) {
+    std::erase_if(folders, [&](const WorkspaceFolder& folder) { return same_path(folder.path, change.path); });
+  }
+  return folders;
+}
+
+bool holds(const std::vector<WorkspaceFolder>& folders, const std::string& path) {
+  return std::ranges::any_of(folders, [&](const WorkspaceFolder& folder) {
+    return !folder.missing && same_path(folder.path, path);
+  });
+}
+
+// Nothing is lost, or only what the user has said to discard.
+bool answered(const Office::PendingChange& change, const std::vector<WorkspaceFolder>& leaving) {
+  return std::ranges::all_of(leaving, [&](const WorkspaceFolder& folder) {
+    return change.discard && holds(change.leaving, folder.path);
+  });
+}
+
+}  // namespace
+
+void Panels::workspace_problem(Office& office, std::string text) {
+  office.workspace_error = std::move(text);
+  office.show_prompt_tab = true;            // where the error is
+}
+
+// ask: the file is new to the user. confirmed: what the user has agreed to.
+void Panels::check_open(std::string path, bool new_office, bool ask, std::optional<Opening> confirmed) {
+  if (workspace_check_) return;
+  office_->workspace_error = "Loading workspace...";
+  workspace_check_ = {office_->id, new_office,
+                      check_on_worker([host = options_.host, path = std::move(path), new_office, ask,
+                                       chat = office_->session->chat_folder_paths(),
+                                       confirmed = std::move(confirmed)] {
+    WorkspaceCheck result;
+    result.change.path = path;
+    if (is_workspace_file(path)) result.file = canonical_workspace_file(path);
+    auto prepared = prepare_workspace_open(host, path, result.error, !ask || confirmed.has_value());
+    if (!prepared) return result;
+    const Workspace& found = prepared->workspace;
+    result.file = found.file;
+    if (ask && !(confirmed && same_path(confirmed->path, found.file) &&
+                 confirmed->folders == found.folders)) {
+      result.confirmation = Opening{found.file, found.folders, new_office};
+      return result;                        // without the lock, so that others can go on writing
+    }
+    result.change.prepared_roots = prepare_roots(found.folders);
+    if (!new_office) look_up_chat_folders(*prepared, chat);
+    result.change.prepared = std::move(prepared);
+    return result;
+  })};
+}
+
+void Panels::change_workspace(Office::PendingChange change) {
+  if (workspace_check_) return;
+  if (demo_ || session().busy()) {
+    workspace_problem(*office_, demo_ ? "Not available in demo mode" : "A run is active");
     return;
   }
-  commit_workspace(path);
+  // Any change of a file also brings in what others have changed in it, and that can drop a folder.
+  const bool may_lose_files = office_->tools->has_dirty() &&
+      (change.kind == WorkspaceChangeKind::remove || !office_->workspace.file.empty());
+  if (!may_lose_files) {
+    write_change(std::move(change));
+    return;
+  }
+  office_->workspace_error = "Checking workspace folders...";
+  workspace_check_ = {office_->id, false,
+                      check_on_worker([change = std::move(change), current = office_->workspace]() mutable {
+    WorkspaceCheck result;
+    result.change = std::move(change);
+    result.staying = staying_folders(current, result.change, result.error);
+    return result;
+  })};
+}
+
+void Panels::write_change(Office::PendingChange change) {
+  if (workspace_check_) return;
+  WorkspaceRequest request{.kind = change.kind, .path = change.path};
+  for (const auto& office : offices_) {
+    if (office.get() != office_ && !office->workspace.file.empty()) {
+      request.open_elsewhere_files.push_back(office->workspace.file);
+    }
+  }
+  // Folders with unsaved files that nobody was asked about. The file may have lost them since. No
+  // others get any until the change is applied, because the editor is disabled.
+  for (const WorkspaceFolder& folder : existing_folders(office_->workspace.folders)) {
+    if (!(change.discard && holds(change.leaving, folder.path)) &&
+        office_->tools->has_dirty_in(folder.path)) {
+      request.keep.push_back(folder.path);
+    }
+  }
+  request.now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+      std::chrono::system_clock::now().time_since_epoch()).count();
+  if (change.kind == WorkspaceChangeKind::add) request.untitled = std::make_shared<UntitledFile>();
+  change.untitled = request.untitled;
+  office_->workspace_error = "Changing the workspace...";
+  const std::shared_ptr<UntitledFile> untitled = request.untitled;
+  workspace_check_ = {office_->id, false,
+                      check_on_worker([host = options_.host, current = office_->workspace,
+                                       change = std::move(change), request = std::move(request),
+                                       chat = office_->session->chat_folder_paths()]() mutable {
+    WorkspaceCheck result;
+    result.change = std::move(change);
+    const std::vector<std::string>& keep = request.keep;
+    auto prepared = prepare_workspace_change(host, current, request, result.error);
+    if (!prepared) {
+      std::string ignored;                  // nothing is written. Ask again if one of `keep` is lost
+      auto staying = keep.empty() ? std::nullopt : staying_folders(current, result.change, ignored);
+      if (staying && !std::ranges::all_of(keep, [&](const auto& path) { return holds(*staying, path); })) {
+        result.error.clear();
+        result.staying = std::move(staying);
+      }
+      return result;
+    }
+    result.change.prepared_roots = prepare_roots(prepared->workspace.folders);
+    look_up_chat_folders(*prepared, chat);
+    result.change.prepared = std::move(prepared);
+    return result;
+  }), true, untitled};
+}
+
+void Panels::poll_workspace_check() {
+  if (!workspace_check_ || !check_ready(workspace_check_->result)) return;
+  RunningCheck check = *std::exchange(workspace_check_, std::nullopt);
+  WorkspaceCheck result = check.result.get();
+  Office* const office = find_office(check.office);
+  if (!office) return;
+  office->workspace_error.clear();
+  Office* const owner = office_with(result.file);
+  const bool elsewhere = owner && (check.new_office || owner != office);
+  if (!result.error.empty() && !elsewhere) {   // what another office has open need not be readable
+    workspace_problem(*office, std::move(result.error));
+    return;
+  }
+  const bool written = result.change.prepared && result.change.kind != WorkspaceChangeKind::open;
+  if (closing_ || close_asked_) {           // no further question
+    if (!written) return;                   // nothing has changed
+    if (!result.change.prepared->created_untitled.empty()) {
+      result.change.untitled->drop();
+      workspace_problem(*office, "The folder was not added, because closing had begun");
+      return;
+    }
+    // The user may still cancel the closing, so the office follows its file.
+    apply_change(*office, std::move(result.change));
+    return;
+  }
+  if (office != office_) switch_to(*office);   // a question about closing has shown another one
+
+  if (written) {                            // all questions came before
+    apply_change(*office, std::move(result.change));
+    return;
+  }
+  if (result.staying) {
+    ask_or_apply(*office, std::move(result.change), *result.staying);
+    return;
+  }
+  if (elsewhere) {
+    office->workspace_draft = field_text(office->workspace);
+    // Processing is at the start of the frame, before drawing any office.
+    floor_.reveal(owner->slot, now_ms_);
+    switch_to(*owner);
+    return;
+  }
+  if (result.confirmation) {
+    if (owner) check_open(result.file, false, false);   // this office has it open, so the user knows it
+    else opening_ = std::move(result.confirmation);
+    return;
+  }
+  if (check.new_office) {
+    new_office_ = NewOffice{{}, std::move(result.change.prepared), std::move(result.change.prepared_roots)};
+    return;
+  }
+  const std::vector<WorkspaceFolder> staying = result.change.prepared->workspace.folders;
+  ask_or_apply(*office, std::move(result.change), staying);
+}
+
+// The folders with unsaved files that are not among the staying ones.
+std::vector<WorkspaceFolder> Panels::leaving_folders(const Office& office,
+                                                     const std::vector<WorkspaceFolder>& staying) {
+  std::vector<WorkspaceFolder> leaving = existing_folders(office.workspace.folders);
+  std::erase_if(leaving, [&](const WorkspaceFolder& folder) {
+    return holds(staying, folder.path) || !office.tools->has_dirty_in(folder.path);
+  });
+  return leaving;
+}
+
+// Asks about the unsaved files in them, if the user has not said yet to discard them.
+void Panels::ask_or_apply(Office& office, Office::PendingChange change,
+                          const std::vector<WorkspaceFolder>& staying) {
+  if (office.session->busy()) {
+    workspace_problem(office, "A run is active");
+    return;
+  }
+  std::vector<WorkspaceFolder> leaving = leaving_folders(office, staying);
+  const bool settled = answered(change, leaving);
+  change.leaving = std::move(leaving);
+  if (settled) {
+    if (change.prepared) apply_change(office, std::move(change));
+    else write_change(std::move(change));
+    return;
+  }
+  change.discard = false;
+  change.question = "Save changes before opening another workspace?";
+  if (change.kind != WorkspaceChangeKind::open || office_with(change.prepared->workspace.file) == &office) {
+    std::string names;
+    for (const auto& folder : change.leaving) names += (names.empty() ? "" : ", ") + folder.name;
+    change.question = "Save changes in " + names + " before removing " +
+                      (change.leaving.size() == 1 ? "it" : "them") + " from the workspace?";
+  }
+  office.pending_change = std::move(change);
+}
+
+// No disk access but the settings and Nexus's own untitled files.
+void Panels::apply_change(Office& office, Office::PendingChange change) {
+  office.workspace_error.clear();
+  std::string problem;
+  if (!office.session->apply_workspace_change(*change.prepared, problem)) {
+    workspace_problem(office, std::move(problem));
+    return;
+  }
+  if (change.untitled) change.untitled->keep();
+  // Only now, so that nothing is lost when the change fails.
+  std::string ignored;
+  for (const WorkspaceFolder& folder : change.leaving) {
+    if (change.discard) office.tools->resolve_dirty_in(folder.path, DirtyChoice::discard, ignored);
+  }
+  if (office.follow_workspace(change.prepared_roots)) {
+    clear_attachments(office.prompt_attachments);
+    clear_attachments(office.steering_attachments);
+    if (&office == office_) clear_attachment_feedback();
+  }
+  office.workspace_draft = field_text(office.workspace);
 }
 
 std::string Panels::composer_provider(const Continuation& chat) const {
-  const std::string& usual = chat.mode == ContinueMode::none || chat.provider.empty()
-                                 ? session_.config().lead : chat.provider;
+  const std::string usual = chat.mode == ContinueMode::none || chat.provider.empty()
+                                ? session().next_lead() : chat.provider;
   // A chat goes on with the provider that holds its session, unless its text is sent again.
-  return lead_.empty() || chat.mode == ContinueMode::resume ? usual : lead_;
+  return office_->lead.empty() || chat.mode == ContinueMode::resume ? usual : office_->lead;
 }
 
 ComposerView Panels::composer() const {
-  const Continuation chat = session_.continuation();
-  return composer_view(chat, session_.run().status, session_.busy(),
-                       draft_sendable(prompt_, prompt_attachments_),
-                       provider_label(session_.config(), composer_provider(chat)),
-                       session_.target_workspace());
+  const Continuation chat = session().continuation();
+  return composer_view(chat, session().run().status, session().busy(),
+                       draft_sendable(office_->prompt, office_->prompt_attachments),
+                       provider_label(session().config(), composer_provider(chat)),
+                       target_text(session().target_folders()));
 }
 
 void Panels::start_new_chat() {
-  submit_error_.clear();
-  history_error_.clear();
-  if (!session_.new_chat(submit_error_)) return;
-  lead_.clear();
-  selected_.clear();
-  last_steering_id_.clear();
-  history_loaded_ = false;
-  focus_prompt_ = true;
+  office_->submit_error.clear();
+  office_->history_error.clear();
+  if (!session().new_chat(office_->submit_error)) return;
+  office_->lead.clear();
+  office_->selected.clear();
+  office_->last_steering_id.clear();
+  read_histories_again();
+  office_->focus_prompt = true;
 }
 
 void Panels::submit(bool steering, bool fresh_session) {
-  submit_error_.clear();
-  attachment_error_.clear();
-  attachment_note_.clear();
-  attachment_note_until_ms_ = 0;
+  office_->submit_error.clear();
+  office_->attachment_error.clear();
+  office_->attachment_note.clear();
+  office_->attachment_note_until_ms = 0;
   if (steering) {
     std::string id;
-    if (session_.steer(compose_message(steering_, steering_attachments_), id, submit_error_)) {
-      steering_.clear();
-      clear_attachments(steering_attachments_);
-      attachment_error_.clear();
-      attachment_note_.clear();
-      attachment_note_until_ms_ = 0;
-      last_steering_id_ = std::move(id);
-      agent_windows_.open_activity(session_.run(), {}, false);
+    if (session().steer(compose_message(office_->steering, office_->steering_attachments), id, office_->submit_error)) {
+      office_->steering.clear();
+      clear_attachments(office_->steering_attachments);
+      office_->attachment_error.clear();
+      office_->attachment_note.clear();
+      office_->attachment_note_until_ms = 0;
+      office_->last_steering_id = std::move(id);
+      office_->agent_windows.open_activity(session().run(), {}, false);
     }
     return;
   }
   SubmitRequest request;
-  request.prompt = compose_message(prompt_, prompt_attachments_);
+  request.prompt = compose_message(office_->prompt, office_->prompt_attachments);
   if (composer().blocked) return;            // never a new chat in place of the shown one
-  const Continuation chat = session_.continuation();
-  request.lead = chat.mode == ContinueMode::resume ? "" : lead_;
+  const Continuation chat = session().continuation();
+  request.lead = chat.mode == ContinueMode::resume ? "" : office_->lead;
   request.continue_conversation = chat.mode != ContinueMode::none;
   request.fresh_session = fresh_session;
-  if (session_.submit(request, submit_error_)) {
-    prompt_.clear();
-    clear_attachments(prompt_attachments_);
-    attachment_error_.clear();
-    attachment_note_.clear();
-    attachment_note_until_ms_ = 0;
-    last_steering_id_.clear();
-    submit_error_.clear();
-    selected_.clear();
+  if (session().submit(request, office_->submit_error)) {
+    office_->prompt.clear();
+    clear_attachments(office_->prompt_attachments);
+    office_->attachment_error.clear();
+    office_->attachment_note.clear();
+    office_->attachment_note_until_ms = 0;
+    office_->last_steering_id.clear();
+    office_->submit_error.clear();
+    office_->selected.clear();
   }
 }
 
 void Panels::clear_attachment_feedback() {
-  attachment_error_.clear();
-  attachment_note_.clear();
-  attachment_note_until_ms_ = 0;
-}
-
-void Panels::clear_attachment_state() {
-  clear_attachments(prompt_attachments_);
-  clear_attachments(steering_attachments_);
-  clear_attachment_feedback();
+  office_->attachment_error.clear();
+  office_->attachment_note.clear();
+  office_->attachment_note_until_ms = 0;
 }
 
 void Panels::paste_attachment(bool steering) {
@@ -708,38 +1619,42 @@ void Panels::paste_attachment(bool steering) {
   // Claim V before the text widget sees it so InputTextMultiline does not paste text too.
   ImGui::SetKeyOwner(ImGuiKey_V, ImGui::GetID("##screenshot_paste_owner"),
                      ImGuiInputFlags_LockThisFrame | ImGuiInputFlags_LockUntilRelease);
-  AttachmentDraft& draft = steering ? steering_attachments_ : prompt_attachments_;
+  AttachmentDraft& draft = steering ? office_->steering_attachments : office_->prompt_attachments;
   if (result.status == ClipboardReadStatus::error) {
-    attachment_error_ = result.error;
-    attachment_note_.clear();
-    attachment_note_until_ms_ = 0;
+    office_->attachment_error = result.error;
+    office_->attachment_note.clear();
+    office_->attachment_note_until_ms = 0;
     return;
   }
   if (!can_add_attachment(draft)) {
-    attachment_error_ = std::string(kErrorTooManyAttachments);
-    attachment_note_.clear();
-    attachment_note_until_ms_ = 0;
+    office_->attachment_error = std::string(kErrorTooManyAttachments);
+    office_->attachment_note.clear();
+    office_->attachment_note_until_ms = 0;
     return;
   }
   std::string save_error;
-  const std::optional<Attachment> saved =
-      save_screenshot(path_from_utf8(session_.target_workspace()), result.image, now_ms_, save_error);
+  std::optional<Attachment> saved =
+      save_screenshot(path_from_utf8(session().target_workspace()), result.image, now_ms_, save_error);
   if (!saved) {
-    attachment_error_ = save_error;
-    attachment_note_.clear();
-    attachment_note_until_ms_ = 0;
+    office_->attachment_error = save_error;
+    office_->attachment_note.clear();
+    office_->attachment_note_until_ms = 0;
     return;
+  }
+  if (session().target_folders().size() > 1) {   // then a relative path could be of any folder
+    saved->absolute_path = session().target_workspace() + "/" + saved->relative_path;
+    saved->absolute_path = forward_slashes(saved->absolute_path);
   }
   if (!add_attachment(draft, *saved, save_error)) {
-    attachment_error_ = save_error;
-    attachment_note_.clear();
-    attachment_note_until_ms_ = 0;
+    office_->attachment_error = save_error;
+    office_->attachment_note.clear();
+    office_->attachment_note_until_ms = 0;
     return;
   }
-  attachment_error_.clear();
-  submit_error_.clear();
-  attachment_note_ = "Screenshot attached: " + saved->filename;
-  attachment_note_until_ms_ = now_ms_ + 4000;
+  office_->attachment_error.clear();
+  office_->submit_error.clear();
+  office_->attachment_note = "Screenshot attached: " + saved->filename;
+  office_->attachment_note_until_ms = now_ms_ + 4000;
 }
 
 float Panels::attachment_chips_height(const AttachmentDraft& draft, float width) const {
@@ -777,7 +1692,8 @@ bool Panels::attachment_chips(AttachmentDraft& draft, float width, bool refocus_
     const float body_w = std::max(px(8), button_x - part.remove_gap - min.x);
     ImGui::InvisibleButton("chip", {body_w, part.height});
     const bool hot = ImGui::IsItemHovered();
-    ImGui::SetItemTooltip("%s\n%ux%u · %llu bytes", item.relative_path.c_str(), item.width, item.height,
+    ImGui::SetItemTooltip("%s\n%ux%u · %llu bytes",
+                          (item.absolute_path.empty() ? item.relative_path : item.absolute_path).c_str(), item.width, item.height,
                           static_cast<unsigned long long>(item.bytes));
     ImGui::SetCursorScreenPos(button_min);
     const bool remove_clicked = ImGui::InvisibleButton("remove", {part.remove_w, part.remove_w},
@@ -812,7 +1728,7 @@ bool Panels::attachment_chips(AttachmentDraft& draft, float width, bool refocus_
   if (remove_index == draft.items.size()) return false;
   remove_attachment(draft, remove_index);
   clear_attachment_feedback();
-  if (refocus_field) focus_prompt_ = true;
+  if (refocus_field) office_->focus_prompt = true;
   return true;
 }
 
@@ -820,18 +1736,18 @@ bool Panels::prompt_field(std::string& draft, float height, bool steering) {
   constexpr float size = 18.5f;
   ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(px(16), px(12)));
   ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 0);
-  ImGui::PushStyleColor(ImGuiCol_FrameBg, rgba(0x0A1226));
+  ImGui::PushStyleColor(ImGuiCol_FrameBg, rgba(palette::field_dark));
   ImGui::PushStyleColor(ImGuiCol_NavCursor, rgba(cyan, 0));   // it has its own frame
   ImGui::PushFont(nullptr, size);
-  if (std::exchange(focus_prompt_, false)) ImGui::SetKeyboardFocusHere();
+  if (std::exchange(office_->focus_prompt, false)) ImGui::SetKeyboardFocusHere();
   const bool enter = ImGui::InputTextMultiline(
       steering ? "##steering" : "##prompt", &draft, {-1, height},
       ImGuiInputTextFlags_EnterReturnsTrue | ImGuiInputTextFlags_WordWrap);
   if (ImGui::IsItemEdited()) {
-    submit_error_.clear();
-    attachment_error_.clear();
+    office_->submit_error.clear();
+    office_->attachment_error.clear();
   }
-  if (enter) focus_prompt_ = true;
+  if (enter) office_->focus_prompt = true;
   const bool hot = ImGui::IsItemHovered();
   const bool typing = ImGui::IsItemActive() || (ImGui::IsItemFocused() && ImGui::GetIO().NavVisible);
   const ImVec2 min = ImGui::GetItemRectMin(), max = ImGui::GetItemRectMax();
@@ -851,7 +1767,7 @@ bool Panels::prompt_field(std::string& draft, float height, bool steering) {
                 typing ? px(1.6f) : 1);
   if (draft.empty()) {
     const char* const invitation = steering ? "Send an instruction to the lead."
-                                   : session_.can_continue()
+                                   : session().can_continue()
                                        ? "What should happen next?"
                                        : "What shall we build? Describe it here, and the lead will share "
                                          "the work out.";
@@ -863,22 +1779,22 @@ bool Panels::prompt_field(std::string& draft, float height, bool steering) {
 }
 
 void Panels::command_panel() {
-  if (const auto folder = folder_dialog_.take()) {
-    workspace_draft_ = *folder;
-    request_workspace(*folder);
-  }
+  if (auto problem = office_->folder_dialog.take_error(); !problem.empty()) office_->workspace_error = std::move(problem);
+  if (const auto path = office_->folder_dialog.take()) take_dialog(*path);
   if (begin_panel("Command")) {
+    const OfficeIds ids(office_->slot);
     if (begin_tabs("command_tabs")) {
-      if (ImGui::BeginTabItem("Prompt")) {
+      const bool show_prompt = std::exchange(office_->show_prompt_tab, false);
+      if (ImGui::BeginTabItem("Prompt", nullptr, show_prompt ? ImGuiTabItemFlags_SetSelected : 0)) {
         prompt_tab();
         ImGui::EndTabItem();
       }
       if (ImGui::BeginTabItem("Terminal")) {
-        tools_.draw_terminal();
+        office_->tools->draw_terminal(!switched_);
         ImGui::EndTabItem();
       }
-      const RunState& run = session_.run();
-      const auto pending = session_.busy() && !stopping_ && !run.viewing_history
+      const RunState& run = session().run();
+      const auto pending = session().busy() && !office_->stopping && !run.viewing_history
           ? std::ranges::count_if(run.prompts, [&](const UserPrompt& prompt) {
               return prompt_actionable(prompt, now_ms_);
             })
@@ -896,15 +1812,16 @@ void Panels::command_panel() {
 }
 
 bool Panels::command_modal_active() const {
-  return closing_ || pending_workspace_.has_value() || folder_dialog_.active() ||
+  return closing_ || opening_ || workspace_check_ || office_->pending_change || office_->folder_dialog.active() ||
+         new_office_dialog_.active() ||
          ImGui::GetTopMostPopupModal() != nullptr;
 }
 
 void Panels::stop_button(bool modal, float width, float height) {
-  ImGui::BeginDisabled(stopping_ || modal);
-  if (cut_button(stopping_ ? "Stopping...###stop" : "Stop###stop", ButtonKind::danger, {width, height})) {
-    session_.cancel();
-    stopping_ = true;
+  ImGui::BeginDisabled(office_->stopping || modal);
+  if (cut_button(office_->stopping ? "Stopping...###stop" : "Stop###stop", ButtonKind::danger, {width, height})) {
+    session().cancel();
+    office_->stopping = true;
   }
   ImGui::EndDisabled();
 }
@@ -916,7 +1833,7 @@ void Panels::prompt_title(const UserPrompt& prompt, const std::string& state, fl
   ImGui::PushTextWrapPos(wrap_x);
   ImGui::TextColored(rgba(gold_light), "%s", (std::string(prompt_kind_text(prompt.kind)) + " · " + agent).c_str());
   ImGui::PopTextWrapPos();
-  small_text(ivory_shade, provider_label(session_.config(), prompt.provider) + " · " + state);
+  small_text(ivory_shade, provider_label(session().config(), prompt.provider) + " · " + state);
   ImGui::EndGroup();
 }
 
@@ -954,7 +1871,7 @@ void Panels::prompt_request(const UserPrompt& prompt, float max_height) {
 }
 
 void Panels::prompt_reply_field(const UserPrompt& prompt, bool locked) {
-  auto& response = prompt_responses_[prompt.id];
+  auto& response = office_->prompt_responses[prompt.id];
   ImGui::BeginDisabled(locked || !has_preview(prompt));
   wrapped(ivory_shade, "Reply");
   ImGui::InputTextMultiline("##reply", &response.reply, {-1, px(kReplyHeight)}, ImGuiInputTextFlags_WordWrap);
@@ -964,32 +1881,32 @@ void Panels::prompt_reply_field(const UserPrompt& prompt, bool locked) {
 
 void Panels::prompt_reply_button(const UserPrompt& prompt, bool locked,
                                  std::optional<PromptSubmission>& submission) {
-  const bool blank = prompt_responses_[prompt.id].reply.find_first_not_of(" \t\r\n") == std::string::npos;
+  const bool blank = office_->prompt_responses[prompt.id].reply.find_first_not_of(" \t\r\n") == std::string::npos;
   ImGui::BeginDisabled(locked || submission.has_value() || blank || !has_preview(prompt));
   if (cut_button("Send reply", ButtonKind::main, {0, px(32)})) submission = {prompt.id, PromptAction::answer};
   ImGui::EndDisabled();
 }
 
 const std::string* Panels::prompt_error(const UserPrompt& prompt) const {
-  const auto response = prompt_responses_.find(prompt.id);
-  if (response == prompt_responses_.end() || response->second.error.empty()) return nullptr;
+  const auto response = office_->prompt_responses.find(prompt.id);
+  if (response == office_->prompt_responses.end() || response->second.error.empty()) return nullptr;
   return &response->second.error;
 }
 
 // Session can pump and change the prompt list when it consumes a response.
 void Panels::send_response(const PromptSubmission& submission) {
   const auto& [id, action] = submission;
-  auto& response = prompt_responses_[id];
+  auto& response = office_->prompt_responses[id];
   const std::string_view answer = action == PromptAction::answer ? response.reply : std::string_view{};
-  if (session_.respond_to_prompt(id, action, answer, response.error)) prompt_responses_.erase(id);
+  if (session().respond_to_prompt(id, action, answer, response.error)) office_->prompt_responses.erase(id);
 }
 
 void Panels::user_prompts_tab() {
   const bool modal = command_modal_active();
-  if (session_.busy()) stop_button(modal, px(100), px(26));
+  if (session().busy()) stop_button(modal, px(100), px(26));
 
-  const RunState& run = session_.run();
-  const bool live = session_.busy() && run.live && !run.viewing_history;
+  const RunState& run = session().run();
+  const bool live = session().busy() && run.live && !run.viewing_history;
   std::optional<PromptSubmission> submission;
   if (ImGui::BeginChild("##user_prompt_cards", {0, 0})) {
     if (run.prompts.empty()) {
@@ -1009,7 +1926,7 @@ void Panels::user_prompts_tab() {
       const bool actionable = live && prompt_actionable(prompt, now_ms_);
       const bool expired = live && prompt.state == PromptState::pending && !actionable;
       const bool question = prompt.kind == PromptKind::question;
-      const bool locked = stopping_ || modal;
+      const bool locked = office_->stopping || modal;
       const std::string state = expired      ? "Deadline reached"
                                 : actionable ? prompt_time_text(prompt, now_ms_)
                                              : std::string(prompt_state_text(prompt.state));
@@ -1046,13 +1963,13 @@ void Panels::user_prompts_tab() {
 
 // The oldest waiting prompt over the app, whichever tab is open.
 void Panels::prompt_notice_window(unsigned dockspace) {
-  const RunState& run = session_.run();
-  PromptNoticeView view = prompt_notice(notice_, run, session_.busy(), stopping_, now_ms_);
+  const RunState& run = session().run();
+  PromptNoticeView view = prompt_notice(office_->notice, run, session().busy(), office_->stopping, now_ms_);
   const bool card = view.mode == PromptNoticeMode::card;
-  if (!card || notice_drawn_ != view.id) notice_frames_ = 0;
-  notice_drawn_ = view.id;
+  if (!card || office_->notice_drawn != view.id) office_->notice_frames = 0;
+  office_->notice_drawn = view.id;
   // Time that passes before the card is on the screen does not count, however long a frame takes.
-  if (notice_frames_ < 2) view.armed = false;
+  if (office_->notice_frames < 2) view.armed = false;
   const auto prompt = std::ranges::find(run.prompts, view.id, &UserPrompt::id);
   if (view.mode == PromptNoticeMode::hidden || prompt == run.prompts.end()) return;
 
@@ -1095,6 +2012,7 @@ void Panels::prompt_notice_window(unsigned dockspace) {
 
   std::optional<PromptSubmission> submission;
   if (visible) {
+    const OfficeIds ids(office_->slot);
     const ImVec2 min = ImGui::GetWindowPos(), size = ImGui::GetWindowSize();
     const ImVec2 max{min.x + size.x, min.y + size.y};
     ImDrawList* const list = ImGui::GetWindowDrawList();
@@ -1115,15 +2033,15 @@ void Panels::prompt_notice_window(unsigned dockspace) {
       ImGui::TextUnformatted(waiting.c_str());
       keyboard_entry();
       ImGui::SetCursorPos({width - pad.x - show_w, line.y});
-      if (cut_button("Show", ButtonKind::normal, {show_w, show_h})) restore_notice(notice_, now_ms_);
+      if (cut_button("Show", ButtonKind::normal, {show_w, show_h})) restore_notice(office_->notice, now_ms_);
       ImGui::EndDisabled();
     }
   }
   ImGui::End();
   // The arming delay counts from the first frame after the one that brought the card on the screen.
-  if (card && !notice_.minimized && notice_frames_ < 2) {
-    restore_notice(notice_, now_ms_);
-    notice_frames_ = still_measuring(window) ? 0 : notice_frames_ + 1;
+  if (card && !office_->notice.minimized && office_->notice_frames < 2) {
+    restore_notice(office_->notice, now_ms_);
+    office_->notice_frames = still_measuring(window) ? 0 : office_->notice_frames + 1;
   }
   if (submission) send_response(*submission);
 }
@@ -1186,23 +2104,115 @@ void Panels::prompt_notice_card(const UserPrompt& prompt, const PromptNoticeView
   const float later_w = px(76);
   ImGui::SetCursorPos({row.x + width - later_w, row.y});
   ImGui::BeginDisabled(modal);
-  if (cut_button("Later", ButtonKind::normal, {later_w, button_h})) minimize_notice(notice_);
+  if (cut_button("Later", ButtonKind::normal, {later_w, button_h})) minimize_notice(office_->notice);
   ImGui::EndDisabled();
   ImGui::PopID();
+}
+
+// Requests in the other offices, at the bottom of the centre and above every tab there.
+void Panels::office_notice(unsigned dockspace) {
+  std::vector<Office*> waiting = by_slot();
+  std::erase_if(waiting, [&](const Office* office) {
+    return office == office_ || office->sign.tone != SignTone::waiting;
+  });
+  if (waiting.empty()) {
+    office_notice_pressed_ = 0;
+    return;
+  }
+
+  const ImGuiViewport* const viewport = ImGui::GetMainViewport();
+  ImVec2 area_min = viewport->WorkPos, area = viewport->WorkSize;
+  if (const ImGuiDockNode* const centre = find_central_node(dockspace)) {
+    area_min = centre->Pos;
+    area = centre->Size;
+  }
+  const ImVec2 pad(px(16), px(7));
+  const float show_w = px(70), show_h = px(28), bell_w = px(26);
+  const auto label = [](const Office& office) { return office.name + ": " + office.sign.status; };
+  float text_w = 0;
+  for (const Office* const office : waiting) text_w = std::max(text_w, ImGui::CalcTextSize(label(*office).c_str()).x);
+  const float extra = 2 * pad.x + bell_w + px(16) + show_w;
+  const float width = std::round(std::min(text_w + extra, std::max(area.x - px(24), extra)));
+
+  ImGui::SetNextWindowPos({std::round(area_min.x + area.x / 2), std::round(area_min.y + area.y - px(12))},
+                          ImGuiCond_Always, {0.5f, 1});
+  ImGui::SetNextWindowSizeConstraints({width, 0}, {width, FLT_MAX});
+  ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, pad);
+  ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0);
+  ImGui::PushStyleVar(ImGuiStyleVar_WindowMinSize, ImVec2(1, 1));
+  const bool visible = ImGui::Begin(
+      kOfficeNotice, nullptr,
+      ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove |
+          ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoDocking | ImGuiWindowFlags_NoSavedSettings |
+          ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoNav |
+          ImGuiWindowFlags_AlwaysAutoResize);
+  ImGui::PopStyleVar(3);
+  ImGuiWindow* const window = ImGui::GetCurrentWindow();
+  yield_focus(window);
+
+  const bool modal = command_modal_active();
+  const bool over_window = ImGui::GetCurrentContext()->HoveredWindow == window;
+  // Claim hover so UpdateMouseMovingWindowEndFrame does not focus this window on click.
+  if (over_window) ImGui::SetHoveredID(window->GetID("##notice_shield"));
+
+  if (visible) {
+    const ImVec2 min = ImGui::GetWindowPos(), size = ImGui::GetWindowSize();
+    const ImVec2 max{min.x + size.x, min.y + size.y};
+    ImDrawList* const list = ImGui::GetWindowDrawList();
+    draw_cut_rect(list, min, max, px(9), packed(navy), 0);
+    draw_cut_rect(list, {min.x + px(1), min.y + px(1)}, {max.x - px(1), max.y - px(1)}, px(9), 0, packed(gold), px(2));
+    ImGui::BeginDisabled(modal);
+    const ImVec2 show_text = ImGui::CalcTextSize("Show");
+    const float cut = std::min(px(8), show_h * 0.3f);
+    for (Office* const office : waiting) {
+      ImGui::PushID(office->slot);
+      const ImVec2 line = ImGui::GetCursorPos();
+      ImGui::SetCursorPosY(line.y + (show_h - ImGui::GetTextLineHeight()) / 2);
+      ImGui::TextColored(rgba(gold), "%s", ICON_FA_BELL);
+      ImGui::SameLine(line.x + bell_w);
+      ImGui::TextUnformatted(fit_text(label(*office), width - extra + 1).c_str());
+      ImGui::SetCursorPos({width - pad.x - show_w, line.y});
+      // Non-focusing button: never sets ImGui ActiveId or steals keyboard focus while held.
+      ImGui::Dummy({show_w, show_h});
+      const ImVec2 btn_min = ImGui::GetItemRectMin(), btn_max = ImGui::GetItemRectMax();
+      const bool hot = !modal && over_window && ImGui::IsMouseHoveringRect(btn_min, btn_max, false);
+      if (hot && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) office_notice_pressed_ = office->id;
+      const bool held = !modal && office_notice_pressed_ == office->id && ImGui::IsMouseDown(ImGuiMouseButton_Left);
+      if (!modal && office_notice_pressed_ == office->id && ImGui::IsMouseReleased(ImGuiMouseButton_Left)) {
+        if (hot) {
+          ask_switch(office->id, true);
+          if (office->notice.minimized) restore_notice(office->notice, now_ms_);
+        }
+        office_notice_pressed_ = 0;
+      }
+      std::uint32_t edge = gold_deep;
+      ImVec4 fill = rgba(navy);
+      if (hot) fill = rgba(chrome::hover), edge = gold;
+      if (held) fill = rgba(slate);
+      draw_cut_rect(list, btn_min, btn_max, cut, ImGui::GetColorU32(fill),
+                    ImGui::GetColorU32(rgba(edge, 0.8f)));
+      list->AddText({btn_min.x + (show_w - show_text.x) / 2, btn_min.y + (show_h - show_text.y) / 2},
+                    ImGui::GetColorU32(rgba(ivory)), "Show");
+      ImGui::PopID();
+    }
+    ImGui::EndDisabled();
+  }
+  if (modal || !ImGui::IsMouseDown(ImGuiMouseButton_Left)) office_notice_pressed_ = 0;
+  ImGui::End();
 }
 
 // --- Prompt ------------------------------------------------------------------------
 
 void Panels::prompt_tab() {
-  const bool steering = session_.busy();  // This is the displayed intent for both input paths.
-  const Continuation chat = session_.continuation();
+  const bool steering = session().busy();  // This is the displayed intent for both input paths.
+  const Continuation chat = session().continuation();
   const ComposerView view = composer();
   const bool has_chat = !steering && (view.blocked || chat.mode != ContinueMode::none);
   const bool resuming = chat.mode == ContinueMode::resume;
   const bool modal = command_modal_active();
   const bool workspace_locked = steering || modal || demo_;
-  std::string& draft = steering ? steering_ : prompt_;
-  AttachmentDraft& active_attachments = steering ? steering_attachments_ : prompt_attachments_;
+  std::string& draft = steering ? office_->steering : office_->prompt;
+  AttachmentDraft& active_attachments = steering ? office_->steering_attachments : office_->prompt_attachments;
   const float row = px(32);
   const float total = ImGui::GetContentRegionAvail().x, space = ImGui::GetStyle().ItemSpacing.x;
   const float lead_w = std::clamp(total * 0.21f, px(110), px(174));
@@ -1225,18 +2235,18 @@ void Panels::prompt_tab() {
     paste_attachment(steering);
   }
 
-  const auto last = std::ranges::find(session_.run().steering, last_steering_id_, &SteeringEntry::id);
-  const bool show_receipt = !last_steering_id_.empty() && last != session_.run().steering.end();
-  const std::string& workspace_error = workspace_error_.empty() ? session_.workspace_error() : workspace_error_;
-  const bool show_note = !attachment_note_.empty() && now_ms_ < attachment_note_until_ms_;
-  const bool note_status = show_note && submit_error_.empty() && attachment_error_.empty() &&
+  const auto last = std::ranges::find(session().run().steering, office_->last_steering_id, &SteeringEntry::id);
+  const bool show_receipt = !office_->last_steering_id.empty() && last != session().run().steering.end();
+  const std::string& workspace_error = office_->workspace_error.empty() ? session().workspace_error() : office_->workspace_error;
+  const bool show_note = !office_->attachment_note.empty() && now_ms_ < office_->attachment_note_until_ms;
+  const bool note_status = show_note && office_->submit_error.empty() && office_->attachment_error.empty() &&
                            workspace_error.empty();
-  const bool receipt_status = show_receipt && submit_error_.empty() && attachment_error_.empty() &&
+  const bool receipt_status = show_receipt && office_->submit_error.empty() && office_->attachment_error.empty() &&
                               workspace_error.empty() && !show_note;
-  const std::string status = !submit_error_.empty() ? submit_error_
-                           : !attachment_error_.empty() ? attachment_error_
+  const std::string status = !office_->submit_error.empty() ? office_->submit_error
+                           : !office_->attachment_error.empty() ? office_->attachment_error
                            : !workspace_error.empty() ? workspace_error
-                           : show_note ? attachment_note_
+                           : show_note ? office_->attachment_note
                            : receipt_status ? std::string(steering_state_text(last->state)) : "";
   const float gap = ImGui::GetStyle().ItemSpacing.y;
   const float control_height = (wrap_controls ? 2 * row + gap : row);
@@ -1249,7 +2259,7 @@ void Panels::prompt_tab() {
                           ? attachment_chips_height(active_attachments, total)
                           : 0;
   if (chips > 0) draft_height -= chips + gap;
-  if (!steering && (!steering_.empty() || !steering_attachments_.items.empty())) {
+  if (!steering && (!office_->steering.empty() || !office_->steering_attachments.items.empty())) {
     draft_height -= ImGui::GetFrameHeightWithSpacing();
   }
   ImGui::PushFont(nullptr, kSmallSize);
@@ -1278,7 +2288,7 @@ void Panels::prompt_tab() {
   if (!status.empty()) {
     if (receipt_status) {
       if (cut_button((status + " · View activity###steering_receipt").c_str(), ButtonKind::normal)) {
-        agent_windows_.open_activity(session_.run(), "lead");
+        office_->agent_windows.open_activity(session().run(), "lead");
       }
       ImGui::SetItemTooltip("%s", last->detail.empty() ? last->body.c_str() : last->detail.c_str());
     } else if (note_status) {
@@ -1287,19 +2297,19 @@ void Panels::prompt_tab() {
       wrapped(palette::error, status);
     }
   }
-  if (!steering && (!steering_.empty() || !steering_attachments_.items.empty()) &&
+  if (!steering && (!office_->steering.empty() || !office_->steering_attachments.items.empty()) &&
       ImGui::TreeNode("Unsent steering draft")) {
-    if (!steering_.empty()) wrapped(ivory, steering_);
-    if (!demo_ && !steering_attachments_.items.empty()) {
-      attachment_chips(steering_attachments_, ImGui::GetContentRegionAvail().x, false);
+    if (!office_->steering.empty()) wrapped(ivory, office_->steering);
+    if (!demo_ && !office_->steering_attachments.items.empty()) {
+      attachment_chips(office_->steering_attachments, ImGui::GetContentRegionAvail().x, false);
     }
     if (cut_button("Copy draft", ButtonKind::normal)) {
-      ImGui::SetClipboardText(compose_message(steering_, steering_attachments_).c_str());
+      ImGui::SetClipboardText(compose_message(office_->steering, office_->steering_attachments).c_str());
     }
     ImGui::SameLine();
     if (cut_button("Discard draft", ButtonKind::normal)) {
-      steering_.clear();
-      clear_attachments(steering_attachments_);
+      office_->steering.clear();
+      clear_attachments(office_->steering_attachments);
     }
     ImGui::TreePop();
   }
@@ -1308,7 +2318,7 @@ void Panels::prompt_tab() {
                       ImVec2(px(9), (row - ImGui::GetTextLineHeight()) / 2));
   ImGui::BeginDisabled(workspace_locked);
   if (cut_button(ICON_FA_FOLDER_OPEN "##folder", ButtonKind::normal, {row, row})) {
-    folder_dialog_.open(window_, session_.workspace());
+    open_dialog(DialogKind::folder);
   }
   if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
     ImGui::SetTooltip("%s", demo_ ? "Not available in demo mode"
@@ -1316,35 +2326,39 @@ void Panels::prompt_tab() {
   }
   ImGui::SameLine();
   ImGui::SetNextItemWidth(path_w);
-  std::string locked_workspace = session_.workspace();
-  std::string& workspace_field = workspace_locked ? locked_workspace : workspace_draft_;
-  const bool open_path = ImGui::InputTextWithHint("##workspace", "Workspace folder", &workspace_field,
+  const Workspace& workspace = session().workspace_info();
+  std::string locked_workspace = field_text(workspace);
+  std::string& workspace_field = workspace_locked ? locked_workspace : office_->workspace_draft;
+  const bool open_path = ImGui::InputTextWithHint("##workspace", field_hint(workspace).c_str(), &workspace_field,
                                                  ImGuiInputTextFlags_EnterReturnsTrue);
   const bool path_active = ImGui::IsItemActive() || ImGui::IsItemDeactivated();
-  if (ImGui::IsItemEdited()) workspace_error_.clear();
-  ImGui::SetItemTooltip("%s", workspace_field.empty() ? "The folder the agents work in" : workspace_field.c_str());
+  if (ImGui::IsItemEdited()) office_->workspace_error.clear();
+  const std::string field_tip = !workspace.file.empty() || workspace.folders.size() > 1 ? folder_lines(workspace.folders)
+                                : workspace_field.empty() ? "The folder the agents work in" : workspace_field;
+  ImGui::SetItemTooltip("%s", field_tip.c_str());
   ImGui::SameLine();
   if (cut_button("Open", ButtonKind::normal, {open_w, row}) || open_path) {
-    request_workspace(workspace_draft_);
+    // Nothing typed over the hint of an untitled workspace: it stays open.
+    if (!office_->workspace_draft.empty() || !workspace.untitled) open_workspace(office_->workspace_draft);
   }
   ImGui::EndDisabled();
   if (!wrap_controls) ImGui::SameLine();
 
-  const Config& config = session_.config();
-  const std::string lead = steering && !session_.run().agents.empty()
-                              ? session_.run().agents.front().provider
+  const Config& config = session().config();
+  const std::string lead = steering && !session().run().agents.empty()
+                              ? session().run().agents.front().provider
                               : composer_provider(chat);
   const std::string lead_label = "Lead: " + provider_label(config, lead);
   const ProviderIdentity lead_provider = provider_identity(config, lead);
   ImGui::BeginDisabled(steering || resuming || modal);
   ImGui::SetNextItemWidth(lead_w);
   if (ImGui::BeginCombo("##lead", nullptr)) {
-    for (const ProviderStatus& provider : session_.providers()) {
+    for (const ProviderStatus& provider : session().providers()) {
       ImGui::PushID(provider.id.c_str());
       provider_tag(config, provider.id);
       if (ImGui::Selectable(provider.label.c_str(), provider.id == lead)) {
-        lead_ = provider.id;
-        submit_error_.clear();
+        office_->lead = provider.id;
+        office_->submit_error.clear();
       }
       if (provider.id == lead) ImGui::SetItemDefaultFocus();
       if (!provider.available) small_text(ivory_shade, provider.reason, true);
@@ -1362,7 +2376,7 @@ void Panels::prompt_tab() {
   }
   ImGui::EndDisabled();
 
-  const bool can_send = !stopping_ && !modal && !pending_workspace_ && !folder_dialog_.active() &&
+  const bool can_send = !office_->stopping && !modal && !command_modal_active() &&
                         (steering ? draft_sendable(draft, active_attachments) : view.can_send);
   const bool prompt_focus = ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows);
   const bool shortcut = can_send && prompt_focus && !path_active && !ImGui::GetIO().WantTextInput &&
@@ -1396,7 +2410,7 @@ void Panels::prompt_tab() {
     ImGui::SameLine();
     stop_button(modal, stop_w, row);
   }
-  if (can_send && !stopping_ && (pressed || (prompt_focus && (enter || shortcut)))) {
+  if (can_send && !office_->stopping && (pressed || (prompt_focus && (enter || shortcut)))) {
     submit(steering);
   } else if (can_send && fresh) {
     submit(false, true);
@@ -1409,16 +2423,19 @@ void Panels::prompt_tab() {
 // --- Tasks -------------------------------------------------------------------------
 
 void Panels::tasks_panel() {
-  if (!begin_panel("Tasks")) {
-    ImGui::End();
-    return;
+  if (begin_panel("Tasks")) {
+    const OfficeIds ids(office_->slot);
+    tasks();
   }
-  const RunState& run = session_.run();
-  const Config& config = session_.config();
+  ImGui::End();
+}
+
+void Panels::tasks() {
+  const RunState& run = session().run();
+  const Config& config = session().config();
   if (run.agents.empty()) {
     section("NO RUN YET");
     wrapped(ivory_shade, "Write a prompt below. The lead splits it into tasks, and each task gets a desk.");
-    ImGui::End();
     return;
   }
 
@@ -1449,19 +2466,24 @@ void Panels::tasks_panel() {
     const ImVec2 at = ImGui::GetCursorScreenPos();
     const float width = ImGui::GetContentRegionAvail().x;
     const float line = ImGui::GetTextLineHeight(), small = std::round(px(kSmallSize) * 1.35f);
-    std::string needs;
-    if (i > 0 && i - 1 < run.plan.tasks.size()) {
-      for (const std::string& id : run.plan.tasks[i - 1].depends_on) {
+    std::string needs, scope;
+    const auto task = std::ranges::find(run.plan.tasks, agent.id, &PlanTask::id);
+    if (task != run.plan.tasks.end()) {
+      if (!run.folders.empty()) {
+        for (const auto& path : task->paths) scope += (scope.empty() ? "" : ", ") + path;
+      }
+      for (const std::string& id : task->depends_on) {
         needs += (needs.empty() ? "After " : ", ") + agent_name(id);
       }
     }
-    const float height = px(7) + line + small + (needs.empty() ? 0 : small) + px(7);
+    const float height = px(7) + line + small + (needs.empty() ? 0 : small) +
+                         (scope.empty() ? 0 : small) + px(7);
 
-    const bool is_selected = agent.id == selected_;
+    const bool is_selected = agent.id == office_->selected;
     if (ImGui::InvisibleButton("row", {width, height}, ImGuiButtonFlags_EnableNav)) {
-      selected_ = is_selected ? "" : agent.id;
+      office_->selected = is_selected ? "" : agent.id;
       if (!is_selected) {
-        focus_reports_ = true;
+        office_->focus_reports = true;
         ImGui::SetWindowFocus("Agent");
       }
     }
@@ -1483,6 +2505,7 @@ void Panels::tasks_panel() {
     const std::string status = waits ? "Waiting for you" : title_case(to_string(agent.status));
     list->AddText({x, y}, packed(waits ? gold : status_colour(agent.status), dim ? 0.7f : 1), status.c_str());
     std::string tooltip = first_line(agent.activity);
+    if (!scope.empty()) tooltip += (tooltip.empty() ? "" : "\n") + scope;
     if (!agent.provider.empty()) {
       const ProviderIdentity provider = provider_identity(config, agent.provider);
       const float right = at.x + width - px(10);
@@ -1497,6 +2520,10 @@ void Panels::tasks_panel() {
       if (!tooltip.empty()) tooltip += "\n";
       tooltip += provider.accessible_name;
     }
+    if (!scope.empty()) {
+      y += small;
+      list->AddText({x, y}, packed(ivory_shade), fit_path(scope, room).c_str());
+    }
     if (!needs.empty()) {
       y += small;
       list->AddText({x, y}, packed(ivory_shade, 0.65f), fit_text(needs, room).c_str());
@@ -1505,21 +2532,36 @@ void Panels::tasks_panel() {
     if (!tooltip.empty()) ImGui::SetItemTooltip("%s", tooltip.c_str());
     ImGui::PopID();
   }
-  ImGui::End();
 }
 
 // --- Providers ---------------------------------------------------------------------
 
 void Panels::providers_panel() {
-  if (!begin_panel("Providers")) {
-    ImGui::End();
-    return;
+  if (begin_panel("Providers")) {
+    const OfficeIds ids(office_->slot);
+    providers();
   }
-  if (cut_button(ICON_FA_ROTATE "  Refresh", ButtonKind::normal)) session_.refresh_providers();
-  const RunState& run = session_.run();
-  const Config& config = session_.config();
-  const auto& accounts = session_.account_telemetry();
-  for (const ProviderStatus& provider : session_.providers()) {
+  ImGui::End();
+}
+
+void Panels::providers() {
+  const auto& refresh = session().provider_refresh();
+  ImGui::BeginDisabled(refresh.running);
+  const bool clicked = cut_button(ICON_FA_ROTATE "  Refresh", ButtonKind::normal);
+  ImGui::EndDisabled();
+  if (ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip | ImGuiHoveredFlags_AllowWhenDisabled))
+    ImGui::SetTooltip("%s", "Looks for the programs and keys again and reads the usage. "
+                           "Claude reports its usage only while it works.");
+  if (clicked) session().refresh_providers();
+  const auto status = refresh_text(refresh, session().config(), local_time(refresh.finished_ms, "%H:%M:%S"));
+  if (!status.empty()) {
+    if (ImGui::GetContentRegionAvail().x > ImGui::GetItemRectSize().x + px(100)) ImGui::SameLine();
+    small_text(ivory_shade, status, true);
+  }
+  const RunState& run = session().run();
+  const Config& config = session().config();
+  const auto& accounts = session().account_telemetry();
+  for (const ProviderStatus& provider : session().providers()) {
     ImGui::PushID(provider.id.c_str());
     provider_tag(config, provider.id);
     ImGui::PushFont(fonts().strong, 0);
@@ -1543,15 +2585,77 @@ void Panels::providers_panel() {
     ImGui::Dummy({0, px(3)});
     ImGui::PopID();
   }
-  if (session_.providers().empty()) wrapped(ivory_shade, "No providers are set up.");
+  if (session().providers().empty()) wrapped(ivory_shade, "No providers are set up.");
+}
+
+void Panels::scores_panel() {
+  const auto* providers = ImGui::FindWindowByName("Providers");
+  if (providers && providers->DockId)
+    ImGui::SetNextWindowDockID(providers->DockId, ImGuiCond_FirstUseEver);
+  if (begin_panel("Scores", ImGuiWindowFlags_NoFocusOnAppearing)) {
+    const auto& config = session().config();
+    const auto& scores = session().scores();
+    if (scores.rounds.empty()) {
+      small_text(ivory_shade, "No points yet. A provider gets one for each implementation task it "
+                              "finishes and that passes its review.", true);
+    } else if (ImGui::BeginTable("score_rows", 4, ImGuiTableFlags_SizingFixedFit)) {
+      ImGui::TableSetupColumn("Rank");
+      ImGui::TableSetupColumn("Provider", ImGuiTableColumnFlags_WidthStretch);
+      ImGui::TableSetupColumn("Points");
+      ImGui::TableSetupColumn("Last round");
+      for (const auto& row : score_rows(scores, config)) {
+        ImGui::TableNextColumn();
+        small_text(ivory_shade, std::to_string(row.rank));
+        ImGui::TableNextColumn();
+        provider_tag(config, row.provider);
+        small_text(ivory, provider_label(config, row.provider), true);
+        ImGui::TableNextColumn();
+        small_text(ivory, std::to_string(row.points));
+        ImGui::TableNextColumn();
+        small_text(ivory_shade, row.last_round ? "+" + std::to_string(row.last_round) : "-");
+        ImGui::SetItemTooltip("Last round");
+      }
+      ImGui::EndTable();
+    }
+    small_text(gold_light, "Next lead: " + provider_label(config, session().next_lead()), true);
+
+    bool winner_leads = config.winner_leads;
+    ImGui::BeginDisabled(demo_);
+    const bool changed = ImGui::Checkbox("Winner leads next", &winner_leads);
+    ImGui::EndDisabled();
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip | ImGuiHoveredFlags_AllowWhenDisabled))
+      ImGui::SetTooltip("%s", "On: the provider with the most points leads the next new chat. "
+                             "DeepSeek never does. Off: the lead chosen in Settings leads.");
+    if (changed) {
+      auto updated = config;
+      updated.winner_leads = winner_leads;
+      session().save_config(std::move(updated), score_settings_error_);
+    }
+    if (!score_settings_error_.empty()) small_text(palette::error, score_settings_error_, true);
+    if (!session().scores_error().empty()) small_text(palette::error, session().scores_error(), true);
+  }
+  const auto* scores_window = ImGui::GetCurrentWindow();
   ImGui::End();
+
+  // Docking selects a newly inserted tab even with NoFocusOnAppearing.
+  if (show_providers_first_ && providers) {
+    auto* node = providers->DockNode;
+    if (!providers->DockId) show_providers_first_ = false;
+    else if (node && node == scores_window->DockNode && node->TabBar &&
+             ImGui::TabBarFindTabByID(node->TabBar, scores_window->TabId)) {
+      node->TabBar->SelectedTabId = providers->TabId;
+      node->TabBar->NextSelectedTabId = 0;
+      show_providers_first_ = false;
+    }
+  }
 }
 
 // --- Agent -------------------------------------------------------------------------
 
 void Panels::agent_panel() {
   if (begin_panel("Agent")) {
-    const AgentState* const agent = selected_.empty() ? nullptr : session_.run().agent(selected_);
+    const OfficeIds ids(office_->slot);
+    const AgentState* const agent = office_->selected.empty() ? nullptr : session().run().agent(office_->selected);
     if (agent) {
       agent_details(*agent);
     } else {
@@ -1562,7 +2666,7 @@ void Panels::agent_panel() {
 }
 
 void Panels::overview() {
-  const RunState& run = session_.run();
+  const RunState& run = session().run();
   if (run.agents.empty()) {
     section("OVERVIEW");
     wrapped(ivory_shade,
@@ -1570,9 +2674,9 @@ void Panels::overview() {
             "agent does.");
     return;
   }
-  if (!session_.earlier_runs().empty()) {
+  if (!session().earlier_runs().empty()) {
     section("EARLIER IN THIS CHAT");
-    for (const auto& earlier : session_.earlier_runs()) earlier_run(*earlier);
+    for (const auto& earlier : session().earlier_runs()) earlier_run(*earlier);
   }
   section("SUMMARY");
   if (!run.summary.empty()) {
@@ -1585,10 +2689,15 @@ void Panels::overview() {
   if (!run.prompt.empty()) {
     section("PROMPT");
     wrapped(ivory_shade, run.prompt);
-    if (!run.workspace.empty()) small_text(ivory_shade, ICON_FA_FOLDER_OPEN "  " + run.workspace, true);
+    for (const WorkspaceFolder& folder : run.folders) {
+      small_text(ivory_shade, ICON_FA_FOLDER_OPEN "  " + folder.name + "  " + folder.path, true);
+    }
+    if (run.folders.empty() && !run.workspace.empty()) {
+      small_text(ivory_shade, ICON_FA_FOLDER_OPEN "  " + run.workspace, true);
+    }
   }
   if (!run.steering.empty() && cut_button("Steering activity", ButtonKind::normal)) {
-    agent_windows_.open_activity(run, "lead");
+    office_->agent_windows.open_activity(run, "lead");
   }
   if (!run.notices.empty()) {
     section("NOTICES");
@@ -1648,7 +2757,7 @@ void Panels::message_row(const MessageState& state) {
   const ImVec2 at = ImGui::GetCursorScreenPos();
   ImGui::Indent(px(12));
   small_text(ink(tint), title_case(to_string(message.kind)));
-  right_text(ivory_shade, time_text(state.sent_ms - session_.run().started_ms));
+  right_text(ivory_shade, time_text(state.sent_ms - session().run().started_ms));
   small_text(ivory_shade, agent_name(message.from) + "  " ICON_FA_ARROW_RIGHT "  " + agent_name(message.to),
              true);
   draw_markdown("body", message.body);
@@ -1663,8 +2772,8 @@ void Panels::message_row(const MessageState& state) {
 }
 
 void Panels::agent_details(const AgentState& agent) {
-  const RunState& run = session_.run();
-  const Config& config = session_.config();
+  const RunState& run = session().run();
+  const Config& config = session().config();
   const bool back = cut_button(ICON_FA_ARROW_LEFT "##back", ButtonKind::normal, {px(32), px(28)});
   ImGui::SetItemTooltip("Back to the overview");
   ImGui::SameLine();
@@ -1733,25 +2842,25 @@ void Panels::agent_details(const AgentState& agent) {
       transcript(agent);
       ImGui::EndTabItem();
     }
-    const bool show_reports = std::exchange(focus_reports_, false);
+    const bool show_reports = std::exchange(office_->focus_reports, false);
     if (ImGui::BeginTabItem("Reports", nullptr, show_reports ? ImGuiTabItemFlags_SetSelected : 0)) {
       reports(agent);
       ImGui::EndTabItem();
     }
     end_tabs();
   }
-  if (back) selected_.clear();
+  if (back) office_->selected.clear();
 }
 
 void Panels::reports(const AgentState& agent) {
-  const std::int64_t started = session_.run().started_ms;
-  const bool other_agent = report_run_ms_ != started || report_agent_ != agent.id;
-  if (other_agent || report_version_ >= agent.reports.size() || report_version_ + 1 == report_count_) {
-    report_version_ = agent.reports.empty() ? 0 : agent.reports.size() - 1;
+  const std::int64_t started = session().run().started_ms;
+  const bool other_agent = office_->report_run_ms != started || office_->report_agent != agent.id;
+  if (other_agent || office_->report_version >= agent.reports.size() || office_->report_version + 1 == office_->report_count) {
+    office_->report_version = agent.reports.empty() ? 0 : agent.reports.size() - 1;
   }
-  report_run_ms_ = started;
-  report_agent_ = agent.id;
-  report_count_ = agent.reports.size();
+  office_->report_run_ms = started;
+  office_->report_agent = agent.id;
+  office_->report_count = agent.reports.size();
   if (agent.reports.empty()) {
     wrapped(ivory_shade, "Report unavailable");
     return;
@@ -1759,22 +2868,22 @@ void Panels::reports(const AgentState& agent) {
   const auto label = [&](std::size_t index) {
     const AgentReport& version = agent.reports[index];
     return "Version " + std::to_string(index + 1) + " · " +
-           provider_label(session_.config(), version.provider);
+           provider_label(session().config(), version.provider);
   };
   ImGui::SetNextItemWidth(-1);
-  if (ImGui::BeginCombo("##report_version", label(report_version_).c_str())) {
+  if (ImGui::BeginCombo("##report_version", label(office_->report_version).c_str())) {
     for (std::size_t i = agent.reports.size(); i-- > 0;) {
-      provider_tag(session_.config(), agent.reports[i].provider);
-      if (ImGui::Selectable(label(i).c_str(), i == report_version_)) report_version_ = i;
-      if (i == report_version_) ImGui::SetItemDefaultFocus();
+      provider_tag(session().config(), agent.reports[i].provider);
+      if (ImGui::Selectable(label(i).c_str(), i == office_->report_version)) office_->report_version = i;
+      if (i == office_->report_version) ImGui::SetItemDefaultFocus();
     }
     ImGui::EndCombo();
   }
-  const Report& report = agent.reports[report_version_].report;
-  const std::string source = agent.id + "/" + std::to_string(started) + "/" + std::to_string(report_version_);
+  const Report& report = agent.reports[office_->report_version].report;
+  const std::string source = agent.id + "/" + std::to_string(started) + "/" + std::to_string(office_->report_version);
   ImGui::PushID(source.c_str());
   if (ImGui::BeginChild("report", {0, 0})) {
-    draw_report(session_.run(), report);
+    draw_report(session().run(), report);
   }
   ImGui::EndChild();
   ImGui::PopID();
@@ -1782,48 +2891,48 @@ void Panels::reports(const AgentState& agent) {
 
 void Panels::transcript(const AgentState& agent) {
   ImGui::BeginChild("transcript", {0, 0});
-  const RunState& run = session_.run();
+  const RunState& run = session().run();
   const std::string shown = run.id + "/" + std::to_string(run.started_ms) + "/" + agent.id;
-  const bool other_agent = shown_agent_ != shown;
+  const bool other_agent = office_->shown_agent != shown;
   if (other_agent) {
-    shown_agent_ = shown;
-    clicked_.clear();
-    follow_ = true;
+    office_->shown_agent = shown;
+    office_->clicked.clear();
+    office_->follow = true;
   } else {
     // At the end it follows; scrolling up by any means leaves the end.
-    follow_ = ImGui::GetScrollY() >= ImGui::GetScrollMaxY() - 1;
+    office_->follow = ImGui::GetScrollY() >= ImGui::GetScrollMaxY() - 1;
   }
   if (agent.transcript.empty()) {
     wrapped(ivory_shade, agent.status == TaskStatus::pending ? "Waiting for its turn." : "Nothing yet.");
   }
   ImGui::PushID(shown.c_str());
-  heights_.begin(follow_);
+  office_->heights.begin(office_->follow);
   for (std::size_t i = 0; i < agent.transcript.size(); ++i) {
     const TranscriptEntry& item = agent.transcript[i];
-    const bool clicked = std::ranges::find(clicked_, i) != clicked_.end();
+    const bool clicked = std::ranges::find(office_->clicked, i) != office_->clicked.end();
     const std::uint64_t signature = row_signature(
         {shown}, {i, item.text.size(), item.detail.size(), item.finished, item.error, clicked});
-    if (heights_.skip(signature, item.finished)) continue;
+    if (office_->heights.skip(signature, item.finished)) continue;
     ImGui::PushID(static_cast<int>(i));
     entry(agent, item, i);
     ImGui::PopID();
-    heights_.done();
+    office_->heights.done();
   }
-  heights_.end(agent.transcript.size());
+  office_->heights.end(agent.transcript.size());
   ImGui::PopID();
-  if (follow_) ImGui::SetScrollHereY(1);
+  if (office_->follow) ImGui::SetScrollHereY(1);
   ImGui::EndChild();
 }
 
 void Panels::entry(const AgentState& agent, const TranscriptEntry& item, std::size_t index) {
   std::uint32_t tint = ivory_shade;
   std::string head, body = item.text;
-  const SteeringEntry* steer = steering_for_entry(session_.run(), agent.id, item);
+  const SteeringEntry* steer = steering_for_entry(session().run(), agent.id, item);
   if (item.kind == EntryKind::message_in || item.kind == EntryKind::message_out) {
     const bool out = item.kind == EntryKind::message_out;
     head = out ? "Message sent" : "Message received";
     tint = cyan;
-    for (const MessageState& state : session_.run().messages) {
+    for (const MessageState& state : session().run().messages) {
       if (state.message.id != item.ref) continue;
       tint = message_colour(state.message.kind);
       head = title_case(to_string(state.message.kind)) + (out ? " to " : " from ") +
@@ -1848,7 +2957,7 @@ void Panels::entry(const AgentState& agent, const TranscriptEntry& item, std::si
   const bool written = !steer && (item.kind == EntryKind::text || item.kind == EntryKind::message_in ||
                                   item.kind == EntryKind::message_out);
   const ImVec2 at = ImGui::GetCursorScreenPos();
-  const std::string time = time_text(item.time_ms - session_.run().started_ms);
+  const std::string time = time_text(item.time_ms - session().run().started_ms);
   ImGui::BeginGroup();
   ImGui::Indent(px(12));
   if (item.kind == EntryKind::tool) {
@@ -1865,17 +2974,17 @@ void Panels::entry(const AgentState& agent, const TranscriptEntry& item, std::si
       if (ImGui::IsItemHovered()) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
       ImGui::SetItemTooltip("%s\nClick to show or hide the result", item.text.c_str());
       if (ImGui::IsItemClicked()) {
-        const auto old = std::find(clicked_.begin(), clicked_.end(), index);
-        if (old == clicked_.end()) {
-          clicked_.push_back(index);
+        const auto old = std::find(office_->clicked.begin(), office_->clicked.end(), index);
+        if (old == office_->clicked.end()) {
+          office_->clicked.push_back(index);
         } else {
-          clicked_.erase(old);
+          office_->clicked.erase(old);
         }
       }
     }
     right_text(ivory_shade, time);
     // A failed tool shows its result from the start, the others after a click.
-    const bool clicked = std::find(clicked_.begin(), clicked_.end(), index) != clicked_.end();
+    const bool clicked = std::find(office_->clicked.begin(), office_->clicked.end(), index) != office_->clicked.end();
     if (!item.detail.empty() && clicked != item.error) draw_code("result", item.detail, {}, px(240));
   } else {
     if (!head.empty()) {
@@ -1910,17 +3019,75 @@ void Panels::entry(const AgentState& agent, const TranscriptEntry& item, std::si
 // --- Settings ----------------------------------------------------------------------
 
 void Panels::settings_panel() {
-  if (!begin_panel("Settings")) {
-    ImGui::End();
-    return;
+  if (begin_panel("Settings")) {
+    const OfficeIds ids(office_->slot);
+    settings();
   }
+  ImGui::End();
+}
+
+// One draft for all offices, because the settings are the same in all of them.
+std::optional<ThemeId> Panels::take_theme_request() {
+  return std::exchange(theme_request_, std::nullopt);
+}
+
+void Panels::settings() {
   if (!draft_loaded_) {
-    draft_ = session_.config();
+    draft_ = session().config();
     draft_loaded_ = true;
   }
   const float footer = px(34) + ImGui::GetTextLineHeightWithSpacing() * 1.3f;
   ImGui::BeginChild("fields", {0, ImGui::GetContentRegionAvail().y - footer});
-  if (!session_.config_error().empty()) wrapped(palette::error, session_.config_error());
+  if (!session().config_error().empty()) wrapped(palette::error, session().config_error());
+
+  section("THEME");
+  const float available = ImGui::GetContentRegionAvail().x;
+  const bool horizontal = available >= px(330);
+  const float width = horizontal ? (available - 2 * ImGui::GetStyle().ItemSpacing.x) / 3 : available;
+  const float height = ImGui::GetFrameHeight() + px(14);
+  for (const ThemeId id : kThemes) {
+    if (horizontal && id != kThemes.front()) ImGui::SameLine();
+    const bool current = active_theme() == id;
+    const auto name = theme_name(id);
+    const bool chosen = ImGui::InvisibleButton(name.data(), {std::max(1.0f, width), height},
+                                               ImGuiButtonFlags_EnableNav);
+    const ImVec2 min = ImGui::GetItemRectMin(), max = ImGui::GetItemRectMax();
+    ImDrawList* const list = ImGui::GetWindowDrawList();
+    const bool focused = ImGui::IsItemFocused() && ImGui::GetIO().NavVisible;
+    draw_cut_rect(list, min, max, px(7), packed(ImGui::IsItemHovered() ? chrome::hover : navy),
+                  packed(current || focused ? cyan : gold_deep), focused ? 2.0f : 1.0f);
+    list->PushClipRect(min, max, true);
+    list->AddText({min.x + px(10), min.y + px(4)}, packed(ivory), name.data(), name.data() + name.size());
+    if (current) {
+      const ImVec2 end{max.x - px(9), min.y + px(8)};
+      const ImVec2 elbow{end.x - px(5), end.y + px(6)};
+      list->AddLine({elbow.x - px(3), elbow.y - px(3)}, elbow, packed(cyan), px(1.5f));
+      list->AddLine(elbow, end, packed(cyan), px(1.5f));
+    }
+    const Palette& ink = palette_of(id);
+    float swatch = min.x + px(10);
+    for (const auto rgb : {ink.obsidian, ink.gold, ink.cyan, ink.ivory}) {
+      const ImVec2 a{swatch, max.y - px(14)}, b{swatch + px(12), max.y - px(6)};
+      list->AddRectFilled(a, b, packed(rgb));
+      list->AddRect(a, b, packed(ivory_shade, 0.4f));
+      swatch += px(16);
+    }
+    list->PopClipRect();
+
+    if (chosen) {
+      theme_request_ = id;
+      draft_.theme = theme_key(id);
+      theme_error_.clear();
+      if (!demo_) {
+        Config config = session().config();
+        config.theme = draft_.theme;
+        if (!session().save_config(config, theme_error_)) {
+          theme_error_ = "Theme not saved: " + theme_error_;
+        }
+      }
+    }
+  }
+  if (!theme_error_.empty()) wrapped(palette::error, theme_error_);
 
   section("LEAD");
   const ProviderIdentity lead_provider = provider_identity(draft_, draft_.lead);
@@ -1939,6 +3106,10 @@ void Panels::settings_panel() {
     ImGui::SetItemTooltip("%s", lead_provider.accessible_name.c_str());
   }
 
+  if (session().config().winner_leads && !session().scores().rounds.empty())
+    small_text(ivory_shade, provider_label(session().config(), session().next_lead()) +
+                            " leads new chats because of the scores. Turn off Winner leads next to use this choice.",
+               true);
   section("SHELL ACCESS");
   ImGui::Checkbox("Allow commands", &draft_.allow_shell);
   small_text(draft_.allow_shell ? gold_light : ivory_shade,
@@ -1966,9 +3137,11 @@ void Panels::settings_panel() {
 
   section("WINDOW");
   if (cut_button("Reset panel layout", ButtonKind::normal)) reset_layout_ = true;
+  const std::string version = app_version();
+  small_text(ivory_shade, version == "0.0.0" ? "Development build" : "Version " + version);
   ImGui::EndChild();
 
-  const bool changed = !same_settings(draft_, session_.config());
+  const bool changed = !same_settings(draft_, session().config());
   if (!settings_error_.empty()) {
     small_text(palette::error, settings_error_, true);
   } else if (changed) {
@@ -1979,13 +3152,15 @@ void Panels::settings_panel() {
   ImGui::BeginDisabled(!changed);
   if (cut_button("Save", ButtonKind::main, {px(110), px(32)})) {
     // Session keeps the workspace itself, perhaps since the draft was made.
-    draft_.last_workspace = session_.config().last_workspace;
+    draft_.last_workspace = session().config().last_workspace;
+    draft_.theme = session().config().theme;
+    draft_.winner_leads = session().config().winner_leads;
     settings_error_.clear();
-    if (session_.save_config(draft_, settings_error_)) {
+    if (session().save_config(draft_, settings_error_)) {
       settings_error_.clear();
       settings_note_ = "Saved. Changes apply from the next run.";
       draft_loaded_ = false;
-      submit_error_.clear();
+      office_->submit_error.clear();
     }
   }
   ImGui::SameLine();
@@ -1994,7 +3169,6 @@ void Panels::settings_panel() {
     settings_error_.clear();
   }
   ImGui::EndDisabled();
-  ImGui::End();
 }
 
 void Panels::provider_settings(ProviderConfig& provider, std::size_t index) {
@@ -2003,7 +3177,7 @@ void Panels::provider_settings(ProviderConfig& provider, std::size_t index) {
   const bool open = ImGui::TreeNodeEx("provider", ImGuiTreeNodeFlags_None, "%s",
                                       provider.label.empty() ? provider.id.c_str() : provider.label.c_str());
   const ProviderStatus* status = nullptr;
-  for (const ProviderStatus& known : session_.providers()) {
+  for (const ProviderStatus& known : session().providers()) {
     if (known.id == provider.id) status = &known;
   }
   if (status && status->available) right_text(success, "Ready");
@@ -2057,116 +3231,150 @@ void Panels::provider_settings(ProviderConfig& provider, std::size_t index) {
 // --- History -----------------------------------------------------------------------
 
 void Panels::history_panel() {
-  if (!begin_panel("History")) {
-    ImGui::End();
-    return;
+  if (begin_panel("History")) {
+    const OfficeIds ids(office_->slot);
+    history();
   }
-  if (ImGui::IsWindowAppearing()) history_loaded_ = false;
-  if (!history_loaded_) {
-    history_ = session_.history();
-    history_loaded_ = true;
+  ImGui::End();
+}
+
+void Panels::history() {
+  if (ImGui::IsWindowAppearing()) office_->history_loaded = false;
+  if (!office_->history_loaded) {
+    office_->history = session().history();
+    office_->history_owners.clear();
+    // Map every run id shown by another open office to that office, then walk saved parent chains
+    // up to the 50-run chat depth so branched chats with shared ancestors find an open owner.
+    std::unordered_map<std::string, int> open_run_owner;
+    for (const auto& other : offices_) {
+      if (other.get() == office_) continue;
+      const Session& s = *other->session;
+      if (!s.run().id.empty()) open_run_owner.emplace(s.run().id, other->id);
+      for (const auto& earlier : s.earlier_runs()) {
+        if (!earlier->id.empty()) open_run_owner.emplace(earlier->id, other->id);
+      }
+    }
+    const std::filesystem::path runs_folder =
+        demo_ ? std::filesystem::path{} : data_dir(options_.host) / "runs";
+    std::unordered_map<std::string, std::string> parent_cache;
+    const auto parent_of = [&](const std::string& id) -> const std::string& {
+      const auto [it, inserted] = parent_cache.emplace(id, std::string{});
+      if (inserted && !runs_folder.empty()) it->second = read_run_parent(runs_folder, id);
+      return it->second;
+    };
+    for (const RunInfo& run : office_->history) {
+      if (!run.open_elsewhere) continue;
+      std::string cur = run.id;
+      std::set<std::string> visited;
+      for (int depth = 0; depth < 50 && !cur.empty() && visited.insert(cur).second; ++depth) {
+        if (const auto found = open_run_owner.find(cur); found != open_run_owner.end()) {
+          office_->history_owners[run.id] = found->second;
+          break;
+        }
+        cur = parent_of(cur);
+      }
+    }
+    office_->history_loaded = true;
   }
-  const bool busy = session_.busy();
+  const bool busy = session().busy();
   ImGui::BeginDisabled(busy);
   if (cut_button(ICON_FA_PLUS "  New chat", ButtonKind::normal)) start_new_chat();
   ImGui::EndDisabled();
-  if (!history_error_.empty()) wrapped(palette::error, history_error_);
-  if (history_.empty()) {
+  if (!office_->history_error.empty()) wrapped(palette::error, office_->history_error);
+  if (office_->history.empty()) {
     section("NO SAVED CHATS");
     wrapped(ivory_shade, "Chats are kept here. Open one to see it and to go on with it.");
   } else if (busy) {
     small_text(ivory_shade, "Chats can be opened when this run has ended.", true);
   }
-  ImGui::BeginDisabled(busy);
-  for (const RunInfo& run : history_) {
-    ImGui::PushID(run.id.c_str());
-    const ImVec2 at = ImGui::GetCursorScreenPos();
-    const float width = ImGui::GetContentRegionAvail().x, line = ImGui::GetTextLineHeight();
-    const float height = line * 2 + px(12);
-    if (ImGui::InvisibleButton("run", {width, height}, ImGuiButtonFlags_EnableNav)) {
-      history_error_.clear();
-      if (session_.open_run(run.id, history_error_)) {
-        history_error_.clear();
-        last_steering_id_.clear();
-        selected_.clear();
-        lead_.clear();
-        submit_error_.clear();
-        focus_prompt_ = true;
-      }
+  // A click can mark the list for reading again, which happens in the next frame.
+  for (const RunInfo& run : office_->history) history_row(run, busy);
+}
+
+void Panels::history_row(const RunInfo& run, bool busy) {
+  // The open office that shows this chat (or an ancestor of it), if any.
+  const Office* owner = nullptr;
+  if (run.open_elsewhere) {
+    if (const auto it = office_->history_owners.find(run.id); it != office_->history_owners.end()) {
+      owner = find_office(it->second);
     }
-    const bool hot = row_is_hot();
-    ImDrawList* const list = ImGui::GetWindowDrawList();
-    draw_cut_rect(list, at, {at.x + width, at.y + height}, px(7), packed(navy, hot ? 0.95f : 0.5f), 0);
-    draw_status(list, {at.x + px(17), at.y + px(6) + line / 2}, px(6.5f), as_task_status(run.status), now_ms_);
-    const float x = at.x + px(33), room = width - px(43);
-    list->AddText({x, at.y + px(5)}, ImGui::GetColorU32(rgba(ivory)), fit_text(run.prompt, room).c_str());
-    ImGui::PushFont(nullptr, kSmallSize);
-    const std::string when = local_time(run.started_ms) + "  " + title_case(history_detail(run, session_.workspace()));
-    list->AddText({x, at.y + px(5) + line}, ImGui::GetColorU32(rgba(ivory_shade)), fit_text(when, room).c_str());
-    ImGui::PopFont();
-    ImGui::SetItemTooltip("%s\n%s", run.prompt.c_str(), run.workspace.c_str());
-    ImGui::PopID();
   }
+  const bool leaving_owner = run.open_elsewhere && !owner;
+  ImGui::BeginDisabled(leaving_owner || (busy && !owner));
+  ImGui::PushID(run.id.c_str());
+  const ImVec2 at = ImGui::GetCursorScreenPos();
+  const float width = ImGui::GetContentRegionAvail().x, line = ImGui::GetTextLineHeight();
+  const float height = line * 2 + px(12);
+  if (ImGui::InvisibleButton("run", {width, height}, ImGuiButtonFlags_EnableNav) && !leaving_owner) {
+    office_->history_error.clear();
+    if (owner) {
+      ask_switch(owner->id, true);
+    } else if (session().open_run(run.id, office_->history_error)) {
+      office_->history_error.clear();
+      office_->last_steering_id.clear();
+      office_->selected.clear();
+      office_->lead.clear();
+      office_->submit_error.clear();
+      office_->focus_prompt = true;
+      read_histories_again();
+    }
+  }
+  const bool hot = row_is_hot();
+  ImDrawList* const list = ImGui::GetWindowDrawList();
+  draw_cut_rect(list, at, {at.x + width, at.y + height}, px(7), packed(navy, hot ? 0.95f : 0.5f), 0);
+  draw_status(list, {at.x + px(17), at.y + px(6) + line / 2}, px(6.5f), as_task_status(run.status), now_ms_);
+  const float x = at.x + px(33), room = width - px(43);
+  list->AddText({x, at.y + px(5)}, ImGui::GetColorU32(rgba(ivory)), fit_text(run.prompt, room).c_str());
+  ImGui::PushFont(nullptr, kSmallSize);
+  std::string when = local_time(run.started_ms) + "  " +
+                     title_case(history_detail(run, session().workspace(), session().workspace_info().folders));
+  const std::string elsewhere = owner ? "open in " + owner->name : kStoppingElsewhere;
+  if (run.open_elsewhere) when = elsewhere + "  " + when;   // in front, as the end may be cut
+  list->AddText({x, at.y + px(5) + line}, ImGui::GetColorU32(rgba(owner ? gold_light : ivory_shade)),
+                fit_text(when, room).c_str());
+  ImGui::PopFont();
+  if (ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip | ImGuiHoveredFlags_AllowWhenDisabled)) {
+    const std::string place = run.folders.empty() ? run.workspace : folder_lines(run.folders);
+    if (owner) {
+      ImGui::SetTooltip("%s\n%s\n%s", run.prompt.c_str(), place.c_str(), elsewhere.c_str());
+    } else if (leaving_owner) {
+      ImGui::SetTooltip("%s\n%s\nStopping; can be opened when finished", run.prompt.c_str(),
+                        place.c_str());
+    } else {
+      ImGui::SetTooltip("%s\n%s", run.prompt.c_str(), place.c_str());
+    }
+  }
+  ImGui::PopID();
   ImGui::EndDisabled();
-  ImGui::End();
 }
 
 // --- Closing -----------------------------------------------------------------------
 
-void Panels::close_question() {
-  const char* const title = "Stop the run?";
-  if (!closing_ || pending_workspace_ || exit_confirmed_) return;
-  if (!session_.busy() && !ImGui::IsPopupOpen(title)) {
-    exit_confirmed_ = true;
-    return;
-  }
+namespace {
+
+// A question in the middle of the window. End it with end_question() if it returns true.
+bool begin_question(const char* title) {
   if (!ImGui::IsPopupOpen(title)) ImGui::OpenPopup(title);
   ImGui::SetNextWindowPos(ImGui::GetMainViewport()->GetCenter(), ImGuiCond_Always, {0.5f, 0.5f});
   ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(px(22), px(18)));
-  if (ImGui::BeginPopupModal(title, nullptr,
-                             ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoTitleBar |
-                                 ImGuiWindowFlags_NoSavedSettings)) {
-    ImGui::PushFont(fonts().strong, kTitleSize);
-    ImGui::TextColored(rgba(gold), "%s", title);
-    ImGui::PopFont();
-    ImGui::TextUnformatted("Agents are still working. Closing the window stops them.\n"
-                           "What they have changed so far stays in the workspace.");
-    ImGui::Dummy({0, px(8)});
-    const bool proceed = cut_button("Stop and close", ButtonKind::danger, {px(150), px(34)});
-    ImGui::SameLine();
-    if (ImGui::IsWindowAppearing()) ImGui::SetKeyboardFocusHere();
-    if (cut_button("Keep running", ButtonKind::main, {px(150), px(34)}) ||
-        ImGui::IsKeyPressed(ImGuiKey_Escape, false)) {
-      closing_ = false;
-      ImGui::CloseCurrentPopup();
-    } else if (proceed || !session_.busy()) {
-      exit_confirmed_ = true;
-      ImGui::CloseCurrentPopup();
-    }
-    ImGui::EndPopup();
-  }
+  const bool visible = ImGui::BeginPopupModal(title, nullptr,
+                                              ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoTitleBar |
+                                                  ImGuiWindowFlags_NoSavedSettings);
   ImGui::PopStyleVar();
+  if (!visible) return false;
+  ImGui::PushFont(fonts().strong, kTitleSize);
+  ImGui::TextColored(rgba(gold), "%s", title);
+  ImGui::PopFont();
+  return true;
 }
 
-void Panels::dirty_question() {
-  const bool switching = pending_workspace_.has_value();
-  const bool exiting = exit_confirmed_ && !switching;
-  if (!switching && !exiting) return;
-  if (exiting && !tools_.has_dirty()) {
-    may_close_ = true;
-    return;
-  }
-  constexpr const char* title = "Unsaved files";
-  if (!ImGui::IsPopupOpen(title)) {
-    dirty_error_.clear();
-    ImGui::OpenPopup(title);
-  }
+// Null until a button is pressed.
+std::optional<DirtyChoice> files_popup(const std::string& question, const std::string& problem) {
   ImGui::SetNextWindowPos(ImGui::GetMainViewport()->GetCenter(), ImGuiCond_Appearing, {0.5f, 0.5f});
-  if (!ImGui::BeginPopupModal(title, nullptr, ImGuiWindowFlags_AlwaysAutoResize |
-                                             ImGuiWindowFlags_NoSavedSettings)) return;
-  ImGui::TextUnformatted(switching ? "Save changes before opening another workspace?"
-                                 : "Save changes before closing the Nexus?");
-  if (!dirty_error_.empty()) wrapped(palette::error, dirty_error_);
+  if (!ImGui::BeginPopupModal(kFilesTitle, nullptr, ImGuiWindowFlags_AlwaysAutoResize |
+                                                    ImGuiWindowFlags_NoSavedSettings)) return std::nullopt;
+  ImGui::TextUnformatted(question.c_str());
+  if (!problem.empty()) wrapped(palette::error, problem);
   std::optional<DirtyChoice> choice;
   if (cut_button("Save All", ButtonKind::main)) choice = DirtyChoice::save_all;
   ImGui::SameLine();
@@ -2176,21 +3384,180 @@ void Panels::dirty_question() {
   if (cut_button("Cancel", ButtonKind::normal) || ImGui::IsKeyPressed(ImGuiKey_Escape, false)) {
     choice = DirtyChoice::cancel;
   }
-  if (choice) {
-    dirty_error_.clear();
-    const ToolResult result = tools_.resolve_dirty(*choice, dirty_error_);
-    if (result == ToolResult::ok) {
-      if (switching) commit_workspace(*pending_workspace_);
-      else may_close_ = true;
-    } else if (result == ToolResult::cancelled) {
-      closing_ = exit_confirmed_ = false;
-      workspace_draft_ = session_.workspace();
-    }
-    if (result == ToolResult::ok || result == ToolResult::cancelled) {
-      pending_workspace_.reset();
-      ImGui::CloseCurrentPopup();
-    }
+  ImGui::EndPopup();
+  return choice;
+}
+
+void close_popup(const char* title) {
+  if (ImGui::IsPopupOpen(title)) {
+    ImGui::ClosePopupToLevel(ImGui::GetCurrentContext()->BeginPopupStack.Size, true);
   }
+}
+
+}  // namespace
+
+// Before a change of the workspace that would lose unsaved files.
+void Panels::workspace_question() {
+  if (!office_->pending_change) return;
+  Office::PendingChange& change = *office_->pending_change;
+  if (!ImGui::IsPopupOpen(kFilesTitle)) {
+    dirty_error_.clear();
+    ImGui::OpenPopup(kFilesTitle);
+  }
+  const auto choice = files_popup(change.question, dirty_error_);
+  if (!choice) return;
+  dirty_error_.clear();
+  if (*choice == DirtyChoice::cancel) {
+    closing_.reset();
+    office_->workspace_draft = field_text(office_->workspace);
+  } else {
+    for (const WorkspaceFolder& folder : change.leaving) {
+      if (*choice == DirtyChoice::save_all &&
+          office_->tools->resolve_dirty_in(folder.path, *choice, dirty_error_) != ToolResult::ok) {
+        return;                             // the popup shows the error
+      }
+    }
+    change.discard = *choice == DirtyChoice::discard;
+    if (change.prepared) apply_change(*office_, std::move(change));
+    else write_change(std::move(change));
+  }
+  office_->pending_change.reset();          // also releases the workspace file
+  close_popup(kFilesTitle);
+}
+
+// Before a workspace file opens for the first time: it decides where agents may write.
+void Panels::opening_question() {
+  if (!opening_ || !begin_question(kOpenTitle)) return;
+  const ImVec2 screen = ImGui::GetMainViewport()->WorkSize;
+  const float width = std::min(px(520), screen.x - px(80));
+  ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + width);
+  ImGui::TextUnformatted("Agents can read and change files in these folders:");
+  ImGui::PopTextWrapPos();
+  std::vector<std::string> lines;
+  float height = 0;                         // known at once, so that the popup does not grow
+  for (const WorkspaceFolder& folder : opening_->folders) {
+    lines.push_back(folder.path + (folder.missing ? "  (not found)" : ""));
+    height += ImGui::CalcTextSize(lines.back().c_str(), nullptr, false, width - px(20)).y +
+              ImGui::GetStyle().ItemSpacing.y;
+  }
+  height = std::min(height, std::max(px(60), screen.y - px(240)));
+  if (ImGui::BeginChild("##folders", {width, height})) {
+    ImGui::PushTextWrapPos(width - px(20));   // beside the scroll bar
+    for (std::size_t i = 0; i < lines.size(); ++i) {
+      ImGui::TextColored(rgba(opening_->folders[i].missing ? ivory_shade : ivory), "%s", lines[i].c_str());
+    }
+    ImGui::PopTextWrapPos();
+  }
+  ImGui::EndChild();
+  ImGui::Dummy({0, px(8)});
+  const bool open = cut_button("Open workspace", ButtonKind::normal, {px(150), px(34)});
+  ImGui::SameLine();
+  if (ImGui::IsWindowAppearing()) ImGui::SetKeyboardFocusHere();
+  const bool cancel = cut_button("Cancel", ButtonKind::main, {px(150), px(34)}) ||
+                      ImGui::IsKeyPressed(ImGuiKey_Escape, false);
+  if (open || cancel) ImGui::CloseCurrentPopup();
+  ImGui::EndPopup();
+  if (!open && !cancel) return;
+  const Opening answered = *std::exchange(opening_, std::nullopt);
+  if (cancel) {
+    closing_.reset();
+    office_->workspace_draft = field_text(office_->workspace);
+  } else {
+    check_open(answered.path, answered.new_office, true, answered);
+  }
+}
+
+// One step of closing an office or the window. Nothing is stopped or lost before the last answer.
+void Panels::closing_question() {
+  using Stage = Closing::Stage;
+  if (!closing_ || opening_ || office_->pending_change) return;
+  const bool window = closing_->office == 0;
+  std::vector<Office*> asked = by_slot();
+  if (!window) std::erase_if(asked, [&](const Office* office) { return office->id != closing_->office; });
+
+  if (closing_->stage == Stage::runs) {
+    std::vector<Office*> busy = asked;
+    std::erase_if(busy, [](const Office* office) { return !office->session->busy(); });
+    if (!runs_question(busy)) return;
+    closing_->stage = Stage::files;
+  }
+  if (closing_->stage == Stage::files) {
+    const auto unsaved = std::ranges::find_if(asked, [&](const Office* office) {
+      return office->tools->has_dirty() && !closing_->discarded.contains(office->id);
+    });
+    if (unsaved != asked.end()) {
+      if (*unsaved == office_) files_question(**unsaved);
+      else switch_ = Switch{(*unsaved)->id, false, true};
+      return;
+    }
+    if (!window) {
+      closing_->stage = Stage::done;        // start_closing() ends it, before the next windows
+      return;
+    }
+    for (const auto& office : offices_) {
+      office->session->cancel();
+      office->stopping = true;
+    }
+    closing_->stage = Stage::stopping;
+  }
+  if (closing_->stage == Stage::stopping) {
+    if (working()) stopping_popup();
+    else may_close_ = true;
+  }
+}
+
+bool Panels::runs_question(const std::vector<Office*>& busy) {
+  if (busy.empty()) {
+    close_popup(kStopTitle);                // the runs have ended while it was open
+    return true;
+  }
+  std::string text;
+  if (closing_->office != 0) {
+    text = "Agents are still working in " + busy.front()->name + ". Closing this office stops them.";
+  } else if (!several()) {
+    text = "Agents are still working. Closing the window stops them.";
+  } else {
+    for (const Office* const office : busy) text += (text.empty() ? "" : ", ") + office->name;
+    text = "Agents are still working in: " + text + ". Closing the window stops them.";
+  }
+  if (!begin_question(kStopTitle)) return false;
+  ImGui::TextUnformatted((text + "\nWhat they have changed so far stays in the workspace.").c_str());
+  ImGui::Dummy({0, px(8)});
+  const bool proceed = cut_button("Stop and close", ButtonKind::danger, {px(150), px(34)});
+  ImGui::SameLine();
+  if (ImGui::IsWindowAppearing()) ImGui::SetKeyboardFocusHere();
+  const bool keep = cut_button("Keep running", ButtonKind::main, {px(150), px(34)}) ||
+                    ImGui::IsKeyPressed(ImGuiKey_Escape, false);
+  if (keep || proceed) ImGui::CloseCurrentPopup();
+  ImGui::EndPopup();
+  if (keep) closing_.reset();
+  return proceed && !keep;
+}
+
+void Panels::files_question(Office& office) {
+  if (!ImGui::IsPopupOpen(kFilesTitle)) {
+    dirty_error_.clear();
+    ImGui::OpenPopup(kFilesTitle);
+  }
+  const auto choice = files_popup(closing_->office != 0 ? "Save changes before closing this office?"
+                                  : several() ? "Save changes in " + office.name + " before closing the Nexus?"
+                                              : "Save changes before closing the Nexus?",
+                                  dirty_error_);
+  if (!choice) return;
+  dirty_error_.clear();
+  if (*choice == DirtyChoice::cancel) {
+    closing_.reset();
+  } else if (*choice == DirtyChoice::discard) {
+    closing_->discarded.insert(office.id);  // only noted, so that a later Cancel loses nothing
+  } else if (office.tools->resolve_dirty(DirtyChoice::save_all, dirty_error_) != ToolResult::ok) {
+    return;                                 // the popup shows the error
+  }
+  close_popup(kFilesTitle);
+}
+
+void Panels::stopping_popup() {
+  if (!begin_question(kStoppingTitle)) return;
+  ImGui::TextUnformatted("The window closes when they have stopped.");
   ImGui::EndPopup();
 }
 

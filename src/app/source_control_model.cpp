@@ -172,12 +172,40 @@ DiscardPrompt discard_prompt(const FileRow& row, const GitStatus& status) {
           "Discard"};
 }
 
+GitAction create_tag_action(const GitSnapshot& snapshot, std::string name) {
+  GitAction action;
+  action.op = GitOp::create_tag;
+  action.text = std::move(name);
+  action.oid = snapshot.status.oid;
+  return action;
+}
+
+GitAction push_tag_action(const GitTag& tag, std::string remote) {
+  GitAction action;
+  action.op = GitOp::push_tag;
+  action.text = tag.name;
+  action.oid = tag.oid;
+  action.remote = std::move(remote);
+  return action;
+}
+
+DiscardPrompt push_tag_prompt(const GitTag& tag, const std::string& remote) {
+  const auto name = git_display_text(tag.name);
+  return {"Push tag " + name + "?",
+          "This sends " + name + " (commit " + git_display_text(tag.commit.substr(0, 7)) +
+              ") to " + git_display_text(remote) + ". " +
+              (is_version_tag(tag.name)
+                   ? "It can start a release build that publishes files, and a published tag should not be changed."
+                   : "A published tag should not be changed."),
+          "Push tag"};
+}
+
 ActionBlocks action_blocks(const GitSnapshot& snap, bool run_active, std::string_view message) {
   ActionBlocks blocks;
   if (snap.running != 0) {
     for (std::string* text : {&blocks.stage_all, &blocks.unstage_all, &blocks.commit,
                               &blocks.create_branch, &blocks.switch_branch, &blocks.fetch,
-                              &blocks.pull, &blocks.push}) {
+                              &blocks.pull, &blocks.push, &blocks.create_tag, &blocks.push_tag}) {
       *text = kWait;
     }
     return blocks;
@@ -206,7 +234,8 @@ ActionBlocks action_blocks(const GitSnapshot& snap, bool run_active, std::string
   blocks.switch_branch = run_active ? "A run is active." : blocks.create_branch;
 
   const char* const no_remote = "This repository has no remote.";
-  if (snap.remotes.empty()) blocks.fetch = no_remote;
+  if (snap.remotes.empty()) blocks.fetch = blocks.push_tag = no_remote;
+  if (status.oid.empty()) blocks.create_tag = "There is no commit yet.";
 
   std::string no_target;
   if (status.branch.empty()) no_target = "Switch to a branch first.";
@@ -231,7 +260,11 @@ std::optional<EmptyState> empty_state(const GitSnapshot& snap, bool demo) {
       return EmptyState{"Choose a workspace folder", "Pick one in the Command panel.", ""};
     case GitRepoState::unknown: return EmptyState{"Reading the repository...", "", ""};
     case GitRepoState::git_missing:
+#ifdef _WIN32
       return EmptyState{"Git was not found", "Install Git for Windows, then restart The Nexus.", "Try again"};
+#else
+      return EmptyState{"Git was not found", "Install git, then restart The Nexus.", "Try again"};
+#endif
     case GitRepoState::not_repository:
       return EmptyState{"This folder is not a git repository", path_to_utf8(snap.workspace),
                         "Initialize repository"};
@@ -281,6 +314,8 @@ std::string busy_label(const GitAction& action) {
     case GitOp::fetch: return "Fetching...";
     case GitOp::pull: return "Pulling...";
     case GitOp::push: return "Pushing...";
+    case GitOp::create_tag: return "Creating tag...";
+    case GitOp::push_tag: return "Pushing tag...";
   }
   return "";
 }
@@ -294,6 +329,9 @@ std::string done_label(const GitAction& action) {
     case GitOp::fetch: return "Fetched.";
     case GitOp::pull: return "Pulled.";
     case GitOp::push: return "Pushed.";
+    case GitOp::create_tag: return "Created tag " + git_display_text(action.text) + ". It is not pushed yet.";
+    case GitOp::push_tag: return "Pushed tag " + git_display_text(action.text) + " to " +
+                                 git_display_text(action.remote) + ".";
     default: return "";
   }
 }

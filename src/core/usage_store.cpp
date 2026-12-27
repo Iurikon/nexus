@@ -6,13 +6,11 @@
 #include <fstream>
 #include <nlohmann/json.hpp>
 
-#define WIN32_LEAN_AND_MEAN
-#define NOMINMAX
-#include <windows.h>
+#include "platform.h"
+#include "replace_file.h"
 
 namespace nexus {
 namespace {
-namespace fs = std::filesystem;
 using nlohmann::json;
 
 AccountMeter meter_for(const Config& config, std::string_view id) {
@@ -119,19 +117,8 @@ bool save_account_usage(const HostEnv& host, const Config& config,
                                                               json::error_handler_t::replace);
   if (bytes.size() > file_limit) return false;
   const auto folder = data_dir(host);
-  const auto target = folder / "account-usage.json";
-  std::error_code error;
-  fs::create_directories(folder, error);
-  if (error) return false;
-  wchar_t temporary[MAX_PATH];
-  if (!GetTempFileNameW(folder.c_str(), L"nua", 0, temporary)) return false;
-  std::ofstream out(fs::path(temporary), std::ios::binary);
-  out.write(bytes.data(), bytes.size());
-  out.close();
-  if (out && MoveFileExW(temporary, target.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
-    return true;
-  DeleteFileW(temporary);
-  return false;
+  std::string detail;
+  return make_private_folder(folder) && replace_file(folder / "account-usage.json", bytes, detail);
 }
 
 }

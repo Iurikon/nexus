@@ -1,40 +1,84 @@
 #pragma once
 #include <cstdint>
+#include <future>
+#include <memory>
 #include <optional>
 #include <set>
 #include <string>
-#include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include <app/editor_tab.h>
 #include <app/chat_view.h>
 #include <app/floor_view.h>
-#include <app/prompt_notice.h>
-#include <app/row_heights.h>
-#include <app/screenshot_paste.h>
-#include <app/source_control_view.h>
-#include <app/win_shell.h>
-#include <app/windows.h>
-#include <app/workspace_tools.h>
+#include <app/office.h>
+#include <app/retire.h>
 #include <nexus/session.h>
 
 namespace nexus::app {
 
-// Everything round the floor, and the docking that holds it together.
+// Everything round the floor, and the docking that holds it together. It owns the offices, and
+// the panels show the active one.
 class Panels {
  public:
   // window: the native handle, owner of the folder dialog
-  Panels(Session&, FloorView&, void* window, std::string selected, bool demo);
+  Panels(SessionOptions, FloorView&, void* window, std::string selected, bool demo);
+  ~Panels();                                // no child is alive when it returns
+  Panels(const Panels&) = delete;
+  Panels& operator=(const Panels&) = delete;
 
+  void update();                            // once per frame, also while minimized: all sessions
   void draw(std::int64_t now_ms);           // one frame, between NewFrame and Render
   void call_for_attention();                // once per new request, also while minimized
-  void ask_to_close() { closing_ = true; }  // the window's close button
+  void ask_to_close() { close_asked_ = true; }   // the window's close button
   bool may_close() const { return may_close_; }
+  bool working() const;                     // a run is active or still stopping
+  // Screenshots. opened_ms: on the clock of draw(). The active office stays.
+  void open_demo_office(std::int64_t opened_ms);
+  std::optional<ThemeId> take_theme_request();
  private:
   struct PromptSubmission {                 // collected while drawing, sent afterwards
     std::string id;
     PromptAction action;
   };
+  Session& session() const { return *office_->session; }   // of the active office
+
+  // Offices. All that changes the list or the active office runs at the start of draw(), before
+  // any window, so that no frame mixes two offices.
+  struct Closing {                          // the questions before an office or the window closes
+    enum class Stage { runs, files, stopping, done } stage = Stage::runs;
+    int office = 0;                         // 0: the window with all offices
+    std::set<int> discarded;                // whose unsaved files may be lost
+  };
+  struct NewOffice {                        // what it starts with
+    std::string workspace;                  // demo and the start of the app, else empty
+    std::optional<PreparedWorkspaceChange> prepared;
+    std::vector<PreparedWorkspaceRoot> prepared_roots;
+  };
+  Office& add_office(NewOffice, std::optional<std::int64_t> opened_ms);
+  Office* find_office(int id) const;        // null if it is closed
+  std::vector<Office*> by_slot() const;
+  std::optional<int> next_slot() const;     // nullopt: no office can be opened
+  bool several() const { return offices_.size() > 1; }
+  void start_frame();
+  void start_closing();
+  void switch_to(Office&);
+  void close_office(Office&);
+  void ask_switch(int id, bool reveal);     // by the user, so not while a question is open
+  void ask_close(int id);
+  void read_histories_again();
+  std::vector<FloorRoom> floor_rooms() const;
+  void floor_action(const FloorAction&);
+  void new_office_item();
+  void workspace_menu();
+  void recent_menu(const std::string& blocked);
+  bool begin_office_menu(const char* label) const;
+  void office_popup_tabs();
+  void office_menu();
+  bool office_tab(const Office&, float width);
+  void office_notice(unsigned dockspace);
+
+
   void dock_layout(unsigned dockspace);
   void floor_panel();
   void command_panel();
@@ -55,20 +99,62 @@ class Panels {
   void stop_button(bool modal, float width, float height);
   void tasks_panel();
   void providers_panel();
+  void scores_panel();
   void agent_panel();
   void settings_panel();
   void history_panel();
-  void close_question();
-  void dirty_question();
-  void request_workspace(std::string path);
-  void commit_workspace(const std::string& path);
+  void tasks();
+  void providers();
+  void settings();
+  void history();
+  void history_row(const RunInfo&, bool busy);
+  void workspace_question();
+  void opening_question();
+  void closing_question();
+  bool runs_question(const std::vector<Office*>& busy);   // true: go on
+  void files_question(Office&);
+  void stopping_popup();
+  void open_workspace(const std::string& path, bool new_office = false);   // a folder or a file
+  void open_dialog(DialogKind);
+  void take_dialog(const std::string& path);
+  void source_control_panel(bool& open);
+  // Changes of the workspace. A worker does all disk work of the workspace and its folders, and
+  // the result is applied at the start of a frame.
+  struct Opening {                          // a workspace file that is new to the user
+    std::string path;
+    std::vector<WorkspaceFolder> folders;
+    bool new_office = false;
+  };
+  struct WorkspaceCheck {                   // what a worker found
+    Office::PendingChange change;
+    std::optional<std::vector<WorkspaceFolder>> staying;   // only looked: these folders would stay
+    std::optional<Opening> confirmation;    // ask this first
+    std::string file;                       // the workspace file to open, also if it cannot be read
+    std::string error;
+  };
+  struct RunningCheck {
+    int office = 0;                         // it belongs to this one, also if another is shown
+    bool new_office = false;
+    std::future<WorkspaceCheck> result;
+    bool writes = false;                    // a workspace file
+    std::shared_ptr<UntitledFile> untitled;   // that it may create
+  };
+  void check_open(std::string path, bool new_office, bool ask, std::optional<Opening> confirmed = {});
+  void change_workspace(Office::PendingChange);   // may ask about unsaved files first
+  void write_change(Office::PendingChange);       // add, remove, save as; the files are settled
+  void poll_workspace_check();
+  void ask_or_apply(Office&, Office::PendingChange, const std::vector<WorkspaceFolder>& staying);
+  static std::vector<WorkspaceFolder> leaving_folders(const Office&,
+                                                      const std::vector<WorkspaceFolder>& staying);
+  void apply_change(Office&, Office::PendingChange);
+  static void workspace_problem(Office&, std::string text);
+  Office* office_with(const std::string& file) const;    // that has this workspace file open
 
   bool prompt_field(std::string& draft, float height, bool steering);
   void paste_attachment(bool steering);
   float attachment_chips_height(const AttachmentDraft&, float width) const;
   bool attachment_chips(AttachmentDraft&, float width, bool refocus_field);
   void clear_attachment_feedback();
-  void clear_attachment_state();
   void overview();
   void earlier_run(const RunState&);
   void message_row(const MessageState&);
@@ -83,65 +169,52 @@ class Panels {
   std::string composer_provider(const Continuation&) const;
   std::string agent_name(const std::string& id) const;
 
-  Session& session_;
+  SessionOptions options_;                  // for every session, with the hub
+  Retirer retirer_;
+  std::vector<std::unique_ptr<Office>> offices_;   // in the order of opening, never empty
+  Office* office_ = nullptr;                // the active one. Changes only at the start of a frame
+  std::vector<LeavingOffice> leaving_;
+  int last_office_id_ = 0;
+  struct Switch {
+    int office = 0;
+    bool by_user = true, reveal = false;
+  };
+  std::optional<Switch> switch_;            // these three are done at the start of the next frame
+  std::optional<NewOffice> new_office_;
+  std::optional<Opening> opening_;          // waits for the answer
+  std::optional<RunningCheck> workspace_check_;
+  std::future<std::vector<RecentWorkspace>> recent_check_;
+  std::vector<RecentWorkspace> recent_;     // of the open menu
+  int close_office_ = 0;                    // whose closing the user asked for
+  std::optional<Closing> closing_;
+  bool close_asked_ = false, may_close_ = false;
+  bool switched_ = false;                   // the first frame of this active office
+  FolderDialog new_office_dialog_;
   FloorView& floor_;
   void* window_;
   std::int64_t now_ms_ = 0;
-  std::string selected_;
-  AgentWindows agent_windows_;
-  WorkspaceTools tools_;
   EditorTabState editor_state_;
-  SourceControlView source_control_;
   EditorTabState source_control_state_;
   bool demo_ = false;
   bool reset_layout_ = false;
   int focus_in_ = 2;                        // frames until the prompt takes the keyboard
+  bool show_providers_first_ = false;
   bool new_layout_ = false;                 // then also bring the first tabs to the front
   bool floor_first_ = false;                // and Floor before the tab docked beside it
   bool first_draw_ = true;
 
-  // Command
-  std::string prompt_, steering_, workspace_draft_, lead_, submit_error_, workspace_error_;
-  std::string last_steering_id_, dirty_error_;
-  struct PromptResponse {
-    std::string reply, error;
-  };
-  std::unordered_map<std::string, PromptResponse> prompt_responses_;
-  PromptNoticeState notice_;
-  std::string notice_drawn_;                // the prompt of the last frame
-  int notice_frames_ = 0;                   // how long its card has been on the screen, up to 2
-  std::string attachment_error_, attachment_note_;
-  std::int64_t attachment_note_until_ms_ = 0;
-  AttachmentDraft prompt_attachments_, steering_attachments_;
-  std::optional<std::string> pending_workspace_;
-  bool exit_confirmed_ = false;
-  bool focus_prompt_ = false, stopping_ = false;
-  FolderDialog folder_dialog_;
+  std::string dirty_error_;
 
-  std::set<std::string> announced_;         // requests the window has asked attention for
+  int office_notice_pressed_ = 0;           // office id while Show is held, without taking focus
+  float office_tab_scroll_ = 0;             // horizontal scroll when menu bar tabs overflow
   std::string shown_run_;                   // whose texts the caches hold
   float shown_scale_ = 0;
-
-  // Agent
-  std::string shown_agent_;                 // whose transcript the fields below describe
-  RowHeights heights_;
-  std::vector<std::size_t> clicked_;        // tool entries whose result was opened or closed
-  bool follow_ = true;
-  std::string report_agent_;
-  std::int64_t report_run_ms_ = 0;
-  std::size_t report_version_ = 0, report_count_ = 0;
-  bool focus_reports_ = false;
 
   // Settings
   Config draft_;
   bool draft_loaded_ = false;
-  std::string settings_error_, settings_note_;
-
-  // History
-  std::vector<RunInfo> history_;
-  bool history_loaded_ = false, was_busy_ = false;
-  std::string history_error_;
-
-  bool closing_ = false, may_close_ = false;
+  std::string score_settings_error_;
+  std::string settings_error_, settings_note_, theme_error_;
+  std::optional<ThemeId> theme_request_;
 };
 }

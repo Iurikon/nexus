@@ -252,8 +252,32 @@ void check_task(Plan& plan, std::size_t index, const PlanRules& rules, Strings& 
   bool whole_workspace = false;
   for (const auto& path : task.paths) {
     if (const auto normal = normalize_path(path)) {
-      whole_workspace = whole_workspace || normal->empty();
-      add_once(paths, *normal);
+      if (normal->empty()) {
+        whole_workspace = true;
+      } else if (!rules.folders.empty()) {
+        const std::size_t slash = normal->find('/');
+        const std::string_view first = slash == std::string_view::npos
+                                           ? std::string_view(*normal)
+                                           : std::string_view(*normal).substr(0, slash);
+        const auto match = std::find_if(rules.folders.begin(), rules.folders.end(),
+                                        [&](const std::string& name) {
+                                          return equal_ignoring_case(name, first);
+                                        });
+        if (match == rules.folders.end()) {
+          std::string names;
+          for (std::size_t i = 0; i < rules.folders.size(); ++i) {
+            if (i > 0) names += ", ";
+            names += rules.folders[i];
+          }
+          fail("path \"" + path + "\" must start with the name of a workspace folder: " + names);
+        } else {
+          std::string canonical = *match;
+          if (slash != std::string_view::npos) canonical += normal->substr(slash);
+          add_once(paths, canonical);
+        }
+      } else {
+        add_once(paths, *normal);
+      }
     } else {
       fail("invalid path \"" + path + "\"");
     }

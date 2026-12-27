@@ -3,7 +3,11 @@
 // The host is always made up here: no real registry, environment or profile.
 #include <doctest/doctest.h>
 
+#include "platform_support.h"
+
+#ifdef _WIN32
 #include <share.h>
+#endif
 
 #include <atomic>
 #include <cstdio>
@@ -155,8 +159,13 @@ int files_holding(const fs::path& folder, const std::string& text) {
 
 TEST_CASE("S1 UTF-8 becomes a path and back") {
   const fs::path path = path_from_utf8("C:/rad/\xC4\x8D\xC5\xA1/\xF0\x9F\x99\x82.txt");
+#ifdef _WIN32
   CHECK((path == fs::path(L"C:/rad/\x010D\x0161/\xD83D\xDE42.txt")));
   CHECK(path_to_utf8(fs::path(L"\x010D\x0161")) == "\xC4\x8D\xC5\xA1");
+#else
+  CHECK((path == fs::path(u8"C:/rad/\u010D\u0161/\U0001F642.txt")));
+  CHECK(path_to_utf8(fs::path(u8"\u010D\u0161")) == "\xC4\x8D\xC5\xA1");
+#endif
 }
 
 TEST_CASE("S1 the data folder is Nexus under the local app data") {
@@ -418,6 +427,8 @@ TEST_CASE("S1c a folder in place of the file: defaults, the exact error, and it 
   }
 }
 
+#ifdef _WIN32
+// Windows-only: mandatory deny-write lock via _SH_DENYWR (POSIX has no mandatory lock, and CI runs as root).
 TEST_CASE("S1e a readable file locked against replacement stays intact") {
   for (const std::string text : {R"({"schema":1,"lead":"codex"})", "{"}) {
     CAPTURE(text);
@@ -438,6 +449,7 @@ TEST_CASE("S1e a readable file locked against replacement stays intact") {
     }
   }
 }
+#endif
 
 TEST_CASE("S1f a broken file survives a failed backup") {
   Machine machine;
@@ -782,6 +794,8 @@ TEST_CASE("K3a revision 2 puts Gemini between Codex and DeepSeek and changes not
         "gemini:g claude:c codex:x deepseek:d ");
 }
 
+#ifdef _WIN32
+// Windows-only: mandatory deny-write lock via _SH_DENYWR (POSIX has no mandatory lock, and CI runs as root).
 TEST_CASE("K4 a locked file keeps the migrated values in memory and is retried at the next start") {
   Machine machine;
   const std::string original = R"({"schema":1,"providers":[
@@ -813,6 +827,7 @@ TEST_CASE("K4 a locked file keeps the migrated values in memory and is retried a
     CHECK(doc["providers"][0].value("model", "") == nexus_test::kClaudeModel);
   }
 }
+#endif
 
 TEST_CASE("K5 auto_compact_tokens accepts 0 and 100000 to 1000000; other values take the default") {
   const auto loaded_auto = [](const std::string& id, const std::string& value) {
@@ -852,4 +867,133 @@ TEST_CASE("K5 auto_compact_tokens accepts 0 and 100000 to 1000000; other values 
   REQUIRE(doc.is_object());
   CHECK(doc.value("revision", 0) == kConfigRevision);
   CHECK(doc["providers"][0].value("auto_compact_tokens", 0) == 500000);
+}
+
+// ---- C5 of docs/design/themes.md, section 7.1 -----------------------------------------------
+
+TEST_CASE("C5 the theme is nexus unless the file holds a string") {
+  CHECK(Config{}.theme == "nexus");
+  CHECK(Config::defaults().theme == "nexus");
+  {
+    Machine machine;
+    CHECK(load_clean(machine).theme == "nexus");  // no file
+  }
+  const auto loaded = [](const std::string& text) {
+    Machine machine;
+    machine.write(text);
+    return load_clean(machine).theme;
+  };
+  CHECK(loaded(R"({"schema":1})") == "nexus");
+  CHECK(loaded(R"({"schema":1,"theme":"taldarim"})") == "taldarim");
+  CHECK(loaded(R"({"schema":1,"theme":"nerazim"})") == "nerazim");
+  for (const std::string value : {"7", "1.5", "null", "true", "[]", "[\"nerazim\"]", "{}"}) {
+    CAPTURE(value);
+    CHECK(loaded(R"({"schema":1,"theme":)" + value + "}") == "nexus");
+  }
+}
+
+TEST_CASE("C5 the theme is saved as it is, also one that this version does not know") {
+  for (const std::string theme : {"nexus", "nerazim", "taldarim", "future", "NEXUS", ""}) {
+    CAPTURE(theme);
+    Machine machine;
+    machine.write(R"({"schema":1,"revision":2,"theme":")" + theme + "\"}");
+    for (int round = 0; round < 2; ++round) {
+      const Config config = load_clean(machine);
+      CHECK(config.theme == theme);
+      save_clean(machine, config);
+      const json doc = json::parse(read(machine.file()), nullptr, false);
+      REQUIRE(doc.is_object());
+      CHECK(doc.value("theme", json()) == json(theme));
+      CHECK(doc.value("schema", 0) == 1);
+      CHECK(doc.value("revision", 0) == 2);
+    }
+  }
+}
+
+TEST_CASE("C5 a file without a theme, or with a wrong one, loses no other setting") {
+  const std::string rest = R"("schema":1,"revision":2,"lead":"codex","last_workspace":"C:/w",
+    "allow_shell":true,"limits":{"max_parallel":2,"max_tasks":5,"max_reviews":1,"max_questions":0,
+    "idle_minutes":7,"turn_minutes":9},"providers":[{"id":"codex","label":"Mine","model":"m-3"}])";
+  const std::string expected =
+      "revision=2 lead=codex last_workspace=C:/w allow_shell=yes limits=2,5,1,0,7,9,"
+      "\ncodex|Mine|codex|on|exe=|model=m-3|effort=" + std::string(nexus_test::kCodexEffort) +
+      "|key=|url=|auto=" + std::to_string(nexus_test::kCodexAutoCompact);
+  for (const std::string theme : {"", R"(,"theme":7)", R"(,"theme":{})", R"(,"theme":"future")"}) {
+    CAPTURE(theme);
+    Machine machine;
+    machine.write("{" + rest + theme + "}");
+    std::string error;
+    bool migrated = true;
+    Config config = load_config(machine.host, error, &migrated);
+    CHECK(error == "");
+    CHECK_FALSE(migrated);  // the revision does not change for the theme
+    CHECK(show(config) == expected);
+
+    config.theme = "taldarim";
+    save_clean(machine, config);
+    const Config again = load_clean(machine);
+    CHECK(show(again) == expected);
+    CHECK(again.theme == "taldarim");
+  }
+}
+
+TEST_CASE("C5 the migration of an old file keeps the theme") {
+  Machine machine;
+  machine.write(R"({"schema":1,"theme":"nerazim","providers":[{"id":"claude"}]})");
+  std::string error;
+  bool migrated = false;
+  const Config config = load_config(machine.host, error, &migrated);
+  CHECK(error == "");
+  CHECK(migrated);
+  CHECK(config.theme == "nerazim");
+}
+
+// Section 7.7: a click in Settings saves a copy of the session's config with another theme.
+TEST_CASE("C5 a theme saved through the session is there after a restart") {
+  Machine machine;
+  machine.write(R"({"schema":1,"revision":2,"lead":"codex","limits":{"max_parallel":2}})");
+  SessionOptions options;
+  options.host = machine.host;
+  options.now_ms = [] { return std::int64_t{1'000'000}; };
+  {
+    Session session(options);
+    CHECK(session.config().theme == "nexus");
+    Config copy = session.config();
+    copy.theme = "taldarim";
+    std::string error;
+    REQUIRE(session.save_config(copy, error));
+    CHECK(error == "");
+    CHECK(session.config().theme == "taldarim");
+  }
+  Session session(options);
+  CHECK(session.config().theme == "taldarim");
+  CHECK(session.config().lead == "codex");
+  CHECK(session.config().limits.max_parallel == 2);
+}
+
+TEST_CASE("multi-root S2 settings keep ten text recents and omit an empty list") {
+  Machine machine;
+  SUBCASE("only the newest ten survive") {
+    std::vector<std::string> paths;
+    for (int i = 0; i < 12; ++i) paths.push_back("C:/w" + std::to_string(i));
+    machine.write(json{{"recent_workspaces", paths}}.dump());
+    const Config config = load_clean(machine);
+    paths.resize(10);
+    CHECK(config.recent_workspaces == paths);
+    save_clean(machine, config);
+    CHECK(json::parse(read(machine.file())).at("recent_workspaces") == paths);
+  }
+  SUBCASE("non-text entries are ignored") {
+    machine.write(R"({"recent_workspaces":[1,"C:/a"]})");
+    CHECK((load_clean(machine).recent_workspaces == std::vector<std::string>{"C:/a"}));
+  }
+  SUBCASE("missing or wrongly typed key is omitted on save") {
+    for (const auto* text : {"{}", R"({"recent_workspaces":7})"}) {
+      machine.write(text);
+      const Config config = load_clean(machine);
+      CHECK(config.recent_workspaces.empty());
+      save_clean(machine, config);
+      CHECK_FALSE(json::parse(read(machine.file())).contains("recent_workspaces"));
+    }
+  }
 }

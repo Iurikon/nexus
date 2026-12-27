@@ -3,7 +3,7 @@
 
 include(FetchContent)
 
-set(FETCHCONTENT_BASE_DIR "${PROJECT_SOURCE_DIR}/.deps" CACHE PATH "" FORCE)
+set(FETCHCONTENT_BASE_DIR "${PROJECT_SOURCE_DIR}/.deps" CACHE PATH "Sources of the libraries")
 
 # Archive times, so that a second build tree does not make the first one stale.
 set(keep_times DOWNLOAD_EXTRACT_TIMESTAMP TRUE)
@@ -15,6 +15,7 @@ function(nexus_declare name url sha256)
     URL_HASH "SHA256=${sha256}"
     BINARY_DIR "${CMAKE_BINARY_DIR}/_deps/${name}-build"
     SYSTEM
+    EXCLUDE_FROM_ALL   # nothing of a library goes into our packages
     ${ARGN})
 endfunction()
 
@@ -56,7 +57,9 @@ target_include_directories(imgui SYSTEM PUBLIC
   "${imgui_SOURCE_DIR}"
   "${imgui_SOURCE_DIR}/misc/cpp"
   "${rlimgui_SOURCE_DIR}")
-target_compile_options(imgui PRIVATE /MP4 /utf-8)
+if(MSVC)
+  target_compile_options(imgui PRIVATE /MP4 /utf-8)
+endif()
 target_compile_definitions(imgui PUBLIC IMGUI_USE_WCHAR32)
 target_link_libraries(imgui PUBLIC raylib)
 

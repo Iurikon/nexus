@@ -1,8 +1,9 @@
 """Check the shipped floor art against spec.py.
 
-python art/validate.py [MANIFEST]
-Exit 0: no problem. 1: problems, one line each. 2: no manifest, or not JSON.
+python art/validate.py [--theme ID] [MANIFEST]
+Exit 0: no problem. 1: problems, one line each. 2: no manifest, not JSON, or bad theme.
 """
+import argparse
 import json
 import os
 import sys
@@ -14,8 +15,8 @@ import spec
 from assemble import tile_mask
 
 FIELDS = ("file", "frame_w", "frame_h", "frames", "fps", "loop", "anchor")
-ART_BYTES = 8 * 1024 * 1024
 GLOW = "tile_floor_glow"
+RECOLOUR_ENV = ("desk", "nexus_core", "pylon", "plant")
 
 
 def same(a, b):
@@ -141,18 +142,24 @@ def check_tiles(strips, report):
                 if most <= 100:
                     report(GLOW, f"channel at the {where} stud in frame {i}",
                            "more than 100 from tile_floor_a", most)
+    lo, hi = spec.FLOOR_LUMA
     for name in ("tile_floor_a", "tile_floor_b"):
         if name in strips:
             f = strips[name]
             luma = float((f[..., :3] @ [0.2126, 0.7152, 0.0722])[f[..., 3] == 255].mean())
-            if not 20 <= luma <= 48:
-                report(name, "mean luma", "20 to 48", f"{luma:.1f}")
+            if not lo <= luma <= hi:
+                report(name, "mean luma", f"{lo} to {hi}", f"{luma:.1f}")
 
 
 def check_sprite(name, frames, report):
     edge = np.ones(frames.shape[1:3], bool)
     edge[1:-1, 1:-1] = False
-    level = 64 if name == "desk_screen_on" else 128
+    if name == "fx_ambient":
+        level = 24
+    elif name == "desk_screen_on":
+        level = 64
+    else:
+        level = 128
     for i, f in enumerate(frames):
         a = f[..., 3]
         if a[edge].any():
@@ -176,7 +183,10 @@ def check_motion(name, frames, report):
     if n == 1:
         return
     if name.endswith("_done"):
-        pairs = [(i, i + 1) for i in range(5)]
+        if spec.THEME == "nexus":
+            pairs = [(i, i + 1) for i in range(5)]
+        else:
+            pairs = [(i, i + 1) for i in range(n - 1) if (i + 1) / n < 0.7]
     else:
         pairs = [(i, (i + 1) % n) for i in range(n)]
     for a, b in pairs:
@@ -188,8 +198,80 @@ def check_motion(name, frames, report):
             report(name, f"frames {a} and {b}", "at least 20 pixels changed", moved)
 
 
+def _iou(mask_a, mask_b):
+    union = int((mask_a | mask_b).sum())
+    return int((mask_a & mask_b).sum()) / union if union else 0.0
+
+
+def check_theme_rules(strips, report):
+    """Extra rules for non-default themes (docs/design/themes.md section 4.4)."""
+    for name, s in spec.SPRITES.items():
+        frames = s["frames"]
+        lo = spec.DEFAULT_SPRITES[name]["frames"] if name in spec.DEFAULT_SPRITES else 1
+        if not lo <= frames <= 24:
+            report(name, "frames", f"{lo} to 24", frames)
+        width = s["frame_w"] * frames
+        if width > 8192:
+            report(name, "strip width", "at most 8192", width)
+        if frames > 1 and not 4 <= s["fps"] <= 24:
+            report(name, "fps", "4 to 24", s["fps"])
+        if name.endswith("_done") and s["fps"] > 0:
+            ms = 1000.0 * frames / s["fps"]
+            if ms > 800.0 + 1e-6:
+                report(name, "done duration", "at most 800 ms", f"{ms:.1f} ms")
+
+    idle_masks = {}
+    for role in spec.ROLES:
+        name = f"agent_{role}_idle"
+        if name in strips:
+            idle_masks[role] = strips[name][0, ..., 3] > 128
+    roles = list(idle_masks)
+    for i, r1 in enumerate(roles):
+        for r2 in roles[i + 1:]:
+            iou = _iou(idle_masks[r1], idle_masks[r2])
+            if iou > 0.80:
+                report(f"agent_{r1}_idle", f"silhouette IoU against agent_{r2}_idle",
+                       "at most 0.80", f"{iou:.2f}")
+
+    recolour_targets = [f"agent_{r}_idle" for r in spec.ROLES] + list(RECOLOUR_ENV)
+    for name in recolour_targets:
+        if name not in strips:
+            continue
+        ref_path = os.path.join(spec.DEFAULT_OUT_DIR, f"{name}.png")
+        if not os.path.isfile(ref_path):
+            report(name, "default reference", ref_path, "missing")
+            continue
+        with Image.open(ref_path) as im:
+            ref_w = spec.DEFAULT_SPRITES[name]["frame_w"]
+            ref_h = spec.DEFAULT_SPRITES[name]["frame_h"]
+            ref_frame = np.array(im.crop((0, 0, ref_w, ref_h)).convert("RGBA"))
+        iou = _iou(strips[name][0, ..., 3] > 128, ref_frame[..., 3] > 128)
+        if iou > 0.85:
+            report(name, "silhouette IoU against default", "at most 0.85", f"{iou:.2f}")
+
+    for role in spec.ROLES:
+        for state in ("idle", "work"):
+            name = f"agent_{role}_{state}"
+            if name not in strips:
+                continue
+            for i, f in enumerate(strips[name]):
+                hits = int((f[20:45, 98:123, 3] > 128).sum())
+                if hits:
+                    report(name, f"glyph box of frame {i}", "no pixel with alpha > 128",
+                           f"{hits} pixels")
+
+
 def main():
-    path = sys.argv[1] if len(sys.argv) > 1 else spec.MANIFEST
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--theme", default="nexus")
+    ap.add_argument("manifest", nargs="?")
+    args = ap.parse_args()
+    try:
+        spec.use(args.theme)
+    except ValueError as e:
+        print(e, file=sys.stderr)
+        return 2
+    path = args.manifest or spec.MANIFEST
     try:
         with open(path, encoding="utf-8") as f:
             data = json.load(f)
@@ -210,6 +292,8 @@ def main():
         if name not in spec.TILES:
             check_sprite(name, frames, report)
         check_motion(name, frames, report)
+    if spec.THEME != "nexus":
+        check_theme_rules(strips, report)
     # equal in size and anchor by the table; this holds even if the table is edited
     a, b = entries.get("desk"), entries.get("desk_screen_on")
     if a and b:
@@ -217,8 +301,9 @@ def main():
             if a.get(key) != b.get(key):
                 report("desk_screen_on", f"{key} against desk", a.get(key), b.get(key))
     total = sum(e.stat().st_size for e in os.scandir(folder) if e.is_file())
-    if total >= ART_BYTES:
-        report("manifest", "folder size", "below 8 MB", f"{total / 1048576:.2f} MB")
+    if total >= spec.MAX_BYTES:
+        limit_mb = spec.MAX_BYTES / 1048576
+        report("manifest", "folder size", f"below {limit_mb:g} MB", f"{total / 1048576:.2f} MB")
 
     for line in report.problems:
         print(line)

@@ -1,8 +1,6 @@
 // Interactive terminal headless seams: ConPTY lifecycle with a fake console and the VT screen.
 // Spec: docs/design/nexus-live-workspace.md, tools.
-#define NOMINMAX
-#define WIN32_LEAN_AND_MEAN
-#include <windows.h>
+#include "platform_support.h"
 
 #include <doctest/doctest.h>
 
@@ -64,7 +62,7 @@ struct Scratch {
   Scratch() {
     static int count = 0;
     root = fs::temp_directory_path() /
-           ("nexus-terminal-" + std::to_string(GetCurrentProcessId()) + "-" +
+           ("nexus-terminal-" + std::to_string(nexus_test::test_process_id()) + "-" +
             std::to_string(++count));
     a = root / "A";
     b = root / "B";
@@ -80,7 +78,7 @@ struct Scratch {
 TerminalSpec spec_for(const fs::path& cwd, std::vector<std::string> args = {}) {
   TerminalSpec spec;
   spec.cwd = cwd;
-  spec.exe = fs::path(NEXUS_FAKES) / "fake_console.exe";
+  spec.exe = nexus_test::fake_program("fake_console");
   spec.args = std::move(args);
   return spec;
 }
@@ -138,22 +136,57 @@ TEST_CASE("Terminal: explicit stop ends a shell that has a descendant holding st
   std::size_t end = at;
   while (end < state.output.size() && state.output[end] >= '0' && state.output[end] <= '9') ++end;
   REQUIRE(end > at);
-  const DWORD pid = static_cast<DWORD>(std::stoul(state.output.substr(at, end - at)));
-  HANDLE process = OpenProcess(SYNCHRONIZE | PROCESS_TERMINATE, FALSE, pid);
-  REQUIRE(process != nullptr);
+  const unsigned long pid = std::stoul(state.output.substr(at, end - at));
+  REQUIRE(nexus_test::process_alive(pid));
   terminal.stop();
   CHECK(stopped_after_poll(terminal, state));
-  const DWORD wait = WaitForSingleObject(process, 3000);
-  if (wait == WAIT_TIMEOUT) TerminateProcess(process, 99);
-  CloseHandle(process);
-  CHECK(wait == WAIT_OBJECT_0);
+  const bool gone = nexus_test::wait_process_gone(pid, 3s);
+  if (!gone) nexus_test::kill_process(pid);
+  CHECK(gone);
+}
+
+TEST_CASE("C15 Terminal: user_shell runs echo hi and exits with code 3") {
+  Scratch scratch;
+  const TerminalSpec shell = user_shell(fs::canonical(scratch.a));
+  REQUIRE_FALSE(shell.exe.empty());
+  CHECK(fs::exists(shell.exe));
+  Terminal terminal;
+  REQUIRE(terminal.start(shell, {80, 24}));
+  Pumped state;
+#ifdef _WIN32
+  std::size_t prompt_pos = 0;
+  // Wait for PowerShell's prompt; dismiss any ExecutionPolicy publisher prompt on AllSigned hosts.
+  pump_until(
+      terminal,
+      [&](const Pumped& p) {
+        const auto ask = p.output.find("(default is \"D\"):", prompt_pos);
+        if (ask != std::string::npos) {
+          prompt_pos = ask + 17;
+          terminal.write("D\r");
+        }
+        return p.output.find("PS ") != std::string::npos;
+      },
+      state, 10s);
+#endif
+  // Assemble the marker in the shell so input echo alone cannot satisfy the assertion.
+#ifdef _WIN32
+  CHECK(terminal.write("echo (\"h\" + \"i\" + \"_c15\"); exit 3\r"));
+#else
+  CHECK(terminal.write("echo h''i''_c15; exit 3\r"));
+#endif
+  const bool exited = pump_until(
+      terminal, [](const Pumped& p) { return p.phase == TerminalPhase::exited; }, state, 12s);
+  INFO("phase=" << static_cast<int>(state.phase) << " output=" << state.output);
+  REQUIRE(exited);
+  CHECK(state.output.find("hi_c15") != std::string::npos);
+  CHECK(state.exit_code == 3);
 }
 
 TEST_CASE("Terminal: a program that cannot start reports Could not start terminal") {
   Scratch scratch;
   TerminalSpec spec;
   spec.cwd = scratch.a;
-  spec.exe = scratch.root / "missing-console.exe";
+  spec.exe = scratch.root / nexus_test::program_filename("missing-console");
   Terminal terminal;
   const bool started = terminal.start(spec, {80, 24});
   Pumped state;

@@ -61,6 +61,8 @@ class ProcessInput {
 ProcessExit run_process(const ProcessSpec&, std::stop_token,
                         const std::function<void(std::string_view)>& on_line, ProcessInput&);
 
+#ifdef _WIN32
 std::wstring quote_arguments(const std::filesystem::path& exe,
                              const std::vector<std::string>& args);
+#endif
 }

@@ -356,3 +356,31 @@ TEST_CASE("PN8 unseen actionable prompt restores minimized notice and re-arms; s
     CHECK(state.seen.count("p2") == 0);
   }
 }
+
+
+// docs/design/parallel-offices.md §5.2 and PN9.
+TEST_CASE("PN9 switching office rearms its notice while preserving the card or strip") {
+  PromptNoticeState state;
+  const auto run = make_live_run({make_prompt("p1")});
+  (void)prompt_notice(state, run, true, false, 100);
+  REQUIRE(prompt_notice(state, run, true, false, 999).armed);
+  bool minimized = false;
+  SUBCASE("shown as a card") {}
+  SUBCASE("minimized to a strip") {
+    minimize_notice(state);
+    minimized = true;
+  }
+  const auto seen = state.seen;
+  rearm_notice(state, 1000);
+  CHECK(state.armed_at_ms == 1500);
+  CHECK(state.shown == "p1");
+  CHECK(state.seen == seen);
+  CHECK(state.minimized == minimized);
+  const auto before = prompt_notice(state, run, true, false, 1499);
+  const auto at = prompt_notice(state, run, true, false, 1500);
+  const auto mode = minimized ? PromptNoticeMode::strip : PromptNoticeMode::card;
+  CHECK(before.mode == mode);
+  CHECK(at.mode == mode);
+  CHECK_FALSE(before.armed);
+  if (!minimized) CHECK(at.armed);
+}

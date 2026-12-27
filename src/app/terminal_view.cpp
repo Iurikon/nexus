@@ -1,10 +1,8 @@
-#define NOMINMAX
-#define WIN32_LEAN_AND_MEAN
-#define NOGDI
-#include <windows.h>
-
 #include <app/terminal_view.h>
+#include <app/native_key.h>
+#include <app/office_ids.h>
 #include <app/theme.h>
+#include <app/workspace_model.h>
 #include <app/workspace_tools.h>
 
 #include <imgui_internal.h>
@@ -13,26 +11,11 @@
 #include <cmath>
 
 namespace nexus::app {
+
+TerminalView::TerminalView() : folder_id(next_folder_tool_id()) {}
 namespace {
 
 using Cell = std::pair<int, int>;
-
-std::filesystem::path powershell() {
-  std::wstring directory(32768, L'\0');
-  auto length = GetSystemDirectoryW(directory.data(), static_cast<UINT>(directory.size()));
-  if (!length || length >= directory.size()) return {};
-  directory.resize(length);
-  return std::filesystem::path(directory) / L"WindowsPowerShell\\v1.0\\powershell.exe";
-}
-
-std::filesystem::path shell_directory(const std::filesystem::path& workspace) {
-  const auto& path = workspace.native();
-  if (path.size() < MAX_PATH) {
-    if (path.starts_with(L"\\\\?\\UNC\\")) return L"\\\\" + path.substr(8);
-    if (path.starts_with(L"\\\\?\\")) return path.substr(4);
-  }
-  return workspace;
-}
 
 std::pair<Cell, Cell> ordered(Cell a, Cell b) {
   return a <= b ? std::pair{a, b} : std::pair{b, a};
@@ -74,23 +57,12 @@ std::string paste_text(bool bracketed) {
   return text;
 }
 
-void native_key(std::string& bytes, unsigned vk, int character, unsigned modifiers,
-                bool keypad_enter = false) {
-  const auto scan = MapVirtualKeyW(vk, MAPVK_VK_TO_VSC_EX);
-  if ((scan & 0xFF00) != 0 || keypad_enter) modifiers |= ENHANCED_KEY;
-  const auto prefix = "\x1b[" + std::to_string(vk) + ';' + std::to_string(scan & 0xFF) + ';' +
-                      std::to_string(character) + ';';
-  const auto suffix = ';' + std::to_string(modifiers) + ";1_";
-  bytes += prefix + '1' + suffix;
-  bytes += prefix + '0' + suffix;
-}
-
 }  // namespace
 
-void TerminalView::draw(const std::filesystem::path& workspace) {
+void TerminalView::draw(const std::filesystem::path& workspace, bool take_focus) {
   const int frame = ImGui::GetFrameCount();
   if (last_drawn != frame - 1) {
-    focus = true;
+    focus = take_focus;
     sent_focus = false;
   }
   last_drawn = frame;
@@ -125,9 +97,9 @@ void TerminalView::draw(const std::filesystem::path& workspace) {
       static_cast<int>((available.y - 2 * style.WindowPadding.y) / cell_height)});
   if (!started || restart) {
     screen = TerminalScreen(size);
-    terminal.start({shell_directory(workspace), powershell(), {"-NoLogo", "-NoProfile"}}, size);
+    terminal.start(user_shell(workspace), size);
     started = true;
-    focus = true;
+    if (restart) focus = true;
     sent_focus = false;
     selection_start.reset();
     selection_end.reset();
@@ -143,6 +115,10 @@ void TerminalView::draw(const std::filesystem::path& workspace) {
   if (ImGui::BeginChild("Terminal screen", {0, 0}, ImGuiChildFlags_Borders,
                        ImGuiWindowFlags_AlwaysVerticalScrollbar | ImGuiWindowFlags_NoNavInputs)) {
     focus = false;
+    // Another id when the workspace gets a second folder: a new window, scrolled to the top.
+    const unsigned id = ImGui::GetCurrentWindow()->ID;
+    const bool moved = window != 0 && window != id;
+    window = id;
     const auto origin = ImGui::GetCursorScreenPos();
     const int history = screen.history_size();
     const int total = history + size.rows;
@@ -201,11 +177,19 @@ void TerminalView::draw(const std::filesystem::path& workspace) {
         ImGui::Dummy({size.cols * cell_width, cell_height - style.ItemSpacing.y});
       }
     }
-    if ((following && !status.output.empty()) || restart) ImGui::SetScrollY(total * cell_height);
+    if ((following && !status.output.empty()) || restart || moved) ImGui::SetScrollY(total * cell_height);
 
     if (focused) {
       const auto& io = ImGui::GetIO();
       const bool ctrl = io.KeyCtrl && !io.KeyAlt;
+#ifdef __APPLE__
+      // ImGui swaps the two keys here: `ctrl` is Command, for copy and paste.
+      constexpr bool shared_keys = false;
+      const bool control = io.KeySuper && !io.KeyAlt;
+#else
+      constexpr bool shared_keys = true;   // Ctrl+C and Ctrl+V are for Nexus and for the shell
+      const bool control = ctrl;
+#endif
       if (ctrl && ImGui::IsKeyPressed(ImGuiKey_C, false) && selected)
         ImGui::SetClipboardText(selected_text(screen, selection.first, selection.second).c_str());
       if (status.phase == TerminalPhase::running) {
@@ -220,16 +204,21 @@ void TerminalView::draw(const std::filesystem::path& workspace) {
         }
         if (io.KeyShift && ImGui::IsKeyPressed(ImGuiKey_Insert, false))
           bytes = paste_text(screen.bracketed_paste());
-        if (ctrl && !io.KeyShift) {
+#ifdef _WIN32
+        const bool native = screen.native_keys();
+#else
+        constexpr bool native = false;
+#endif
+        if (control && !io.KeyShift) {
           for (int i = 0; i < 26; ++i) {
             const auto key = static_cast<ImGuiKey>(ImGuiKey_A + i);
-            if (key != ImGuiKey_V && (key != ImGuiKey_C || !selected) && ImGui::IsKeyPressed(key, false)) {
-              if (screen.native_keys()) native_key(bytes, 'A' + i, i + 1, LEFT_CTRL_PRESSED);
+            if ((!shared_keys || (key != ImGuiKey_V && (key != ImGuiKey_C || !selected))) && ImGui::IsKeyPressed(key, false)) {
+              if (native) add_native_key(bytes, key, i + 1, io);
               else bytes += static_cast<char>(i + 1);
             }
           }
         }
-        if (!ctrl || io.KeyAlt) {
+        if ((!ctrl && !control) || io.KeyAlt) {
           for (const ImWchar c : io.InputQueueCharacters) {
             if (c < 32 || c == 127) continue;
             char utf8[5]{};
@@ -237,41 +226,38 @@ void TerminalView::draw(const std::filesystem::path& workspace) {
             bytes += utf8;
           }
         }
-        const unsigned modifiers = (io.KeyShift ? SHIFT_PRESSED : 0) |
-                                   (io.KeyAlt ? LEFT_ALT_PRESSED : 0) |
-                                   (io.KeyCtrl ? LEFT_CTRL_PRESSED : 0);
-        const auto send_key = [&](ImGuiKey k, unsigned vk, std::string_view sequence, int ch = 0) {
+        const auto send_key = [&](ImGuiKey k, std::string_view sequence, int ch = 0) {
           if (ImGui::IsKeyPressed(k, ImGuiInputFlags_Repeat, ImGui::GetCurrentWindow()->ID)) {
-            if (screen.native_keys()) native_key(bytes, vk, ch, modifiers, k == ImGuiKey_KeypadEnter);
+            if (native) add_native_key(bytes, k, ch, io);
             else bytes += sequence;
           }
           ImGui::SetKeyOwner(k, ImGui::GetCurrentWindow()->ID);
         };
-        send_key(ImGuiKey_Tab, VK_TAB, io.KeyShift ? "\x1b[Z" : "\t", '\t');
-        send_key(ImGuiKey_Enter, VK_RETURN, "\r", '\r');
-        send_key(ImGuiKey_KeypadEnter, VK_RETURN, "\r", '\r');
-        send_key(ImGuiKey_Backspace, VK_BACK, "\x7f", '\b');
-        send_key(ImGuiKey_Escape, VK_ESCAPE, "\x1b", 27);
-        send_key(ImGuiKey_Delete, VK_DELETE, "\x1b[3~");
-        send_key(ImGuiKey_Home, VK_HOME, "\x1b[H");
-        send_key(ImGuiKey_End, VK_END, "\x1b[F");
-        const auto arrow = [&](ImGuiKey k, unsigned vk, char letter) {
+        send_key(ImGuiKey_Tab, io.KeyShift ? "\x1b[Z" : "\t", '\t');
+        send_key(ImGuiKey_Enter, "\r", '\r');
+        send_key(ImGuiKey_KeypadEnter, "\r", '\r');
+        send_key(ImGuiKey_Backspace, "\x7f", '\b');
+        send_key(ImGuiKey_Escape, "\x1b", 27);
+        send_key(ImGuiKey_Delete, "\x1b[3~");
+        send_key(ImGuiKey_Home, "\x1b[H");
+        send_key(ImGuiKey_End, "\x1b[F");
+        const auto arrow = [&](ImGuiKey k, char letter) {
           std::string sequence = screen.application_cursor() ? "\x1bO" : "\x1b[";
-          if (ctrl || io.KeyAlt || io.KeyShift) {
+          if (control || io.KeyAlt || io.KeyShift) {
             sequence = "\x1b[1;";
-            sequence += static_cast<char>('1' + io.KeyShift + 2 * io.KeyAlt + 4 * ctrl);
+            sequence += static_cast<char>('1' + io.KeyShift + 2 * io.KeyAlt + 4 * control);
           }
           sequence += letter;
-          send_key(k, vk, sequence);
+          send_key(k, sequence);
         };
-        arrow(ImGuiKey_UpArrow, VK_UP, 'A'); arrow(ImGuiKey_DownArrow, VK_DOWN, 'B');
-        arrow(ImGuiKey_RightArrow, VK_RIGHT, 'C'); arrow(ImGuiKey_LeftArrow, VK_LEFT, 'D');
+        arrow(ImGuiKey_UpArrow, 'A'); arrow(ImGuiKey_DownArrow, 'B');
+        arrow(ImGuiKey_RightArrow, 'C'); arrow(ImGuiKey_LeftArrow, 'D');
         if (io.KeyShift) {
           if (ImGui::IsKeyPressed(ImGuiKey_PageUp)) ImGui::SetScrollY(ImGui::GetScrollY() - available.y);
           if (ImGui::IsKeyPressed(ImGuiKey_PageDown)) ImGui::SetScrollY(ImGui::GetScrollY() + available.y);
         } else {
-          send_key(ImGuiKey_PageUp, VK_PRIOR, "\x1b[5~");
-          send_key(ImGuiKey_PageDown, VK_NEXT, "\x1b[6~");
+          send_key(ImGuiKey_PageUp, "\x1b[5~");
+          send_key(ImGuiKey_PageDown, "\x1b[6~");
         }
         if (!bytes.empty()) {
           input_error = terminal.write(bytes) ? "" : "Could not send terminal input";
@@ -286,14 +272,31 @@ void TerminalView::draw(const std::filesystem::path& workspace) {
   ImGui::PopFont();
 }
 
-void WorkspaceTools::draw_terminal() {
-  if (files_.workspace().empty()) {
+void WorkspaceTools::draw_terminal(bool take_focus) {
+  const std::vector<WorkspaceFolder> folders = existing_folders(files_.folders());
+  int chosen = 0;
+  for (std::size_t i = 0; i < folders.size(); ++i) {
+    if (folders[i].path == terminal_folder_) chosen = static_cast<int>(i);
+  }
+  const bool several = folders.size() > 1;
+  if (several) {
+    std::vector<std::string> names;
+    for (const WorkspaceFolder& folder : folders) names.push_back(folder.name);
+    folder_list(names, chosen);
+  }
+  const std::string folder = folders.empty() ? "" : folders[static_cast<std::size_t>(chosen)].path;
+  terminal_folder_ = folder;
+  const std::filesystem::path directory = files_.directory(folder);
+  if (directory.empty() && (enabled_ || !several)) {
     ImGui::TextDisabled("Choose a workspace folder");
   } else if (!enabled_) {
     ImGui::TextDisabled("Terminal is unavailable in demo");
   } else {
-    if (!terminal_) terminal_ = std::make_unique<TerminalView>();
-    terminal_->draw(files_.workspace());
+    std::shared_ptr<TerminalView>& terminal = terminals_[folder];
+    if (!terminal) terminal = std::make_shared<TerminalView>();
+    if (several) ImGui::PushID(terminal->folder_id);
+    terminal->draw(directory, take_focus);
+    if (several) ImGui::PopID();
   }
 }
 

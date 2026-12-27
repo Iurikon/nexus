@@ -1,20 +1,16 @@
 #include <nexus/git_service.h>
 
+#include <nexus/config.h>
+
+#include "delete_file.h"
 #include "text_util.h"
 
 #include <algorithm>
+#include <ranges>
 #include <condition_variable>
 #include <mutex>
 #include <thread>
 #include <utility>
-
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#include <windows.h>
 
 namespace nexus {
 namespace {
@@ -35,6 +31,8 @@ const std::vector<std::string> kStatusArgs{"status", "--porcelain=v2", "-z", "--
 const std::vector<std::string> kBranchArgs{"for-each-ref", "--sort=refname",
     "--format=%(refname:lstrip=2)%00%(objectname)%00%(HEAD)%00%(upstream:lstrip=2)%00%(worktreepath)%00",
     "refs/heads"};
+const std::vector<std::string> kTagArgs{"for-each-ref", "--count=1000", "--sort=-version:refname",
+    "--format=%(refname:lstrip=2)%00%(objectname)%00%(*objectname)%00", "refs/tags"};
 const std::vector<std::string> kHistoryArgs{"log", "-z", "-n", "100", "--no-show-signature",
     "--no-color", "--encoding=UTF-8", "--format=%H%x00%h%x00%P%x00%an%x00%ae%x00%at%x00%D%x00%s",
     "HEAD", "--"};
@@ -61,6 +59,7 @@ struct Repository {
   GitStatus status;
   std::vector<GitBranch> branches;
   std::vector<std::string> remotes;
+  std::vector<GitTag> tags;
   std::vector<GitCommit> history;
 };
 
@@ -70,10 +69,10 @@ bool path_exists(const fs::path& path) {
 }
 
 GitProgress progress(const fs::path& dir) {
-  if (path_exists(dir / L"rebase-merge") || path_exists(dir / L"rebase-apply")) return GitProgress::rebase;
-  if (path_exists(dir / L"MERGE_HEAD")) return GitProgress::merge;
-  if (path_exists(dir / L"CHERRY_PICK_HEAD")) return GitProgress::cherry_pick;
-  if (path_exists(dir / L"REVERT_HEAD")) return GitProgress::revert;
+  if (path_exists(dir / "rebase-merge") || path_exists(dir / "rebase-apply")) return GitProgress::rebase;
+  if (path_exists(dir / "MERGE_HEAD")) return GitProgress::merge;
+  if (path_exists(dir / "CHERRY_PICK_HEAD")) return GitProgress::cherry_pick;
+  if (path_exists(dir / "REVERT_HEAD")) return GitProgress::revert;
   return GitProgress::none;
 }
 
@@ -101,12 +100,13 @@ bool has_side(const GitFile* file, DiffSide side) {
 }
 
 bool cancellable(GitOp op) {
-  return op == GitOp::commit || op == GitOp::fetch || op == GitOp::pull || op == GitOp::push;
+  return op == GitOp::commit || op == GitOp::fetch || op == GitOp::pull ||
+         op == GitOp::push || op == GitOp::push_tag;
 }
 
 bool needs_status(GitOp op) {
   return op == GitOp::stage_all || op == GitOp::unstage_all || op == GitOp::commit ||
-         op == GitOp::pull || op == GitOp::push || op == GitOp::discard;
+         op == GitOp::pull || op == GitOp::push || op == GitOp::discard || op == GitOp::create_tag;
 }
 
 bool retries_lock(GitOp op) {
@@ -148,33 +148,6 @@ void record_read_failure(Repository& repo, std::string error) {
 GitError cancelled() { return {Kind::cancelled, "Cancelled.", {}}; }
 GitError invalid(std::string text) { return {Kind::invalid, std::move(text), {}}; }
 GitError changed_file() { return {Kind::changed, "The file has changed. Check it and try again.", {}}; }
-
-GitError delete_file(const fs::path& root, std::string_view name) {
-  // Git reports Windows paths with forward slashes. Reject other Windows path
-  // syntax before converting a status entry into a filesystem operation.
-  if (name.find_first_of("\\:") != name.npos) return changed_file();
-  const auto relative = fs::path(wide_from_utf8(name));
-  if (utf8_from_wide(relative.native()) != name) return changed_file();
-  // The \\?\ form from the start, so that long paths work in every call.
-  auto base = fs::path(root).make_preferred().native();
-  if (!base.starts_with(L"\\\\?\\")) {
-    if (base.starts_with(L"\\\\")) base = L"\\\\?\\UNC\\" + base.substr(2);
-    else base = L"\\\\?\\" + base;
-  }
-  const fs::path top(base);
-  fs::path path = top;
-  for (const auto& part : relative) {
-    if (part == L"." || part == L"..") return changed_file();
-    path /= part;
-    if (path == top / relative) break;
-    const auto flags = GetFileAttributesW(path.c_str());
-    if (flags == INVALID_FILE_ATTRIBUTES || (flags & FILE_ATTRIBUTE_REPARSE_POINT))
-      return changed_file();
-  }
-  if (DeleteFileW(path.c_str())) return {};
-  const std::error_code error(static_cast<int>(GetLastError()), std::system_category());
-  return {Kind::failed, "Could not delete the file.", error.message()};
-}
 
 }  // namespace
 
@@ -334,8 +307,8 @@ struct GitService::Impl {
       auto dir = paths.substr(separator + 1);
       if (root.ends_with('\r')) root.remove_suffix(1);
       if (dir.ends_with('\r')) dir.remove_suffix(1);
-      repo.root = fs::path(wide_from_utf8(root));
-      repo.git_dir = fs::path(wide_from_utf8(dir));
+      repo.root = path_from_utf8(root);
+      repo.git_dir = path_from_utf8(dir);
     }
     if (!repo.root.is_absolute() || !repo.git_dir.is_absolute()) {
       repo.state = State::error;
@@ -379,6 +352,9 @@ struct GitService::Impl {
       const auto branches = read(next, kBranchArgs, stop);
       if (!branches.ok() || branches.cut || !parse_git_branches(branches.bytes, next.branches))
         return fail(read_error(branches, "Git returned invalid branches."));
+      const auto tags = read(next, kTagArgs, stop);
+      if (!tags.ok() || tags.cut || !parse_git_tags(tags.bytes, next.tags))
+        return fail(read_error(tags, "Git returned invalid tags."));
       const auto remotes = read(next, {"remote"}, stop);
       if (!remotes.ok() || remotes.cut) return fail(read_error(remotes, "Git returned invalid remotes."));
       std::string_view names = remotes.bytes;
@@ -471,6 +447,22 @@ struct GitService::Impl {
   }
 
   GitError check(const Repository& repo, GitAction& action, std::stop_token stop) const {
+    if (action.op == GitOp::push_tag) {
+      const auto remotes = read(repo, {"remote"}, stop);
+      if (!remotes.ok()) return explain_git_failure(action.op, remotes.exit, remotes.bytes);
+      auto names = std::views::split(remotes.bytes, '\n');
+      if (remotes.cut || std::ranges::none_of(names, [&](const auto& name) {
+            std::string_view text(name.begin(), name.end());
+            if (text.ends_with('\r')) text.remove_suffix(1);
+            return text == action.remote;
+          })) return invalid("Choose a remote.");
+      const auto ref = "refs/tags/" + action.text;
+      const auto tag = read(repo, {"for-each-ref", "--format=%(refname)%00%(objectname)%00", ref}, stop);
+      if (!tag.ok()) return explain_git_failure(action.op, tag.exit, tag.bytes);
+      const auto expected = ref + '\0' + action.oid + '\0' + '\n';
+      if (tag.cut || tag.bytes != expected)
+        return {Kind::changed, "The tag has changed. Check it and try again.", {}};
+    }
     if (!needs_status(action.op)) return {};
     GitStatus status;
     const auto result = read(repo, kStatusArgs, stop, kStatusBytes);
@@ -479,6 +471,8 @@ struct GitService::Impl {
       return {Kind::failed, result.cut ? "Too many changed files to show."
                                        : "Could not read the repository: Git returned invalid status.", {}};
 
+    if (action.op == GitOp::create_tag && action.oid != status.oid)
+      return {Kind::changed, "The current commit has changed. Check it and try again.", {}};
     if (action.op == GitOp::stage_all || action.op == GitOp::unstage_all ||
         action.op == GitOp::commit) {
       if (std::ranges::any_of(status.files, &GitFile::conflicted))
@@ -528,13 +522,16 @@ struct GitService::Impl {
     if (auto error = check(repo, action, stop); error.kind != Kind::none) return error;
     if (action.op == GitOp::discard && action.untracked) {
       if (!begin_mutation(task, Phase::local, false)) return cancelled();
-      return delete_file(repo.root, action.path);
+      const auto deleted = delete_file(repo.root, action.path);
+      if (deleted.changed) return changed_file();
+      if (!deleted.error.empty()) return {Kind::failed, "Could not delete the file.", deleted.error};
+      return {};
     }
     const auto commands = git_action_args(action);
     const auto& cwd = action.op == GitOp::init ? task.workspace : repo.root;
     for (std::size_t i = 0; i < commands.size(); ++i) {
       const bool network = action.op == GitOp::fetch || action.op == GitOp::push ||
-                           (action.op == GitOp::pull && i == 0);
+                           action.op == GitOp::push_tag || (action.op == GitOp::pull && i == 0);
       if (!begin_mutation(task, network ? Phase::network : Phase::local,
                           network || action.op == GitOp::commit)) return cancelled();
       const auto timeout = network ? options.limits.network :
@@ -542,7 +539,11 @@ struct GitService::Impl {
       const auto input = action.op == GitOp::commit ? commit_input(action.text) : std::string{};
       for (std::size_t retry = 0;; ++retry) {
         const auto result = run(repo.exe, cwd, commands[i], false, timeout, kActionBytes, stop, input);
-        if (result.ok()) break;
+        if (result.ok()) {
+          if (action.op == GitOp::push_tag && result.bytes.find("[up to date]") != std::string::npos)
+            return explain_git_failure(action.op, result.exit, result.bytes);
+          break;
+        }
         const auto& err = result.exit.stderr_tail;
         if (!retries_lock(action.op) || result.exit.reason != Reason::exited ||
             err.find("index.lock") == err.npos || err.find("File exists") == err.npos ||
@@ -631,6 +632,7 @@ struct GitService::Impl {
     next.status = repo.status;
     next.branches = repo.branches;
     next.remotes = repo.remotes;
+    next.tags = repo.tags;
     next.history = repo.history;
     next.refresh_error = repo.refresh_error;
     next.refreshing = pending_refresh.has_value();
@@ -653,7 +655,7 @@ struct GitService::Impl {
         next.fix_command != published->fix_command || next.root != published->root ||
         next.progress != published->progress || next.status != published->status ||
         next.branches != published->branches || next.remotes != published->remotes ||
-        next.history != published->history || next.refresh_error != published->refresh_error ||
+        next.tags != published->tags || next.history != published->history || next.refresh_error != published->refresh_error ||
         next.refreshing != published->refreshing) {
       publish(std::move(next));
     } else if (next.refresh_ms != published->refresh_ms) {

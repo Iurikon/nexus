@@ -1,144 +1,59 @@
-#define NOMINMAX
-#define WIN32_LEAN_AND_MEAN
-#include <windows.h>
-
 #include <nexus/workspace_files.h>
 
 #include <algorithm>
-#include <atomic>
-#include <climits>
-#include <cstddef>
-#include <cstring>
 #include <map>
-#include <memory>
+#include <utility>
+
+#include <nexus/config.h>
+
+#include "text_util.h"
+#include "workspace_handles.h"
 
 namespace nexus::app {
 namespace {
 
 namespace fs = std::filesystem;
 constexpr std::string_view bom = "\xEF\xBB\xBF";
-constexpr auto outside = "File is outside the workspace";
-constexpr auto open_error = "Could not open file";
-constexpr auto save_error = "Could not save file";
-constexpr auto changed = "File changed on disk";
-constexpr auto invalid_text = "File is not editable UTF-8 text";
-constexpr auto oversized = "File exceeds 2 MiB";
+constexpr auto kInvalidText = "File is not editable UTF-8 text";
 
-struct CloseHandleOnExit {
-  void operator()(void* handle) const { CloseHandle(handle); }
-};
-using Handle = std::unique_ptr<void, CloseHandleOnExit>;
-
-Handle file_handle(const fs::path& path, DWORD access, DWORD share, DWORD flags) {
-  const HANDLE handle = CreateFileW(path.c_str(), access, share, nullptr, OPEN_EXISTING, flags, nullptr);
-  return Handle(handle == INVALID_HANDLE_VALUE ? nullptr : handle);
-}
-
-bool valid_utf8(std::string_view text) {
-  return text.find('\0') == std::string_view::npos &&
-         (text.empty() || (text.size() <= INT_MAX &&
-          MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, text.data(),
-                              static_cast<int>(text.size()), nullptr, 0) > 0));
-}
-
-std::string utf8(const fs::path& path) {
-  const auto wide = path.generic_wstring();
-  if (wide.empty() || wide.size() > INT_MAX) return {};
-  const int count = static_cast<int>(wide.size());
-  const int size = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, wide.data(), count,
-                                       nullptr, 0, nullptr, nullptr);
-  if (!size) return {};
-  std::string text(size, '\0');
-  if (!WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, wide.data(), count,
-                           text.data(), size, nullptr, nullptr)) return {};
-  return text;
-}
-
-bool equal(std::wstring_view first, std::wstring_view second) {
-  return CompareStringOrdinal(first.data(), static_cast<int>(first.size()), second.data(),
-                              static_cast<int>(second.size()), TRUE) == CSTR_EQUAL;
-}
+bool valid_text(std::string_view text) { return text.find('\0') == text.npos && is_utf8(text); }
 
 std::optional<fs::path> safe_relative(std::string_view text) {
-  if (text.empty() || !valid_utf8(text) || text.find_first_of(":<>|\"?*") != text.npos)
-    return {};
-  fs::path path(std::u8string(text.begin(), text.end()));
+  if (text.empty() || !valid_text(text) || text.find_first_of(":<>|\"?*") != text.npos) return {};
+#ifndef _WIN32
+  // Nexus writes it as a separator, so the name could stand for another file.
+  if (text.find('\\') != text.npos) return {};
+#endif
+  fs::path path = path_from_utf8(text);
   path.make_preferred();
   if (path.has_root_path()) return {};
   for (const auto& component : path) {
-    const auto& name = component.native();
-    if (name.empty() || name.back() == L'.' || name.back() == L' ' ||
-        std::ranges::any_of(name, [](wchar_t c) { return c < 32; })) return {};
+    const auto name = path_to_utf8(component);
+    if (name.empty() || name.back() == '.' || name.back() == ' ' ||
+        std::ranges::any_of(name, [](unsigned char c) { return c < 32; })) return {};
   }
   return path;
 }
 
+// Refused on every system, so that a workspace works on all of them.
 bool device_name(const fs::path& path) {
   for (const auto& component : path) {
-    const auto& name = component.native();
-    auto device = std::wstring_view(name).substr(0, name.find(L'.'));
-    const auto last = device.find_last_not_of(L' ');
+    const auto name = path_to_utf8(component);
+    auto device = std::string_view(name).substr(0, name.find('.'));
+    const auto last = device.find_last_not_of(' ');
     device = device.substr(0, last == device.npos ? 0 : last + 1);
-    for (const auto* reserved : {L"CON", L"PRN", L"AUX", L"NUL", L"CONIN$", L"CONOUT$"}) {
-      if (equal(device, reserved)) return true;
+    for (const auto* reserved : {"CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"}) {
+      if (equal_ignoring_case(device, reserved)) return true;
     }
-    if (device.size() == 4 && (equal(device.substr(0, 3), L"COM") ||
-                              equal(device.substr(0, 3), L"LPT")) &&
-        std::wstring_view(L"0123456789¹²³").find(device.back()) != device.npos) return true;
+    const auto port = device.substr(0, 3);
+    if (!equal_ignoring_case(port, "COM") && !equal_ignoring_case(port, "LPT")) continue;
+    const auto number = device.substr(3);
+    if (number.size() == 1 && number.front() >= '0' && number.front() <= '9') return true;
+    for (const auto* digit : {"\xC2\xB9", "\xC2\xB2", "\xC2\xB3"}) {   // superscript 1, 2, 3
+      if (number == digit) return true;
+    }
   }
   return false;
-}
-
-fs::path final_path(HANDLE handle) {
-  const DWORD size = GetFinalPathNameByHandleW(handle, nullptr, 0, FILE_NAME_NORMALIZED);
-  if (!size) return {};
-  std::wstring name(size, L'\0');
-  const DWORD written = GetFinalPathNameByHandleW(handle, name.data(), size, FILE_NAME_NORMALIZED);
-  if (!written || written >= size) return {};
-  name.resize(written);
-  return fs::path(name);
-}
-
-std::string identity(HANDLE handle) {
-  FILE_ID_INFO info{};
-  if (!GetFileInformationByHandleEx(handle, FileIdInfo, &info, sizeof info)) return {};
-  return {reinterpret_cast<const char*>(&info), sizeof info};
-}
-
-bool regular(HANDLE handle) {
-  FILE_ATTRIBUTE_TAG_INFO info{};
-  return GetFileType(handle) == FILE_TYPE_DISK &&
-         GetFileInformationByHandleEx(handle, FileAttributeTagInfo, &info, sizeof info) &&
-         !(info.FileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_DEVICE));
-}
-
-std::optional<fs::path> contained(const fs::path& root, const fs::path& target,
-                                 const std::string& root_identity) {
-  if (root.empty() || target.empty()) return {};
-  const std::wstring_view base = root.native();
-  const std::wstring_view candidate = target.native();
-  if (candidate.size() < base.size() || !equal(base, candidate.substr(0, base.size()))) return {};
-  std::size_t offset = base.size();
-  if (candidate.size() > offset && base.back() != L'\\') {
-    if (candidate[offset++] != L'\\') return {};
-  }
-  const auto directory = file_handle(fs::path(candidate.substr(0, base.size())), FILE_READ_ATTRIBUTES,
-                                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                                    FILE_FLAG_BACKUP_SEMANTICS);
-  // Identity also disambiguates case-sensitive Windows directories.
-  if (!directory || identity(directory.get()) != root_identity) return {};
-  return fs::path(candidate.substr(offset));
-}
-
-const char* read_bytes(HANDLE handle, std::string& bytes) {
-  LARGE_INTEGER size{};
-  if (!GetFileSizeEx(handle, &size)) return open_error;
-  if (size.QuadPart > WorkspaceFiles::max_file_size) return oversized;
-  bytes.resize(static_cast<std::size_t>(size.QuadPart));
-  DWORD count = 0;
-  if (!ReadFile(handle, bytes.data(), static_cast<DWORD>(bytes.size()), &count, nullptr) ||
-      count != bytes.size()) return open_error;
-  return nullptr;
 }
 
 struct Line { std::string_view text, end; };
@@ -239,93 +154,16 @@ ToolResult report_error(std::string& error, const char* message) {
   return ToolResult::error;
 }
 
-bool guard_parents(const fs::path& path, const fs::path& workspace, std::vector<Handle>& guards) {
-  for (auto dir = path.parent_path(); dir.native().size() >= workspace.native().size();
-       dir = dir.parent_path()) {
-    auto hold = file_handle(dir, FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE,
-                            FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS);
-    FILE_ATTRIBUTE_TAG_INFO info{};
-    if (!hold || !GetFileInformationByHandleEx(hold.get(), FileAttributeTagInfo, &info, sizeof info) ||
-        (info.FileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) !=
-            FILE_ATTRIBUTE_DIRECTORY || dir != final_path(hold.get())) return false;
-    guards.push_back(std::move(hold));
-    if (dir == workspace) return true;
-  }
-  return false;
-}
-
-const char* replace_file(const fs::path& path, std::string_view bytes,
-                         const std::string& expected, std::string& saved_id) {
-  static std::atomic_uint serial = 0;
-  Handle temporary;
-  for (int attempt = 0; attempt < 32; ++attempt) {
-    const auto name = path.parent_path() / (L".nexus-save-" + std::to_wstring(GetCurrentProcessId()) +
-                                          L"-" + std::to_wstring(++serial) + L".tmp");
-    HANDLE file = CreateFileW(name.c_str(), GENERIC_WRITE | DELETE, 0, nullptr, CREATE_NEW,
-                              FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (file != INVALID_HANDLE_VALUE) {
-      temporary.reset(file);
-      break;
-    }
-    if (GetLastError() != ERROR_FILE_EXISTS) return save_error;
-  }
-  if (!temporary) return save_error;
-  const auto id = identity(temporary.get());
-
-  // POSIX rename keeps the verified, write-guarded destination open until
-  // after the atomic replacement.
-  const auto& destination = path.native();
-  const auto length = destination.size() * sizeof(wchar_t);
-  const auto size = std::max(sizeof(FILE_RENAME_INFO),
-                             offsetof(FILE_RENAME_INFO, FileName) + length + sizeof(wchar_t));
-  std::vector<std::byte> storage(size);
-  auto* rename = reinterpret_cast<FILE_RENAME_INFO*>(storage.data());
-  constexpr DWORD replace_existing = 0x1, posix_semantics = 0x2;
-  rename->Flags = replace_existing | posix_semantics;
-  rename->FileNameLength = static_cast<DWORD>(length);
-  std::memcpy(rename->FileName, destination.c_str(), length + sizeof(wchar_t));
-  DWORD written = 0;
-  const char* failure = save_error;
-  if (!id.empty() &&
-      WriteFile(temporary.get(), bytes.data(), static_cast<DWORD>(bytes.size()), &written, nullptr) &&
-      written == bytes.size() && FlushFileBuffers(temporary.get())) {
-    // Delete sharing is required by the rename. Verify the name again after
-    // flushing, so another process cannot swap it during the write unnoticed.
-    const auto current = file_handle(path, FILE_READ_ATTRIBUTES,
-                                     FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                                     FILE_FLAG_OPEN_REPARSE_POINT);
-    if (!current || identity(current.get()) != expected) {
-      failure = changed;
-    } else if (SetFileInformationByHandle(temporary.get(), FileRenameInfoEx, rename,
-                                          static_cast<DWORD>(size))) {
-      saved_id = id;
-      return nullptr;
-    }
-  }
-  FILE_DISPOSITION_INFO discard{TRUE};
-  SetFileInformationByHandle(temporary.get(), FileDispositionInfo, &discard, sizeof discard);
-  return failure;
-}
-
 }  // namespace
 
 bool WorkspaceFiles::set_workspace(const fs::path& path) {
-  fs::path root;
-  std::string root_id;
-  if (!path.empty()) {
-    auto handle = file_handle(path, FILE_READ_ATTRIBUTES,
-                              FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                              FILE_FLAG_BACKUP_SEMANTICS);
-    FILE_ATTRIBUTE_TAG_INFO info{};
-    if (handle && GetFileInformationByHandleEx(handle.get(), FileAttributeTagInfo, &info, sizeof info) &&
-        (info.FileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
-      root = final_path(handle.get());
-      root_id = identity(handle.get());
-    }
-  }
-  if (root == workspace_ && root_id == workspace_identity_) return false;
-  workspace_ = std::move(root);
-  workspace_identity_ = std::move(root_id);
+  return set_workspace(prepare_workspace_root(path));
+}
+
+bool WorkspaceFiles::set_workspace(const PreparedWorkspaceRoot& prepared) {
+  if (prepared.root == workspace_ && prepared.identity == workspace_identity_) return false;
+  workspace_ = prepared.root;
+  workspace_identity_ = prepared.identity;
   documents_.clear();
   snapshots_.clear();
   opened_path_.clear();
@@ -339,14 +177,11 @@ std::optional<std::size_t> WorkspaceFiles::find_document(std::string_view input)
   for (std::size_t i = 0; i < documents_.size(); ++i) {
     if (input == documents_[i].path || *relative == snapshots_[i].relative) return i;
   }
-  const auto handle = file_handle(workspace_ / *relative, FILE_READ_ATTRIBUTES,
-                                  FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, 0);
-  if (!handle) return {};
-  const auto final = final_path(handle.get());
-  if (!contained(workspace_, final, workspace_identity_)) return {};
-  const auto id = identity(handle.get());
+  const auto place = find_place(prepared_root(), *relative);
+  if (!place) return {};
   for (std::size_t i = 0; i < documents_.size(); ++i) {
-    if (final == snapshots_[i].final || (!id.empty() && id == snapshots_[i].identity)) return i;
+    if (place->final == snapshots_[i].final ||
+        (!place->identity.empty() && place->identity == snapshots_[i].identity)) return i;
   }
   return {};
 }
@@ -354,38 +189,36 @@ std::optional<std::size_t> WorkspaceFiles::find_document(std::string_view input)
 ToolResult WorkspaceFiles::open_file(std::string_view input, std::string& error) {
   error.clear();
   auto relative = safe_relative(input);
-  if (!relative) return report_error(error, outside);
-  if (device_name(*relative)) return report_error(error, invalid_text);
-  if (workspace_.empty()) return report_error(error, open_error);
-  const auto file = file_handle(workspace_ / *relative, GENERIC_READ, FILE_SHARE_READ, 0);
-  if (!file || !regular(file.get())) return report_error(error, open_error);
-  auto final = final_path(file.get());
-  auto canonical_relative = contained(workspace_, final, workspace_identity_);
-  if (!canonical_relative || canonical_relative->empty()) return report_error(error, outside);
-  const auto id = identity(file.get());
-  if (id.empty()) return report_error(error, open_error);
+  if (!relative) return report_error(error, kOutside);
+  if (device_name(*relative)) return report_error(error, kInvalidText);
+  if (workspace_.empty()) return report_error(error, kOpenError);
+  OpenedFile file;
+  if (const auto* failure = open_place(prepared_root(), *relative, file)) return report_error(error, failure);
+  auto& place = file.place;
+  if (place.identity.empty()) return report_error(error, kOpenError);
   for (std::size_t i = 0; i < snapshots_.size(); ++i) {
-    if (snapshots_[i].final == final || snapshots_[i].identity == id) {
+    if (snapshots_[i].final == place.final || snapshots_[i].identity == place.identity) {
       opened_path_ = documents_[i].path;
       return ToolResult::ok;
     }
   }
   std::string bytes;
-  if (const auto* failure = read_bytes(file.get(), bytes)) return report_error(error, failure);
-  if (!valid_utf8(bytes)) return report_error(error, invalid_text);
+  if (const auto* failure = file.read(bytes)) return report_error(error, failure);
+  if (!valid_text(bytes)) return report_error(error, kInvalidText);
 
-  auto display = utf8(*canonical_relative);
-  if (display.empty()) return report_error(error, open_error);
+  auto display = display_path(place.relative);
+  if (display.empty()) return report_error(error, kOpenError);
   opened_path_ = std::move(display);
   auto normal = normalized(bytes);
   documents_.push_back({opened_path_, normal});
-  snapshots_.push_back({std::move(*relative), std::move(final), std::move(bytes), std::move(normal), id});
+  snapshots_.push_back({std::move(*relative), std::move(place.final), std::move(bytes), std::move(normal),
+                        std::move(place.identity)});
   return ToolResult::ok;
 }
 
 bool WorkspaceFiles::edit_file(std::string_view input, std::string_view text) {
   const auto index = find_document(input);
-  if (!index || text.size() > max_file_size || !valid_utf8(text)) return false;
+  if (!index || text.size() > max_file_size || !valid_text(text)) return false;
   auto& document = documents_[*index];
   document.text = text.find('\r') == text.npos ? std::string(text) : normalized(text, false);
   document.dirty = document.text != snapshots_[*index].normal;
@@ -395,41 +228,22 @@ bool WorkspaceFiles::edit_file(std::string_view input, std::string_view text) {
 ToolResult WorkspaceFiles::save_file(std::string_view input, std::string& error) {
   error.clear();
   const auto index = find_document(input);
-  if (!index) return report_error(error, save_error);
+  if (!index) return report_error(error, kSaveError);
   auto& doc = documents_[*index];
   auto& snapshot = snapshots_[*index];
   if (!doc.dirty) return ToolResult::ok;
   const auto conflict = [&] {
     snapshot.conflicted = true;
-    return report_error(error, changed);
+    return report_error(error, kChanged);
   };
   if (snapshot.conflicted) return conflict();
   auto bytes = restore_endings(snapshot.bytes, doc.text);
-  if (bytes.size() > max_file_size) return report_error(error, oversized);
-
-  std::vector<Handle> guards;
-  if (!guard_parents(snapshot.final, workspace_, guards)) return conflict();
-  auto file = file_handle(workspace_ / snapshot.relative, GENERIC_READ | GENERIC_WRITE,
-                          FILE_SHARE_READ | FILE_SHARE_DELETE, 0);
-  if (!file) {
-    const DWORD failure = GetLastError();
-    if (failure == ERROR_FILE_NOT_FOUND || failure == ERROR_PATH_NOT_FOUND) return conflict();
-    return report_error(error, save_error);
-  }
-  const auto final = final_path(file.get());
-  if (!regular(file.get()) || final != snapshot.final ||
-      !contained(workspace_, final, workspace_identity_) ||
-      identity(file.get()) != snapshot.identity) return conflict();
-  std::string disk;
-  if (const auto* failure = read_bytes(file.get(), disk)) {
-    if (failure == oversized) return conflict();
-    return report_error(error, save_error);
-  }
-  if (disk != snapshot.bytes) return conflict();
+  if (bytes.size() > max_file_size) return report_error(error, kOversized);
 
   std::string id;
-  if (const auto* failure = replace_file(final, bytes, snapshot.identity, id)) {
-    if (failure == changed) return conflict();
+  if (const auto* failure = save_place(prepared_root(), snapshot.relative,
+                                       {{}, snapshot.final, snapshot.identity}, snapshot.bytes, bytes, id)) {
+    if (failure == kChanged) return conflict();
     return report_error(error, failure);
   }
   snapshot.identity = std::move(id);
@@ -442,18 +256,15 @@ ToolResult WorkspaceFiles::save_file(std::string_view input, std::string& error)
 ToolResult WorkspaceFiles::reload_file(std::string_view input, std::string& error) {
   error.clear();
   const auto index = find_document(input);
-  if (!index) return report_error(error, open_error);
+  if (!index) return report_error(error, kOpenError);
   auto& snapshot = snapshots_[*index];
-  auto file = file_handle(workspace_ / snapshot.relative, GENERIC_READ, FILE_SHARE_READ, 0);
-  if (!file || !regular(file.get())) return report_error(error, open_error);
-  const auto final = final_path(file.get());
-  const auto id = identity(file.get());
-  if (id.empty() || !contained(workspace_, final, workspace_identity_) || final != snapshot.final)
-    return report_error(error, outside);
+  OpenedFile file;
+  if (const auto* failure = open_place(prepared_root(), snapshot.relative, file)) return report_error(error, failure);
+  if (file.place.identity.empty() || file.place.final != snapshot.final) return report_error(error, kOutside);
   std::string bytes;
-  if (const auto* failure = read_bytes(file.get(), bytes)) return report_error(error, failure);
-  if (!valid_utf8(bytes)) return report_error(error, invalid_text);
-  snapshot.identity = id;
+  if (const auto* failure = file.read(bytes)) return report_error(error, failure);
+  if (!valid_text(bytes)) return report_error(error, kInvalidText);
+  snapshot.identity = std::move(file.place.identity);
   snapshot.normal = normalized(bytes);
   snapshot.bytes = std::move(bytes);
   documents_[*index].text = snapshot.normal;
@@ -481,7 +292,7 @@ ToolResult WorkspaceFiles::close_file(std::string_view input, std::optional<Dirt
                                       std::string& error) {
   error.clear();
   const auto index = find_document(input);
-  if (!index) return report_error(error, open_error);
+  if (!index) return report_error(error, kOpenError);
   if (documents_[*index].dirty) {
     if (!choice) return ToolResult::needs_decision;
     if (*choice == DirtyChoice::cancel) return ToolResult::cancelled;
@@ -494,36 +305,24 @@ ToolResult WorkspaceFiles::close_file(std::string_view input, std::optional<Dirt
 }
 
 std::vector<WorkspaceFiles::Entry> WorkspaceFiles::list(std::string_view input, std::string& error) const {
+  return list_directory(prepared_root(), input, error);
+}
+
+std::vector<WorkspaceFiles::Entry> list_directory(const PreparedWorkspaceRoot& root,
+                                                  std::string_view input, std::string& error) {
+  using Entry = WorkspaceFiles::Entry;
   error.clear();
   std::vector<Entry> entries;
   const auto relative = input.empty() ? std::optional<fs::path>{fs::path{}} : safe_relative(input);
-  if (!relative || device_name(*relative) || workspace_.empty()) {
-    error = outside;
+  if (!relative || device_name(*relative) || root.root.empty()) {
+    error = kOutside;
     return entries;
   }
-  const auto directory = relative->empty() ? workspace_ : workspace_ / *relative;
-  auto handle = file_handle(directory, FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE,
-                            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT);
-  FILE_ATTRIBUTE_TAG_INFO info{};
-  if (!handle || !GetFileInformationByHandleEx(handle.get(), FileAttributeTagInfo, &info, sizeof info) ||
-      (info.FileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) !=
-          FILE_ATTRIBUTE_DIRECTORY ||
-      !contained(workspace_, final_path(handle.get()), workspace_identity_)) {
-    error = open_error;
-    return entries;
-  }
-
-  std::error_code ec;
-  for (auto it = fs::directory_iterator(directory, ec); !ec && it != fs::directory_iterator();
-       it.increment(ec)) {
-    const auto name = utf8(it->path().filename());
-    const auto attributes = GetFileAttributesW(it->path().c_str());
-    if (name.empty() || attributes == INVALID_FILE_ATTRIBUTES ||
-        (attributes & FILE_ATTRIBUTE_REPARSE_POINT)) continue;
-    entries.push_back({name, input.empty() ? name : std::string(input) + '/' + name,
-                       (attributes & FILE_ATTRIBUTE_DIRECTORY) != 0});
-  }
-  if (ec) error = "Could not list folder";
+  const char* failure = list_place(root, *relative, [&](std::string name, bool directory) {
+    auto path = input.empty() ? name : std::string(input) + '/' + name;
+    entries.push_back({std::move(name), std::move(path), directory});
+  });
+  if (failure) error = failure;
   std::ranges::sort(entries, [](const Entry& a, const Entry& b) {
     return a.directory != b.directory ? a.directory : a.name < b.name;
   });

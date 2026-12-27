@@ -1,8 +1,6 @@
 // Done checks C1 to C15 of docs/design/nexus.md, and the rules under `nexus/cli_runner.h`.
 // No real provider, registry or network: a fake program, recorded streams and a made-up key.
-#define NOMINMAX
-#define WIN32_LEAN_AND_MEAN
-#include <windows.h>
+#include "platform_support.h"
 
 #include <doctest/doctest.h>
 #include <nexus/cli_runner.h>
@@ -63,11 +61,7 @@ bool contains(std::string_view text, std::string_view part) {
 long long ms_since(Clock::time_point t) {
   return std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - t).count();
 }
-std::string system_root() {
-  char buffer[MAX_PATH];
-  const DWORD n = GetEnvironmentVariableA("SystemRoot", buffer, sizeof buffer);
-  return {buffer, n};
-}
+std::string system_root() { return nexus_test::variable("SystemRoot"); }
 
 // A machine of its own in a temporary folder.
 struct Machine {
@@ -78,12 +72,12 @@ struct Machine {
   Machine() {
     static int count = 0;
     root = fs::temp_directory_path() /
-           ("nexus-cli-" + std::to_string(GetCurrentProcessId()) + "-" + std::to_string(++count));
+           ("nexus-cli-" + std::to_string(nexus_test::test_process_id()) + "-" + std::to_string(++count));
     fs::create_directories(root / "home");
     fs::create_directories(root / "local");
     host.home = root / "home";
     host.local_app_data = root / "local";
-    host.vars["SystemRoot"] = system_root();
+    nexus_test::add_base_env(host.vars);
     host.registry = [this](EnvScope scope, std::string_view name) -> std::optional<std::string> {
       const Env& from = scope == EnvScope::user ? user : machine;
       const auto it = from.find(std::string(name));
@@ -270,7 +264,7 @@ std::chrono::milliseconds patience(std::chrono::milliseconds limit) {
 // A machine on which every provider's program is fake_cli.
 struct Bench : Machine {
   fs::path log = root / "log";
-  fs::path workspace = root / L"work \u010D \u0161";
+  fs::path workspace = root / u8"work \u010D \u0161";
   Config config = all_three();
 
   Bench() {
@@ -281,7 +275,7 @@ struct Bench : Machine {
     use_fake(config);
   }
   static void use_fake(Config& c) {
-    for (auto& p : c.providers) p.exe = utf8(fs::path(NEXUS_FAKES) / "fake_cli.exe");
+    for (auto& p : c.providers) p.exe = utf8(nexus_test::fake_program("fake_cli"));
   }
   TurnRequest request(std::string provider, std::string prompt) const {
     TurnRequest r;
@@ -365,47 +359,78 @@ std::string everything(const std::vector<TurnEvent>& events) {
 TEST_CASE("C1 the newest complete VS Code extension wins, by number") {
   Machine m;
   const auto extensions = m.host.home / ".vscode" / "extensions";
+#ifdef _WIN32
+  const std::string plat = "-win32-x64";
+  const std::string other_plat = "-linux-x64";
   const fs::path claude_exe = "resources/native-binary/claude.exe";
-  for (const char* version : {"2.1.99", "2.1.357"})
-    write_file(extensions / ("anthropic.claude-code-" + std::string(version) + "-win32-x64") /
-               claude_exe);
-  write_file(extensions / ".anthropic.claude-code-2.9.9-win32-x64" / claude_exe);
-  write_file(extensions / "anthropic.claude-code-.2.9.9-win32-x64" / claude_exe);
-  write_file(extensions / "anthropic.claude-code-9.0.0-linux-x64" / claude_exe);
-  fs::create_directories(extensions / "anthropic.claude-code-3.0.0-win32-x64");
   const fs::path codex_exe = "bin/windows-x86_64/codex.exe";
-  write_file(extensions / "openai.chatgpt-26.9.51550-win32-x64" / codex_exe);
-  write_file(extensions / "openai.chatgpt-26.1218.3-win32-x64" / codex_exe);
+#elif defined(__APPLE__)
+#if defined(__aarch64__) || defined(__arm64__)
+  const std::string plat = "-darwin-arm64";
+  const fs::path codex_exe = "bin/macos-aarch64/codex";
+#else
+  const std::string plat = "-darwin-x64";
+  const fs::path codex_exe = "bin/macos-x86_64/codex";
+#endif
+  const std::string other_plat = "-linux-x64";
+  const fs::path claude_exe = "resources/native-binary/claude";
+#else
+  const std::string plat = "-linux-x64";
+  const std::string other_plat = "-win32-x64";
+  const fs::path claude_exe = "resources/native-binary/claude";
+  const fs::path codex_exe = "bin/linux-x86_64/codex";
+#endif
+  auto make_prog = [](const fs::path& p) {
+    write_file(p, "x");
+    nexus_test::make_executable(p);
+  };
+  for (const char* version : {"2.1.99", "2.1.357"})
+    make_prog(extensions / ("anthropic.claude-code-" + std::string(version) + plat) / claude_exe);
+  make_prog(extensions / (".anthropic.claude-code-2.9.9" + plat) / claude_exe);
+  make_prog(extensions / ("anthropic.claude-code-.2.9.9" + plat) / claude_exe);
+  make_prog(extensions / ("anthropic.claude-code-9.0.0" + other_plat) / claude_exe);
+  fs::create_directories(extensions / ("anthropic.claude-code-3.0.0" + plat));
+  make_prog(extensions / ("openai.chatgpt-26.9.51550" + plat) / codex_exe);
+  make_prog(extensions / ("openai.chatgpt-26.1218.3" + plat) / codex_exe);
 
   const auto c = status_of(all_three(), m, "claude");
   CHECK(c.available);
   CHECK(c.reason == "");
   CHECK(c.label == "Claude");
-  CHECK((c.exe == extensions / "anthropic.claude-code-2.1.357-win32-x64" / claude_exe));
+  CHECK((c.exe == extensions / ("anthropic.claude-code-2.1.357" + plat) / claude_exe));
   const auto x = status_of(all_three(), m, "codex");
   CHECK(x.available);
-  CHECK((x.exe == extensions / "openai.chatgpt-26.1218.3-win32-x64" / codex_exe));
+  CHECK((x.exe == extensions / ("openai.chatgpt-26.1218.3" + plat) / codex_exe));
 }
 
 TEST_CASE("C2 the path from the settings wins, and is not replaced when missing") {
   Machine m;
-  write_file(m.root / "bin" / "claude.exe");
+  const fs::path on_path = m.root / "bin" / nexus_test::program_filename("claude");
+  write_file(on_path, "x");
+  nexus_test::make_executable(on_path);
+#ifdef _WIN32
   m.host.vars["Path"] = utf8(m.root / "bin");
+#else
+  m.host.vars["PATH"] = utf8(m.root / "bin");
+#endif
   Config config = all_three();
 
-  config.providers[0].exe = utf8(m.root / "mine" / "tool.exe");
+  const fs::path mine = m.root / "mine" / nexus_test::program_filename("tool");
+  config.providers[0].exe = utf8(mine);
   auto s = status_of(config, m, "claude");
   CHECK_FALSE(s.available);
   CHECK(s.reason == "Executable not found: " + config.providers[0].exe);
 
-  write_file(m.root / "mine" / "tool.exe");
+  write_file(mine, "x");
+  nexus_test::make_executable(mine);
   s = status_of(config, m, "claude");
   CHECK(s.available);
-  CHECK((s.exe == m.root / "mine" / "tool.exe"));
+  CHECK((s.exe == mine));
 }
 
-TEST_CASE("C2 PATH: only .exe counts, and it comes before the extensions") {
+TEST_CASE("C2/C13 PATH: only runnable programs count, and PATH comes before extensions") {
   Machine m;
+#ifdef _WIN32
   write_file(m.root / "scripts" / "claude.cmd");
   write_file(m.root / "scripts" / "claude");
   write_file(m.root / "bin" / "claude.exe");
@@ -416,8 +441,23 @@ TEST_CASE("C2 PATH: only .exe counts, and it comes before the extensions") {
   const auto s = status_of(all_three(), m, "claude");
   CHECK(s.available);
   CHECK((s.exe == m.root / "bin" / "claude.exe"));
+#else
+  // C13: non-executable file in first PATH entry is skipped; executable in second wins.
+  const fs::path non_exec = m.root / "a" / "claude";
+  const fs::path exec_bin = m.root / "b" / "claude";
+  write_file(non_exec, "not executable");
+  nexus_test::set_file_mode(non_exec, 0644);
+  write_file(exec_bin, "executable");
+  nexus_test::make_executable(exec_bin);
+  m.host.vars["PATH"] = utf8(m.root / "a") + ":" + utf8(m.root / "b");
+  const auto s = status_of(all_three(), m, "claude");
+  CHECK(s.available);
+  CHECK((s.exe == exec_bin));
+#endif
 }
 
+#ifdef _WIN32
+// Windows-only: %LOCALAPPDATA%/OpenAI/Codex/bin install location.
 TEST_CASE("C2 Codex under local app data, newest file") {
   Machine m;
   const auto bin = m.host.local_app_data / "OpenAI" / "Codex" / "bin";
@@ -428,6 +468,7 @@ TEST_CASE("C2 Codex under local app data, newest file") {
   CHECK(s.available);
   CHECK((s.exe == bin / "aa" / "codex.exe"));
 }
+#endif
 
 TEST_CASE("C2 the other reasons, in order") {
   Machine m;
@@ -458,8 +499,14 @@ TEST_CASE("C3 where the key is found") {
   };
   for (const auto& c : cases) {
     Machine m;
-    write_file(m.root / "bin" / "claude.exe");
+    const fs::path claude_bin = m.root / "bin" / nexus_test::program_filename("claude");
+    write_file(claude_bin, "x");
+    nexus_test::make_executable(claude_bin);
+#ifdef _WIN32
     m.host.vars["Path"] = utf8(m.root / "bin");
+#else
+    m.host.vars["PATH"] = utf8(m.root / "bin");
+#endif
     if (c.process) m.host.vars["DEEPSEEK_API_KEY"] = c.process;
     if (c.user) m.user["DEEPSEEK_API_KEY"] = c.user;
     if (c.machine) m.machine["DEEPSEEK_API_KEY"] = c.machine;
@@ -478,13 +525,22 @@ TEST_CASE("C3 where the key is found") {
   }
 }
 
-TEST_CASE("find_secret ignores the case of process variables and allows no registry") {
+TEST_CASE("find_secret respects platform variable case rules and allows no registry") {
   HostEnv host;
   CHECK_FALSE(find_secret(host, "DEEPSEEK_API_KEY").has_value());
+#ifdef _WIN32
   host.vars["deepseek_api_key"] = kKey;
   const auto secret = find_secret(host, "DEEPSEEK_API_KEY");
   REQUIRE(secret.has_value());
   CHECK(secret->value == kKey);
+#else
+  host.vars["deepseek_api_key"] = kKey;
+  CHECK_FALSE(find_secret(host, "DEEPSEEK_API_KEY").has_value());
+  host.vars["DEEPSEEK_API_KEY"] = kKey;
+  const auto secret = find_secret(host, "DEEPSEEK_API_KEY");
+  REQUIRE(secret.has_value());
+  CHECK(secret->value == kKey);
+#endif
 }
 
 TEST_CASE("redact replaces every secret of 8 characters or more") {
@@ -522,14 +578,14 @@ TEST_CASE("C4 environment of claude keeps its login and drops every key") {
   Machine m;
   set_everything(m);
   m.host.vars["DEEPSEEK_API_KEY"] = kKey;
-  CHECK(child_environment(four(), "claude", m.host) ==
-        Env{{"SystemRoot", system_root()},
-            {"Path", "C:/bin"},
-            {"CLAUDE_CONFIG_DIR", "C:/user/claude"},
-            {"CLAUDE_CODE_OAUTH_TOKEN", "user-login"},
-            {"CLAUDE_CODE_GIT_BASH_PATH", "C:/git/bash.exe"},
-            {nexus_test::kAutoCompactWindowVar,
-             std::to_string(nexus_test::kClaudeAutoCompact)}});
+  Env expected{{"Path", "C:/bin"},
+               {"CLAUDE_CONFIG_DIR", "C:/user/claude"},
+               {"CLAUDE_CODE_OAUTH_TOKEN", "user-login"},
+               {"CLAUDE_CODE_GIT_BASH_PATH", "C:/git/bash.exe"},
+               {nexus_test::kAutoCompactWindowVar,
+                std::to_string(nexus_test::kClaudeAutoCompact)}};
+  nexus_test::add_base_env(expected);
+  CHECK(child_environment(four(), "claude", m.host) == expected);
 }
 
 TEST_CASE("C5 environment of deepseek has its service, key and own config folder") {
@@ -539,20 +595,21 @@ TEST_CASE("C5 environment of deepseek has its service, key and own config folder
   Env env = child_environment(four(), "deepseek", m.host);
   CHECK((from_utf8(env["CLAUDE_CONFIG_DIR"]) == m.data() / "providers" / "deepseek"));
   env.erase("CLAUDE_CONFIG_DIR");
-  CHECK(env == Env{{"SystemRoot", system_root()},
-                   {"Path", "C:/bin"},
-                   {"CLAUDE_CODE_GIT_BASH_PATH", "C:/git/bash.exe"},
-                   {"ANTHROPIC_BASE_URL", "https://api.deepseek.com/anthropic"},
-                   {"ANTHROPIC_AUTH_TOKEN", kKey},
-                   {"ANTHROPIC_MODEL", "deepseek-flash"},
-                   {"ANTHROPIC_DEFAULT_OPUS_MODEL", "deepseek-flash"},
-                   {"ANTHROPIC_DEFAULT_SONNET_MODEL", "deepseek-flash"},
-                   {"ANTHROPIC_DEFAULT_HAIKU_MODEL", "deepseek-flash"},
-                   {"CLAUDE_CODE_SUBAGENT_MODEL", "deepseek-flash"},
-                   {nexus_test::kAutoCompactWindowVar,
-                    std::to_string(nexus_test::kDeepSeekAutoCompact)},
-                   {nexus_test::kMaxContextTokensVar,
-                    std::to_string(nexus_test::kDeepSeekAutoCompact)}});
+  Env expected{{"Path", "C:/bin"},
+               {"CLAUDE_CODE_GIT_BASH_PATH", "C:/git/bash.exe"},
+               {"ANTHROPIC_BASE_URL", "https://api.deepseek.com/anthropic"},
+               {"ANTHROPIC_AUTH_TOKEN", kKey},
+               {"ANTHROPIC_MODEL", "deepseek-flash"},
+               {"ANTHROPIC_DEFAULT_OPUS_MODEL", "deepseek-flash"},
+               {"ANTHROPIC_DEFAULT_SONNET_MODEL", "deepseek-flash"},
+               {"ANTHROPIC_DEFAULT_HAIKU_MODEL", "deepseek-flash"},
+               {"CLAUDE_CODE_SUBAGENT_MODEL", "deepseek-flash"},
+               {nexus_test::kAutoCompactWindowVar,
+                std::to_string(nexus_test::kDeepSeekAutoCompact)},
+               {nexus_test::kMaxContextTokensVar,
+                std::to_string(nexus_test::kDeepSeekAutoCompact)}};
+  nexus_test::add_base_env(expected);
+  CHECK(env == expected);
 }
 
 TEST_CASE("C5 without a model no model variable is set") {
@@ -562,20 +619,25 @@ TEST_CASE("C5 without a model no model variable is set") {
   Env env = child_environment(four(), "other", m.host);
   CHECK((from_utf8(env["CLAUDE_CONFIG_DIR"]) == m.data() / "providers" / "other"));
   env.erase("CLAUDE_CONFIG_DIR");
-  CHECK(env == Env{{"SystemRoot", system_root()},
-                   {"Path", "C:/bin"},
-                   {"CLAUDE_CODE_GIT_BASH_PATH", "C:/git/bash.exe"},
-                   {"ANTHROPIC_BASE_URL", "https://other.invalid"},
-                   {"ANTHROPIC_AUTH_TOKEN", kKey}});
+  Env expected{{"Path", "C:/bin"},
+               {"CLAUDE_CODE_GIT_BASH_PATH", "C:/git/bash.exe"},
+               {"ANTHROPIC_BASE_URL", "https://other.invalid"},
+               {"ANTHROPIC_AUTH_TOKEN", kKey}};
+  nexus_test::add_base_env(expected);
+  CHECK(env == expected);
 }
 
-TEST_CASE("C6 environment of codex, with the key's name in lower case") {
+TEST_CASE("C6 environment of codex drops provider keys") {
   Machine m;
   set_everything(m);
+#ifdef _WIN32
   m.host.vars["deepseek_api_key"] = kKey;
-  CHECK(child_environment(four(), "codex", m.host) == Env{{"SystemRoot", system_root()},
-                                                          {"Path", "C:/bin"},
-                                                          {"CODEX_HOME", "C:/user/codex"}});
+#else
+  m.host.vars["DEEPSEEK_API_KEY"] = kKey;
+#endif
+  Env expected{{"Path", "C:/bin"}, {"CODEX_HOME", "C:/user/codex"}};
+  nexus_test::add_base_env(expected);
+  CHECK(child_environment(four(), "codex", m.host) == expected);
 }
 
 // ---- arguments ----
@@ -1069,9 +1131,10 @@ TEST_CASE("C9c a key or program that goes missing between discovery and start") 
   Bench b;
   b.host.vars.erase("DEEPSEEK_API_KEY");
   b.user["DEEPSEEK_API_KEY"] = kKey;     // the registry can change while a runner lives
-  const auto program = b.root / "own" / "claude.exe";
+  const auto program = b.root / "own" / nexus_test::program_filename("claude");
   fs::create_directories(program.parent_path());
-  fs::copy_file(fs::path(NEXUS_FAKES) / "fake_cli.exe", program);
+  fs::copy_file(nexus_test::fake_program("fake_cli"), program);
+  nexus_test::make_executable(program);
   b.config.providers[0].exe = utf8(program);
   CHECK(status_of(b.config, b, "deepseek").available);
   CHECK(status_of(b.config, b, "claude").available);
@@ -1220,14 +1283,19 @@ TEST_CASE("C9b unsafe Claude service ids are refused before env or process setup
   CHECK_FALSE(fs::exists(b.data() / "providers"));
 }
 
-TEST_CASE("C9c an explicit non-exe override is unavailable in discovery and start") {
+TEST_CASE("C9c an explicit non-runnable override is unavailable in discovery and start") {
   Bench b;
   const fs::path script = b.root / "claude.cmd";
   write_file(script, "@exit /b 0\n");
+  nexus_test::set_file_mode(script, 0644);
   b.config.providers[0].exe = utf8(script);
   const auto status = status_of(b.config, b, "claude");
   CHECK_FALSE(status.available);
+#ifdef _WIN32
   CHECK(status.reason == "Only .exe files can be started");
+#else
+  CHECK(status.reason == "This file cannot be started: " + utf8(script));
+#endif
 
   CliTurnRunner runner(b.config, b.host);
   runner.start(1, b.request("claude", "hello"));
@@ -1332,7 +1400,7 @@ TEST_CASE("C13 warnings on stderr do not spoil a good result") {
 
 TEST_CASE("C14 destroying the runner ends running turns") {
   Bench b;
-  std::vector<HANDLE> children;
+  std::vector<unsigned long> children;
   long long start_ms = 0, destroy_ms = 0;
   {
     CliTurnRunner runner(b.config, b.host);
@@ -1340,9 +1408,7 @@ TEST_CASE("C14 destroying the runner ends running turns") {
     runner.start(1, b.request("claude", "#fake hang"));
     runner.start(2, b.request("codex", "#fake hang"));
     start_ms = ms_since(began);
-    for (const auto& log : b.logs(2))
-      if (const HANDLE h = OpenProcess(SYNCHRONIZE | PROCESS_TERMINATE, FALSE, log["pid"]))
-        children.push_back(h);
+    for (const auto& log : b.logs(2)) children.push_back(log["pid"].get<unsigned long>());
     const auto leaving = Clock::now();
     // The runner ends here.
     destroy_ms = -std::chrono::duration_cast<std::chrono::milliseconds>(leaving.time_since_epoch())
@@ -1351,12 +1417,11 @@ TEST_CASE("C14 destroying the runner ends running turns") {
   destroy_ms += std::chrono::duration_cast<std::chrono::milliseconds>(
                     Clock::now().time_since_epoch()).count();
   int alive = 0;
-  for (const HANDLE h : children) {
-    if (WaitForSingleObject(h, 0) == WAIT_TIMEOUT) {
+  for (const unsigned long pid : children) {
+    if (!nexus_test::wait_process_gone(pid, 500ms)) {
       ++alive;
-      TerminateProcess(h, 98);
+      nexus_test::kill_process(pid);
     }
-    CloseHandle(h);
   }
   REQUIRE(children.size() == 2);
   CHECK(start_ms < 500);                 // start returns at once
@@ -1375,7 +1440,7 @@ TEST_CASE("C15 one end for each turn, and no schema file is left") {
   for (const auto& log : logs) {
     const auto file = from_utf8(log["schema_file"].get<std::string>());
     CHECK((file.parent_path() == b.data() / "tmp"));
-    CHECK(file.filename().string().starts_with(std::to_string(GetCurrentProcessId()) + "-"));
+    CHECK(file.filename().string().starts_with(std::to_string(nexus_test::test_process_id()) + "-"));
     CHECK(log["schema_text"] == kSchema);
   }
   runner.cancel(2);
@@ -1488,4 +1553,40 @@ TEST_CASE("R9 the runner marks a lost Claude session only when a resume was requ
     CHECK(end.outcome == TurnOutcome::failed);
     CHECK_FALSE(end.session_lost);
   }
+}
+
+// docs/design/parallel-offices.md §4.4 and H16.
+TEST_CASE("H16 concurrent Codex runners with turn 1 get separate schema files") {
+  Bench b;
+  auto first = b.request("codex", "#fake hang\nfirst office");
+  auto second = b.request("codex", "#fake hang\nsecond office");
+  second.schema = R"({"type":"object","title":"second office schema"})";
+  std::vector<fs::path> paths;
+  {
+    CliTurnRunner a(b.config, b.host), other(b.config, b.host);
+    a.start(1, first);
+    // Let the first fake read its file before starting the second. Its hang
+    // keeps the file live and makes a reuse of its name observable.
+    REQUIRE(b.logs(1, 2s).size() == 1);
+    other.start(1, second);
+    const auto logs = b.logs(2, 2s);
+    REQUIRE(logs.size() == 2);
+    for (const auto& log : logs) {
+      const auto prompt = log.at("stdin").get<std::string>();
+      CAPTURE(prompt);
+      REQUIRE((prompt == first.prompt || prompt == second.prompt));
+      const auto& expected = prompt == first.prompt ? first.schema : second.schema;
+      const auto path = from_utf8(log.at("schema_file").get<std::string>());
+      CHECK(path.parent_path() == b.data() / "tmp");
+      CHECK(path.filename().string().starts_with(std::to_string(nexus_test::test_process_id()) + "-1-"));
+      CHECK(path.extension() == ".json");
+      CHECK(fs::is_regular_file(path));
+      CHECK(log.at("schema_text") == expected);
+      paths.push_back(path);
+    }
+    CHECK(paths[0] != paths[1]);
+  }
+  CHECK_FALSE(fs::exists(paths[0]));
+  CHECK_FALSE(fs::exists(paths[1]));
+  CHECK(b.files_in_tmp() == 0);
 }

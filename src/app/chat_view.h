@@ -1,6 +1,7 @@
 #pragma once
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include <nexus/session.h>
 
@@ -13,6 +14,8 @@ struct ComposerView {
 };
 ComposerView composer_view(const Continuation&, RunStatus shown, bool busy, bool has_prompt,
                            std::string_view provider_label, std::string_view target_workspace);
-std::string history_detail(const RunInfo&, std::string_view selected_workspace);
+// selected_folders: of the selected workspace, if it has more than one.
+std::string history_detail(const RunInfo&, std::string_view selected_workspace,
+                           const std::vector<WorkspaceFolder>& selected_folders = {});
 
 }  // namespace nexus::app

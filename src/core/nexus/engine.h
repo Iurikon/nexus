@@ -13,6 +13,8 @@ struct RunRequest {
   std::string parent, context, resume_note;
   std::map<std::string, ModelInfo> models;
   std::string replay_notice;
+  std::vector<WorkspaceFolder> folders;
+  std::string workspace_file;              // only for the run_started event
 };
 
 struct EngineDeps {

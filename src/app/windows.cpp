@@ -5,6 +5,7 @@
 
 #include <app/agent_windows.h>
 #include <app/markdown_view.h>
+#include <app/office_ids.h>
 #include <app/theme.h>
 
 namespace nexus::app {
@@ -248,8 +249,13 @@ void AgentWindows::open_activity(const RunState& run, std::string_view agent, bo
   focus_output_ |= focus;
 }
 
+void AgentWindows::take_windows(const AgentWindows& other) {
+  output_open_ = other.output_open_ || focus_output_;
+  subagents_open_ = other.subagents_open_ || focus_subagents_;
+}
+
 void AgentWindows::draw(const RunState& run, const Config& config, std::int64_t now_ms,
-                        std::string& selected) {
+                        std::string& selected, int slot) {
   sync_run(run);
   if (output_open_) {
     ImGui::SetNextWindowSize({px(408), px(460)}, ImGuiCond_FirstUseEver);
@@ -257,6 +263,7 @@ void AgentWindows::draw(const RunState& run, const Config& config, std::int64_t 
     focus_output_ = false;
     if (ImGui::Begin(activity_window, &output_open_,
                      ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoFocusOnAppearing)) {
+      const OfficeIds ids(slot);
       decorate_panel();
       output(run, config);
     }
@@ -267,6 +274,7 @@ void AgentWindows::draw(const RunState& run, const Config& config, std::int64_t 
     if (focus_subagents_) ImGui::SetNextWindowFocus();
     focus_subagents_ = false;
     if (ImGui::Begin("Running Subagents", &subagents_open_, ImGuiWindowFlags_NoCollapse)) {
+      const OfficeIds ids(slot);
       decorate_panel();
       subagents(run, config, now_ms, selected);
     }

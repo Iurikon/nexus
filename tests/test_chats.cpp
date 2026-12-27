@@ -3,9 +3,7 @@
 // Expected values come from the design. Children are the ManualRunner or tests/fakes/fake_cli.
 #include <doctest/doctest.h>
 
-#define NOMINMAX
-#define WIN32_LEAN_AND_MEAN
-#include <windows.h>
+#include "platform_support.h"
 
 #include <algorithm>
 #include <atomic>
@@ -241,7 +239,9 @@ struct Machine {
   Machine() {
     static int count = 0;
     root = fs::temp_directory_path() /
-           ("nexus-chats-" + std::to_string(GetCurrentProcessId()) + "-" + std::to_string(++count));
+           ("nexus-chats-" + std::to_string(nexus_test::test_process_id()) + "-" + std::to_string(++count));
+    fs::create_directories(root);
+    root = fs::canonical(root);  // the temporary folder can be reached through a link
     local = root / "local";
     home = root / "home";
     log = root / "log";
@@ -250,7 +250,7 @@ struct Machine {
     for (const fs::path& folder : {local, home, log, work, other}) fs::create_directories(folder);
     host.home = home;
     host.local_app_data = local;
-    host.vars["SystemRoot"] = "C:\\Windows";
+    nexus_test::add_base_env(host.vars);
     host.vars["NEXUS_FAKE_LOG"] = utf8(log);
     host.registry = [](EnvScope, std::string_view) -> std::optional<std::string> {
       return std::nullopt;
@@ -272,7 +272,7 @@ struct Machine {
       providers.push_back(
           json{{"id", id},
                {"enabled", std::find(enabled.begin(), enabled.end(), id) != enabled.end()},
-               {"exe", utf8(fs::path(NEXUS_FAKES) / "fake_cli.exe")}});
+               {"exe", utf8(nexus_test::fake_program("fake_cli"))}});
     }
     write_file(data() / "config.json",
                json{{"schema", 1}, {"revision", 1}, {"lead", lead}, {"providers", providers}}
@@ -396,7 +396,7 @@ struct EngineRig {
       providers.push_back(provider);
     }
     request.prompt = "Continue it";
-    request.workspace = "C:/work";
+    request.workspace = nexus_test::absolute_text("work");
     request.lead_provider = "claude";
     request.lead_session = "old-session";
     request.context = "User: First prompt\nAnswer (done): First answer";
@@ -715,7 +715,7 @@ TEST_CASE("R5 broken, cyclic, traversing and very long chains load and end witho
 TEST_CASE("R6 a missing chat folder gives none, the path in the reason, and submit starts nothing") {
   Machine m;
   m.write_settings({"claude"});
-  const std::string stored = canonical_utf8(m.root) + "\\work";
+  const std::string stored = utf8(fs::canonical(m.root) / "work");
   fs::remove_all(m.work);
   const std::string id = "20261224-010000-2001";
   write_saved_run(m.runs(), id, "", "Old question", stored, "s-1", "Old answer", kStart);
@@ -1201,4 +1201,162 @@ TEST_CASE("R14 a key in an earlier prompt is in no file and not in the context")
     CAPTURE(utf8(path));
     CHECK_FALSE(has(read_file(path), key));
   }
+}
+
+namespace {
+struct MultiChat {
+  Machine machine;
+  const std::string id = "20261224-010000-6a00";
+  const std::string old_session = "saved-multi-chat";
+  const fs::path file = machine.root / "work.code-workspace";
+  std::vector<ManualRunner*> runners;
+
+  MultiChat() { machine.write_settings({"claude"}); }
+
+  WorkspaceFolder a() const { return {"work", utf8(machine.work)}; }
+  WorkspaceFolder b() const { return {"other", utf8(machine.other)}; }
+
+  void record(bool multi) {
+    write_saved_run(machine.runs(), id, "", "Original question", a().path,
+                    old_session, "Original answer", kStart, true, false);
+    if (!multi) return;
+
+    write_file(file, R"({"folders":[{"path":"work"},{"path":"other"}]})");
+    const auto path = machine.runs() / id / "events.jsonl";
+    const auto bytes = read_file(path);
+    const auto end = bytes.find('\n');
+    REQUIRE(end != std::string::npos);
+    auto start = json::parse(bytes.substr(0, end));
+    start["folders"] = {{{"name", "work"}, {"path", a().path}},
+                        {{"name", "other"}, {"path", b().path}}};
+    start["workspace_file"] = utf8(file);
+    write_file(path, start.dump() + bytes.substr(end));
+  }
+
+  SessionOptions options(const fs::path& selection) {
+    auto options = options_with_runner(machine, runners);
+    options.workspace = utf8(selection);
+    return options;
+  }
+
+  void open(Session& session) const {
+    std::string error;
+    REQUIRE_MESSAGE(session.open_run(id, error), error);
+  }
+
+  TurnRequest follow(Session& session) {
+    machine.now += 5000;
+    auto submit = submit_request("Follow up", "");
+    submit.continue_conversation = true;
+    std::string error;
+    REQUIRE_MESSAGE(session.submit(submit, error), error);
+    REQUIRE(wait_starts(session, machine, runners, 1));
+    auto* runner = runner_with_calls(runners);
+    REQUIRE(runner != nullptr);
+    const auto call = runner->calls.back();
+    runner->finish(call.id, TurnOutcome::ok, plan_reply("Follow-up answer"));
+    REQUIRE(run_to_end(session, machine));
+    return call.request;
+  }
+};
+}  // namespace
+
+TEST_CASE("multi-root S13 a plain-folder chat resumes with a newly added workspace root") {
+  MultiChat chat;
+  chat.record(false);
+  Session session(chat.options(chat.machine.work));
+  chat.open(session);
+  std::string error;
+  REQUIRE_MESSAGE(session.add_folder(chat.b().path, error), error);
+  const auto folders = std::vector<WorkspaceFolder>{chat.a(), chat.b()};
+  CHECK(session.continuation().mode == ContinueMode::resume);
+  CHECK(session.continuation().folders == folders);
+  CHECK(session.target_folders() == folders);
+  const auto turn = chat.follow(session);
+  CHECK(turn.session == chat.old_session);
+  CHECK(turn.folders == folders);
+  CHECK(same_text(path_to_utf8(turn.workspace), chat.a().path));
+}
+
+TEST_CASE("multi-root S14 removing an extra root resumes but removing the old main root replays") {
+  MultiChat chat;
+  chat.record(true);
+  Session session(chat.options(chat.file));
+  chat.open(session);
+  REQUIRE(session.run().folders.size() == 2);
+  bool replay = false;
+  SUBCASE("remove the old extra folder") {}
+  SUBCASE("remove the old working directory") { replay = true; }
+  const auto remaining = replay ? chat.b() : chat.a();
+  std::string error;
+  REQUIRE_MESSAGE(session.remove_folder(replay ? chat.a().path : chat.b().path, error), error);
+  const auto continuation = session.continuation();
+  CHECK(continuation.mode == (replay ? ContinueMode::replay : ContinueMode::resume));
+  CHECK(same_text(continuation.workspace, remaining.path));
+  CHECK((session.target_folders() == std::vector<WorkspaceFolder>{remaining}));
+  if (replay) {
+    CHECK(continuation.reason ==
+          "The main folder of this chat is no longer in the workspace. The earlier messages are sent as text.");
+  }
+  const auto turn = chat.follow(session);
+  CHECK(turn.session == (replay ? "" : chat.old_session));
+  CHECK(turn.folders.empty());
+  CHECK(same_text(path_to_utf8(turn.workspace), remaining.path));
+  if (replay) CHECK(has(turn.prompt, "Original question"));
+}
+
+TEST_CASE("multi-root S15 history uses its recorded roots and handles each missing root") {
+  MultiChat chat;
+  chat.record(true);
+  const auto third = chat.machine.root / "third";
+  fs::create_directory(third);
+  auto expected = std::vector<WorkspaceFolder>{chat.a(), chat.b()};
+  std::string reason;
+  ContinueMode mode = ContinueMode::resume;
+  SUBCASE("both recorded folders still exist") {}
+  SUBCASE("the extra recorded folder vanished") {
+    REQUIRE(fs::remove(chat.machine.other));
+    expected = {chat.a()};
+    reason = "Folder not found, agents cannot use it: " + chat.b().path;
+  }
+  SUBCASE("the old main folder vanished") {
+    REQUIRE(fs::remove(chat.machine.other));
+    REQUIRE(fs::remove(chat.machine.work));
+    mode = ContinueMode::none;
+    reason = "The folder of this chat does not exist: " + chat.a().path;
+  }
+  Session session(chat.options(third));
+  chat.open(session);
+  CHECK(session.continuation().mode == mode);
+  CHECK(session.continuation().reason == reason);
+  CHECK(same_text(session.workspace(), utf8(third)));
+  if (mode == ContinueMode::resume) {
+    CHECK(session.target_folders() == expected);
+    const auto turn = chat.follow(session);
+    CHECK(turn.session == chat.old_session);
+    CHECK(same_text(path_to_utf8(turn.workspace), chat.a().path));
+    CHECK(turn.folders == (expected.size() == 2 ? expected : std::vector<WorkspaceFolder>{}));
+    CHECK(same_text(session.workspace(), utf8(third)));
+  } else {
+    CHECK_FALSE(session.can_continue());
+    CHECK(total_starts(chat.runners) == 0);
+  }
+}
+
+TEST_CASE("multi-root S16 legacy history with neither workspace key still resumes as one folder") {
+  MultiChat chat;
+  chat.record(false);
+  Session session(chat.options(chat.machine.other));
+  const auto history = session.history();
+  REQUIRE(history.size() == 1);
+  CHECK(history.front().folders.empty());
+  chat.open(session);
+  CHECK(session.run().folders.empty());
+  CHECK(session.run().workspace_file.empty());
+  CHECK(session.continuation().mode == ContinueMode::resume);
+  CHECK((session.target_folders() == std::vector<WorkspaceFolder>{chat.a()}));
+  const auto turn = chat.follow(session);
+  CHECK(turn.session == chat.old_session);
+  CHECK(turn.folders.empty());
+  CHECK(same_text(path_to_utf8(turn.workspace), chat.a().path));
 }

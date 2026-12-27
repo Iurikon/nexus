@@ -1,5 +1,6 @@
 #include <nexus/git.h>
 
+#include "platform.h"
 #include "text_util.h"
 
 #include <algorithm>
@@ -7,6 +8,8 @@
 #include <charconv>
 #include <climits>
 #include <optional>
+
+#include <nexus/config.h>
 
 namespace nexus {
 namespace {
@@ -213,15 +216,18 @@ bool relative_path(std::string_view path) {
   return true;
 }
 
-std::string upper(std::string text) {
+// As upper case where the system ignores the case of variable names.
+std::string variable_key(std::string text) {
+#ifdef _WIN32
   for (char& c : text)
     if (c >= 'a' && c <= 'z') c = static_cast<char>(c - 'a' + 'A');
+#endif
   return text;
 }
 
 fs::path canonical_path(const fs::path& path) {
   std::error_code error;
-  auto result = fs::weakly_canonical(path, error);
+  auto result = weakly_real_path(path, error);
   return error ? path.lexically_normal() : result;
 }
 
@@ -230,9 +236,7 @@ bool within(const fs::path& base, const fs::path& path) {
   auto part = path.begin();
   for (const auto& parent : base) {
     if (parent.empty()) continue;
-    if (part == path.end() ||
-        !equal_ignoring_case(utf8_from_wide(parent.native()), utf8_from_wide(part->native())))
-      return false;
+    if (part == path.end() || !same_path_part(parent, *part)) return false;
     ++part;
   }
   return true;
@@ -290,6 +294,21 @@ bool parse_git_branches(std::string_view bytes, std::vector<GitBranch>& out) {
     bytes.remove_prefix(1);
     parsed.push_back({std::string(f[0]), std::string(f[1]), std::string(f[3]), f[2] == "*",
                       std::string(f[4])});
+  }
+  out = std::move(parsed);
+  return true;
+}
+
+bool parse_git_tags(std::string_view bytes, std::vector<GitTag>& out) {
+  std::vector<GitTag> parsed;
+  while (!bytes.empty()) {
+    std::array<std::string_view, 3> f;
+    if (parsed.size() == kGitMaxTags || !fields(bytes, '\0', f) || !bytes.starts_with('\n') ||
+        f[0].empty() || f[1].empty() || std::ranges::any_of(f, [](std::string_view field) {
+          return field.find('\n') != field.npos || field.find('\r') != field.npos;
+        })) return false;
+    bytes.remove_prefix(1);
+    parsed.push_back({std::string(f[0]), std::string(f[1]), std::string(f[2].empty() ? f[1] : f[2])});
   }
   out = std::move(parsed);
   return true;
@@ -402,6 +421,36 @@ bool valid_git_branch_name(std::string_view name) {
   return !name.empty() && !name.starts_with('.') && !name.ends_with(".lock");
 }
 
+bool valid_git_tag_name(std::string_view name) { return valid_git_branch_name(name); }
+
+namespace {
+using Version = std::array<int, 3>;
+
+std::optional<Version> tag_version(std::string_view name) {
+  Version version{};
+  for (std::size_t i = 0; i < version.size(); ++i) {
+    std::string_view part;
+    if (i + 1 == version.size()) part = name;
+    else if (!take(name, '.', part)) return std::nullopt;
+    if (part.empty() || part.size() > 9 || (part.size() > 1 && part.front() == '0') ||
+        !std::ranges::all_of(part, [](char c) { return c >= '0' && c <= '9'; }) ||
+        !number(part, version[i])) return std::nullopt;
+  }
+  return version;
+}
+}  // namespace
+
+bool is_version_tag(std::string_view name) { return tag_version(name).has_value(); }
+
+std::string suggested_git_tag(const std::vector<GitTag>& tags) {
+  Version latest{};
+  for (const auto& tag : tags) {
+    if (const auto version = tag_version(tag.name)) latest = std::max(latest, *version);
+  }
+  return std::to_string(latest[0]) + "." + std::to_string(latest[1]) + "." +
+         std::to_string(latest[2] + 1);
+}
+
 std::string check_git_action(const GitAction& action) {
   switch (action.op) {
     case GitOp::stage:
@@ -414,6 +463,17 @@ std::string check_git_action(const GitAction& action) {
     case GitOp::create_branch:
     case GitOp::switch_branch:
       if (!valid_git_branch_name(action.text)) return "That is not a valid branch name.";
+      break;
+    case GitOp::create_tag:
+    case GitOp::push_tag:
+      if (!valid_git_tag_name(action.text)) return "That is not a valid tag name.";
+      if (action.op == GitOp::create_tag) {
+        if (action.oid.empty()) return "There is no commit yet.";
+      } else {
+        if (action.remote.empty() || action.remote.starts_with('-') ||
+            action.remote.find('\0') != action.remote.npos) return "Choose a remote.";
+        if (action.oid.empty()) return "Choose a tag.";
+      }
       break;
     case GitOp::commit:
       if (trim(action.text).empty()) return "Enter a commit message.";
@@ -457,6 +517,12 @@ std::vector<std::vector<std::string>> git_action_args(const GitAction& action) {
     case GitOp::commit: return {{"commit", "-q", "--cleanup=whitespace", "-F", "-"}};
     case GitOp::create_branch: return {{"switch", "--no-track", "-c", action.text}};
     case GitOp::switch_branch: return {{"switch", "--no-guess", "--", action.text}};
+    case GitOp::create_tag: return {{"tag", "--no-sign", "--", action.text, action.oid}};
+    case GitOp::push_tag: {
+      const auto ref = "refs/tags/" + action.text;
+      return {{"push", "--porcelain", "--no-progress", "--no-follow-tags", "--",
+               action.remote, ref + ":" + ref}};
+    }
     case GitOp::fetch: return {{"fetch", "--no-progress"}};
     case GitOp::pull:
       return {{"fetch", "--no-progress"}, {"merge", "--ff-only", "--no-autostash", "--no-stat",
@@ -488,14 +554,14 @@ std::vector<std::string> git_diff_args(const DiffRequest& request) {
 
 fs::path find_git(const std::map<std::string, std::string>& vars, const fs::path& workspace) {
   const auto path = std::ranges::find_if(vars, [](const auto& var) {
-    return upper(var.first) == "PATH";
+    return same_variable_name(var.first, "PATH");
   });
   if (path == vars.end()) return {};
   const auto base = workspace.empty() ? workspace : canonical_path(workspace);
   std::string_view entries = path->second;
   while (!entries.empty()) {
     std::string_view entry;
-    if (!take(entries, ';', entry)) {
+    if (!take(entries, kPathListSeparator, entry)) {
       entry = entries;
       entries = {};
     }
@@ -503,11 +569,10 @@ fs::path find_git(const std::map<std::string, std::string>& vars, const fs::path
     if (entry.size() >= 2 && entry.starts_with('"') && entry.ends_with('"'))
       entry = entry.substr(1, entry.size() - 2);
     if (entry.empty() || entry.find('\0') != entry.npos) continue;
-    const fs::path dir(wide_from_utf8(entry));
+    const fs::path dir = path_from_utf8(entry);
     if (!dir.is_absolute() || within(base, canonical_path(dir))) continue;
-    auto exe = dir / L"git.exe";
-    std::error_code error;
-    if (fs::is_regular_file(exe, error) && !within(base, canonical_path(exe))) return exe;
+    auto exe = dir / program_name("git");
+    if (is_program(exe) && !within(base, canonical_path(exe))) return exe;
   }
   return {};
 }
@@ -524,12 +589,12 @@ std::map<std::string, std::string> git_environment(const std::map<std::string, s
       {"NoDefaultCurrentDirectoryInExePath", "1"}};
   auto result = settings;
   for (const auto& [key, value] : vars) {
-    const auto name = upper(key);
+    const auto name = variable_key(key);
     if (name.starts_with("GIT_") && !name.starts_with("GIT_SSL_") &&
         !name.starts_with("GIT_PROXY_SSL_") && std::ranges::find(allowed, name) == allowed.end())
       continue;
     if (std::ranges::any_of(settings, [&](const auto& setting) {
-          return upper(setting.first) == name;
+          return variable_key(setting.first) == name;
         })) continue;
     result.emplace(key, value);
   }
@@ -560,7 +625,13 @@ GitError explain_git_failure(GitOp op, const ProcessExit& exit, std::string_view
                    "Git does not know your name and email. Set them in the Terminal tab, then commit again.");
   if (op == GitOp::push && has("[rejected]"))
     return failure(Kind::rejected, "The remote has commits you do not have. Pull first, then push again.");
-  if (op == GitOp::push && has("[remote rejected]"))
+  if (op == GitOp::create_tag && has("already exists"))
+    return failure(Kind::exists, "There is already a tag with this name.");
+  if (op == GitOp::push_tag && has("[rejected]") && has("already exists"))
+    return failure(Kind::exists, "The remote already has another tag with this name. Choose the next version.");
+  if (op == GitOp::push_tag && exit.code == 0 && has("[up to date]"))
+    return {Kind::exists, "The remote already has this tag. Nothing was pushed, so no release build starts.", {}};
+  if ((op == GitOp::push || op == GitOp::push_tag) && has("[remote rejected]"))
     return {Kind::rejected, "The remote refused the push.",
             redact_urls(std::string(out) + (out.empty() || err.empty() ? "" : "\n") + std::string(err))};
   if (has("Not possible to fast-forward"))
@@ -578,7 +649,7 @@ GitError explain_git_failure(GitOp op, const ProcessExit& exit, std::string_view
   constexpr std::array verbs{
       "initialize the repository", "stage the file", "stage the files", "unstage the file",
       "unstage the files", "discard the changes", "commit", "create the branch", "switch branches",
-      "fetch", "pull", "push"};
+      "fetch", "pull", "push", "create the tag", "push the tag"};
   const auto index = static_cast<std::size_t>(op);
   return failure(Kind::failed, std::string("Git could not ") +
                                    (index < verbs.size() ? verbs[index] : "run") + ".");

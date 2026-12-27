@@ -74,15 +74,16 @@ def setup_scene():
     tree = world.node_tree
     tree.nodes.clear()
     bg = tree.nodes.new("ShaderNodeBackground")
-    bg.inputs["Color"].default_value = (*rgb("#8FA6E0"), 1)
-    bg.inputs["Strength"].default_value = 0.55
+    w_strength, w_colour = spec.LIGHTS["world"]
+    bg.inputs["Color"].default_value = (*rgb(w_colour), 1)
+    bg.inputs["Strength"].default_value = w_strength
     out = tree.nodes.new("ShaderNodeOutputWorld")
     tree.links.new(bg.outputs[0], out.inputs[0])
 
     rig = bpy.data.collections.new("floor_lights")
     sc.collection.children.link(rig)
-    for name, rot, power, colour in (("floor_key", (45, 0, -18), 3.3, "#FFF1DC"),
-                                     ("floor_rim", (78, 0, 150), 2.2, "#9B7BFF")):
+    for name, key in (("floor_key", "key"), ("floor_rim", "rim")):
+        rot, power, colour = spec.LIGHTS[key]
         lamp = bpy.data.lights.new(name, "SUN")
         lamp.energy = power
         lamp.color = rgb(colour)
@@ -113,13 +114,10 @@ def make_camera(sprite, collection):
 
 _materials = {}
 
-# colour ramps by facet normal: shaded, middle, lit
-CRYSTALS = {
-    "cyan": ("cyan_deep", "cyan", "cyan_core"),
-    "violet": (("violet", "navy", 0.45), "violet", "violet_light"),
-    "wine": (("violet", "void", 0.55), ("violet", "navy", 0.15), ("violet", "violet_light", 0.45)),
-    "error": (("error", "navy", 0.45), "error", ("error", "ivory", 0.5)),
-}
+
+def _key_dir():
+    rot = spec.LIGHTS["key"][0]
+    return Euler([math.radians(a) for a in rot]).to_matrix() @ Vector((0, 0, 1))
 
 
 def _new_tree(name):
@@ -142,6 +140,105 @@ def _lit(name, colour, metallic, roughness, specular):
     return mat
 
 
+def _veil(name, colour, fade, roughness, specular):
+    """Lit cloth or smoke mixed with Transparent; object alpha sets opacity."""
+    mat, tree, out = _new_tree(name)
+    n, link = tree.nodes, tree.links
+    b = n.new("ShaderNodeBsdfPrincipled")
+    b.inputs["Base Color"].default_value = (*rgb(colour), 1)
+    b.inputs["Metallic"].default_value = 0.0
+    b.inputs["Roughness"].default_value = roughness
+    b.inputs["Specular IOR Level"].default_value = specular
+    clear = n.new("ShaderNodeBsdfTransparent")
+    info = n.new("ShaderNodeObjectInfo")
+    fac = info.outputs["Alpha"]
+    if fade is not None:
+        z0, z1 = fade
+        geo = n.new("ShaderNodeNewGeometry")
+        sep = n.new("ShaderNodeSeparateXYZ")
+        link.new(geo.outputs["Position"], sep.inputs[0])
+        span = n.new("ShaderNodeMapRange")
+        span.clamp = True
+        span.inputs["From Min"].default_value = z0
+        span.inputs["From Max"].default_value = z1
+        span.inputs["To Min"].default_value = 0.0
+        span.inputs["To Max"].default_value = 1.0
+        link.new(sep.outputs["Z"], span.inputs["Value"])
+        mul = n.new("ShaderNodeMath")
+        mul.operation = "MULTIPLY"
+        link.new(fac, mul.inputs[0])
+        link.new(span.outputs["Result"], mul.inputs[1])
+        fac = mul.outputs[0]
+    mix = n.new("ShaderNodeMixShader")
+    link.new(fac, mix.inputs[0])
+    link.new(clear.outputs[0], mix.inputs[1])
+    link.new(b.outputs[0], mix.inputs[2])
+    link.new(mix.outputs[0], out.inputs[0])
+    mat.surface_render_method = "BLENDED"
+    mat.diffuse_color = (*rgb(colour), 1)
+    return mat
+
+
+def _crack(name, base, hot, core, scale, width, metallic, roughness, specular):
+    """Dark surface with procedural Voronoi cracks; object alpha sets heat (0..1)."""
+    mat, tree, out = _new_tree(name)
+    n, link = tree.nodes, tree.links
+    b = n.new("ShaderNodeBsdfPrincipled")
+    b.inputs["Base Color"].default_value = (*rgb(base), 1)
+    b.inputs["Metallic"].default_value = metallic
+    b.inputs["Roughness"].default_value = roughness
+    b.inputs["Specular IOR Level"].default_value = specular
+
+    tc = n.new("ShaderNodeTexCoord")
+    vor = n.new("ShaderNodeTexVoronoi")
+    vor.feature = "DISTANCE_TO_EDGE"
+    vor.inputs["Scale"].default_value = scale
+    link.new(tc.outputs["Object"], vor.inputs["Vector"])
+
+    edge = n.new("ShaderNodeMapRange")
+    edge.interpolation_type = "SMOOTHSTEP"
+    edge.clamp = True
+    edge.inputs["From Min"].default_value = 0.0
+    edge.inputs["From Max"].default_value = max(width, 1e-4)
+    edge.inputs["To Min"].default_value = 1.0
+    edge.inputs["To Max"].default_value = 0.0
+    link.new(vor.outputs["Distance"], edge.inputs["Value"])
+
+    mid = n.new("ShaderNodeMapRange")
+    mid.interpolation_type = "SMOOTHSTEP"
+    mid.clamp = True
+    mid.inputs["From Min"].default_value = 0.0
+    mid.inputs["From Max"].default_value = max(width * 0.4, 1e-4)
+    mid.inputs["To Min"].default_value = 1.0
+    mid.inputs["To Max"].default_value = 0.0
+    link.new(vor.outputs["Distance"], mid.inputs["Value"])
+
+    col = n.new("ShaderNodeMix")
+    col.data_type = "RGBA"
+    col.inputs["A"].default_value = (*rgb(hot), 1)
+    col.inputs["B"].default_value = (*rgb(core), 1)
+    link.new(mid.outputs["Result"], col.inputs["Factor"])
+
+    em = n.new("ShaderNodeEmission")
+    em.inputs["Strength"].default_value = 1.0
+    link.new(col.outputs["Result"], em.inputs["Color"])
+
+    info = n.new("ShaderNodeObjectInfo")
+    mul = n.new("ShaderNodeMath")
+    mul.operation = "MULTIPLY"
+    mul.use_clamp = True
+    link.new(edge.outputs["Result"], mul.inputs[0])
+    link.new(info.outputs["Alpha"], mul.inputs[1])
+
+    mix = n.new("ShaderNodeMixShader")
+    link.new(mul.outputs[0], mix.inputs[0])
+    link.new(b.outputs[0], mix.inputs[1])
+    link.new(em.outputs[0], mix.inputs[2])
+    link.new(mix.outputs[0], out.inputs[0])
+    mat.diffuse_color = (*rgb(base), 1)
+    return mat
+
+
 def _crystal(name, kind):
     """Emission whose colour follows the facet normal, times the object colour."""
     mat, tree, out = _new_tree(name)
@@ -149,7 +246,7 @@ def _crystal(name, kind):
     geo = n.new("ShaderNodeNewGeometry")
     dot = n.new("ShaderNodeVectorMath")
     dot.operation = "DOT_PRODUCT"
-    dot.inputs[1].default_value = KEY_DIR
+    dot.inputs[1].default_value = _key_dir()
     link.new(geo.outputs["True Normal"], dot.inputs[0])
     span = n.new("ShaderNodeMapRange")
     span.inputs["From Min"].default_value = -0.75
@@ -157,7 +254,7 @@ def _crystal(name, kind):
     link.new(dot.outputs["Value"], span.inputs["Value"])
     ramp = n.new("ShaderNodeValToRGB")
     e = ramp.color_ramp.elements
-    lo, mid, hi = CRYSTALS[kind]
+    lo, mid, hi = spec.CRYSTALS[kind]
     e[0].position, e[0].color = 0.12, (*rgb(lo), 1)
     e[1].position, e[1].color = 0.95, (*rgb(hi), 1)
     m = e.new(0.6)
@@ -208,8 +305,21 @@ def _glow(name, blended, vertex):
     return mat
 
 
-def material(prefix, kind, colour=None):
-    name = f"{prefix}_{kind}" + (f"_{_label(colour)}" if colour else "")
+def material(prefix, kind, colour=None, **kw):
+    suffix = f"_{_label(colour)}" if colour else ""
+    if kw:
+        parts = []
+        for k, v in sorted(kw.items()):
+            if isinstance(v, float):
+                parts.append(f"{k}{round(v * 1000)}")
+            elif isinstance(v, tuple):
+                parts.append(f"{k}_{'_'.join(str(round(x * 1000)) if isinstance(x, float) else _label(x) if isinstance(x, str) else str(x) for x in v)}")
+            elif isinstance(v, str):
+                parts.append(f"{k}_{_label(v)}")
+            else:
+                parts.append(f"{k}_{v}")
+        suffix += "_" + "_".join(parts)
+    name = f"{prefix}_{kind}{suffix}"
     if name not in _materials:
         if kind == "matte":
             mat = _lit(name, colour, 0, 0.5, 0.3)
@@ -217,6 +327,16 @@ def material(prefix, kind, colour=None):
             mat = _lit(name, colour, 0, 0.5, 0)
         elif kind == "metal":
             mat = _lit(name, colour, 0.15, 0.45, 0.3)
+        elif kind == "lit":
+            mat = _lit(name, colour, kw.get("metallic", 0.0), kw.get("roughness", 0.5),
+                       kw.get("specular", 0.3))
+        elif kind == "veil":
+            mat = _veil(name, colour, kw.get("fade"), kw.get("roughness", 0.5),
+                        kw.get("specular", 0.3))
+        elif kind == "crack":
+            mat = _crack(name, colour, kw["hot"], kw["core"], kw.get("scale", 6.0),
+                         kw.get("width", 0.04), kw.get("metallic", 0.0),
+                         kw.get("roughness", 0.5), kw.get("specular", 0.3))
         elif kind == "crystal":
             mat = _crystal(name, colour)
         elif kind == "glow":
@@ -236,12 +356,17 @@ def material(prefix, kind, colour=None):
 _meshes = {}
 
 
+def cached(key, make):
+    """Return a cached mesh by key, calling make() once if absent."""
+    if key not in _meshes:
+        _meshes[key] = make()
+    return _meshes[key]
+
+
 def _cached(fn):
     def wrapper(*args, **kw):
         key = (fn.__name__, args, tuple(sorted(kw.items())))
-        if key not in _meshes:
-            _meshes[key] = fn(*args, **kw)
-        return _meshes[key]
+        return cached(key, lambda: fn(*args, **kw))
     return wrapper
 
 
@@ -273,8 +398,13 @@ def _from(verts, faces, smooth=None, **kw):
 
 def purge():
     """Drop meshes that no object uses any more."""
-    for key in [k for k, me in _meshes.items() if me.users == 0]:
-        bpy.data.meshes.remove(_meshes.pop(key))
+    drop = [k for k, me in _meshes.items() if me.users == 0]
+    removed = set()
+    for key in drop:
+        me = _meshes.pop(key)
+        if id(me) not in removed:
+            removed.add(id(me))
+            bpy.data.meshes.remove(me)
 
 
 def curve(ctrl, n):
@@ -578,7 +708,9 @@ class Kit:
 
     def __init__(self, sprite, collection, prefix=None):
         self.sprite = sprite
+        self.name = sprite
         self.prefix = prefix or sprite
+        self.role = sprite.split("_")[1] if sprite.startswith("agent_") else None
         self.collection = collection
         self.objects = []
         self._stack = [Matrix()]
@@ -632,6 +764,26 @@ class Kit:
 
     def gold(self, mesh, *a, colour="gold", **kw):
         return self.add(mesh, material(self.prefix, "metal", colour), *a, **kw)
+
+    def lit(self, mesh, colour, *a, metallic=0.0, roughness=0.5, specular=0.3, **kw):
+        return self.add(mesh, material(self.prefix, "lit", colour,
+                                       metallic=metallic, roughness=roughness,
+                                       specular=specular), *a, **kw)
+
+    def veil(self, mesh, colour, alpha, *a, fade=None, roughness=0.5, specular=0.3, **kw):
+        kw.setdefault("shadow", False)
+        return self.add(mesh, material(self.prefix, "veil", colour,
+                                       fade=fade, roughness=roughness,
+                                       specular=specular), *a,
+                        tint=(1, 1, 1, alpha), **kw)
+
+    def crack(self, mesh, base, hot, core, heat, *a, scale=6.0, width=0.04,
+              metallic=0.0, roughness=0.5, specular=0.3, **kw):
+        return self.add(mesh, material(self.prefix, "crack", base,
+                                       hot=hot, core=core, scale=scale, width=width,
+                                       metallic=metallic, roughness=roughness,
+                                       specular=specular), *a,
+                        tint=(1, 1, 1, max(0.0, min(1.0, float(heat)))), **kw)
 
     def crystal(self, mesh, kind, *a, bright=1.0, **kw):
         kw.setdefault("shadow", False)

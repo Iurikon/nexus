@@ -63,7 +63,6 @@
 #include <iostream>
 #include <mutex>
 #include <optional>
-#include <share.h>
 #include <string>
 #include <thread>
 #include <utility>
@@ -87,7 +86,7 @@ std::string json_escape(std::string_view text) {
       default:
         if (c < 0x20) {
           char buffer[8];
-          sprintf_s(buffer, "\\u%04x", static_cast<unsigned>(c));
+          std::snprintf(buffer, sizeof buffer, "\\u%04x", static_cast<unsigned>(c));
           out += buffer;
         } else {
           out += static_cast<char>(c);
@@ -338,7 +337,7 @@ struct TurnState {
 struct Log {
   std::FILE* file = nullptr;
   explicit Log(const std::string& path) {
-    if (!path.empty()) file = _wfsopen(fake::widen(path).c_str(), L"ab", _SH_DENYNO);
+    if (!path.empty()) file = fake::open_shared_file(path, true);
   }
   ~Log() {
     if (file) std::fclose(file);
@@ -385,12 +384,17 @@ struct Server {
   }
 
   std::string thread_result() const {
-    const std::string model = fake::env(L"NEXUS_FAKE_THREAD_MODEL");
-    const std::string effort = fake::env(L"NEXUS_FAKE_THREAD_EFFORT");
+    const std::string model = fake::env("NEXUS_FAKE_THREAD_MODEL");
+    const std::string effort = fake::env("NEXUS_FAKE_THREAD_EFFORT");
+#ifdef _WIN32
+    const char* default_cwd = "C:/";
+#else
+    const char* default_cwd = "/";
+#endif
     return "{\"thread\":{\"id\":" + json_escape(thread) +
            ",\"cliVersion\":\"0.180.0\"},\"approvalPolicy\":" +
            json_escape(approval_policy) + ",\"approvalsReviewer\":" +
-           json_escape(approvals_reviewer) + ",\"cwd\":\"C:/\",\"model\":" +
+           json_escape(approvals_reviewer) + ",\"cwd\":" + json_escape(default_cwd) + ",\"model\":" +
            json_escape(model.empty() ? "fake" : model) +
            (effort.empty() ? "" : ",\"reasoningEffort\":" + effort) +
            ",\"modelProvider\":\"fake\",\"sandbox\":" + sandbox_json + "}";
@@ -414,7 +418,12 @@ struct Server {
   static std::string join_path(const std::string& base, const std::string& child) {
     if (base.empty()) return child;
     const char last = base.back();
-    return base + (last == '\\' || last == '/' ? "" : "\\") + child;
+#ifdef _WIN32
+    const char* sep = "\\";
+#else
+    const char* sep = "/";
+#endif
+    return base + (last == '\\' || last == '/' ? "" : sep) + child;
   }
 
   // Builds one consent fixture from a `consent-command`/`consent-file` directive.
@@ -473,7 +482,7 @@ struct Server {
     const std::string decisions = no_accept ? "[\"decline\"]" : "[\"accept\",\"decline\"]";
     const std::string cwd = fake::current_directory();
     if (command) {
-      const std::string command_cwd = outside_cwd ? join_path(cwd, "..\\outside") : cwd;
+      const std::string command_cwd = outside_cwd ? join_path(join_path(cwd, ".."), "outside") : cwd;
       std::string text = "echo test";
       if (!command_word.empty()) text = "echo " + command_word;
       if (large) text = std::string(17000, 'A');
@@ -493,11 +502,11 @@ struct Server {
       c.params_json = "{" + base + ",\"itemId\":" + json_escape(c.item_id) + fields +
                       ",\"availableDecisions\":" + decisions + ",\"reason\":\"fake command\"}";
     } else {
-      const std::string path = escape ? join_path(cwd, "..\\outside.txt")
+      const std::string path = escape ? join_path(join_path(cwd, ".."), "outside.txt")
                                       : join_path(join_path(cwd, "src"), "a.txt");
       std::string change = "{\"path\":" + json_escape(path) +
                            ",\"kind\":{\"type\":\"update\"" +
-                           (move_outside ? ",\"move_path\":" + json_escape(join_path(cwd, "..\\outside.txt"))
+                           (move_outside ? ",\"move_path\":" + json_escape(join_path(join_path(cwd, ".."), "outside.txt"))
                                          : std::string()) +
                            "}";
       if (!no_diff) change += ",\"diff\":" + json_escape("@@ -1 +1 @@\n-old\n+new\n");
@@ -508,9 +517,14 @@ struct Server {
       c.item_fail_json = "{\"id\":" + json_escape(c.item_id) +
                          ",\"type\":\"fileChange\",\"changes\":" + changes +
                          ",\"status\":\"failed\",\"error\":{\"message\":\"fake patch failed\"}}";
+#ifdef _WIN32
+      const char* root_path = "C:/";
+#else
+      const char* root_path = "/";
+#endif
       c.params_json = "{" + base + ",\"itemId\":" + json_escape(c.item_id) +
                       ",\"availableDecisions\":" + decisions +
-                      (grant_root ? ",\"grantRoot\":\"C:/\"" : "") +
+                      (grant_root ? ",\"grantRoot\":" + json_escape(root_path) : "") +
                       ",\"reason\":\"fake file change\"}";
     }
     c.withdraw_at = Clock::now() + std::chrono::milliseconds(500);
@@ -679,7 +693,7 @@ struct Server {
     const std::string expected = any_string_field(params, "expectedTurnId").value_or("");
     if (turn->steer_mode == "disconnect") {
       std::fflush(stdout);
-      ExitProcess(0);
+      fake::exit_now(0);
     }
     if (turn->steer_mode == "stale" || expected != turn->id) {
       fail(id, -32000, "stale turn id: no append");
@@ -731,7 +745,7 @@ struct Server {
             decision = string_field(*result, "decision").value_or("");
           if (c.disconnect_accept && decision == "accept") {
             std::fflush(stdout);
-            ExitProcess(0);
+            fake::exit_now(0);
           }
           send_notification("serverRequest/resolved",
                             "{\"threadId\":" + json_escape(turn->thread) +
@@ -758,12 +772,21 @@ struct Server {
     }
     if (*method == "initialized" || !id) return;
     if (*method == "initialize") {
+#ifdef _WIN32
       respond(*id, "{\"userAgent\":\"nexus-fake/0.180.0\",\"codexHome\":\"C:/fake\"}");
+#else
+      respond(*id, "{\"userAgent\":\"nexus-fake/0.180.0\",\"codexHome\":\"/fake\"}");
+#endif
     } else if (*method == "thread/start") {
       if (params) apply_thread_settings(*params);
+      // The fixture supplies a JSON array to model the roots a server reports.
+      const auto roots = fake::env("NEXUS_FAKE_CODEX_THREAD_ROOTS");
+      if (!roots.empty() && sandbox_json.find("\"type\":\"workspaceWrite\"") != std::string::npos) {
+        sandbox_json.insert(sandbox_json.size() - 1, ",\"writableRoots\":" + roots);
+      }
       respond(*id, thread_result());
     } else if (*method == "thread/resume") {
-      if (!fake::env(L"NEXUS_FAKE_CODEX_THREAD_MISSING").empty()) {
+      if (!fake::env("NEXUS_FAKE_CODEX_THREAD_MISSING").empty()) {
         fail(*id, -32000, std::string(nexus_test::kCodexUnknownThread) + ": missing");
         return;
       }
@@ -779,24 +802,24 @@ struct Server {
     } else if (*method == "turn/interrupt") {
       on_interrupt(*id, params.value_or(""));
     } else if (*method == "account/rateLimits/read") {
-      const std::string kind = fake::env(L"NEXUS_FAKE_ACCOUNT_APPROVAL");
+      const std::string kind = fake::env("NEXUS_FAKE_ACCOUNT_APPROVAL");
       if (kind == "command")
         send("{\"id\":\"acct-1\",\"method\":\"item/commandExecution/requestApproval\","
              "\"params\":{\"threadId\":\"T\",\"turnId\":\"0\",\"itemId\":\"acct\"}}");
       else if (kind == "question")
         send("{\"id\":\"acct-1\",\"method\":\"item/tool/requestUserInput\","
              "\"params\":{\"threadId\":\"T\",\"turnId\":\"0\"}}");
-      if (const std::string file = fake::env(L"NEXUS_FAKE_RATE_LIMITS_FILE"); !file.empty()) {
+      if (const std::string file = fake::env("NEXUS_FAKE_RATE_LIMITS_FILE"); !file.empty()) {
         const std::string reply = trim(fake::read_file(file));
         if (reply == "silent") return;
         if (reply == "close") {
           std::fflush(stdout);
-          ExitProcess(0);
+          fake::exit_now(0);
         }
         send("{\"id\":" + *id + "," + reply + "}");
         return;
       }
-      const std::string env = fake::env(L"NEXUS_FAKE_RATE_LIMITS");
+      const std::string env = fake::env("NEXUS_FAKE_RATE_LIMITS");
       const std::string result =
           env.empty()
               ? "{\"rateLimitsByLimitId\":{\"codex\":{\"limitId\":\"codex\","
@@ -879,7 +902,7 @@ struct Server {
         }
       }
       if (eof && (!turn || !turn->active)) break;
-      Sleep(3);
+      fake::sleep_ms(3);
     }
     reader.join();
     return 0;
@@ -888,19 +911,15 @@ struct Server {
 
 int run_exec(const std::vector<std::string>& args) {
   const std::string input = fake::read_stdin();
-  const std::string folder = fake::env(L"NEXUS_FAKE_LOG");
+  const std::string folder = fake::env("NEXUS_FAKE_LOG");
   if (!folder.empty()) {
-    const std::string path = folder + "/exec-" + std::to_string(GetCurrentProcessId()) + ".json";
+    const std::string path = folder + "/exec-" + std::to_string(fake::pid()) + ".json";
     std::string text = "{\"cli\":\"codex-exec\",\"cwd\":" + json_escape(fake::current_directory()) +
                        ",\"args\":[";
     for (std::size_t i = 0; i < args.size(); ++i)
       text += (i ? "," : "") + json_escape(args[i]);
     text += "],\"stdin\":" + json_escape(input) + "}";
-    FILE* f = nullptr;
-    if (_wfopen_s(&f, fake::widen(path).c_str(), L"wb") == 0 && f) {
-      std::fwrite(text.data(), 1, text.size(), f);
-      std::fclose(f);
-    }
+    fake::overwrite_file(path, text);
   }
   bool hang = false;
   std::string answer;
@@ -910,7 +929,7 @@ int run_exec(const std::vector<std::string>& args) {
   }
   fake::out("{\"type\":\"thread.started\",\"thread_id\":\"T\"}\n{\"type\":\"turn.started\"}\n");
   if (hang) {
-    Sleep(fake::kMaxLifeMs);
+    fake::sleep_ms(fake::kMaxLifeMs);
     return 0;
   }
   if (answer.empty())
@@ -924,9 +943,9 @@ int run_exec(const std::vector<std::string>& args) {
 
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
   fake::binary_streams();
-  const auto args = fake::arguments();
+  const auto args = fake::arguments(argc, argv);
   bool app_server = false, exec = false;
   for (const std::string& arg : args) {
     if (arg == "app-server") app_server = true;
@@ -942,14 +961,14 @@ int main() {
   }
   if (exec && !app_server) return run_exec(args);
   if (app_server) {
-    if (fake::env(L"NEXUS_FAKE_CODEX_APPSERVER_MODE") == "unsupported") {
+    if (fake::env("NEXUS_FAKE_CODEX_APPSERVER_MODE") == "unsupported") {
       fake::err("app-server is not supported by this fake\n");
       return 2;
     }
-    const std::string folder = fake::env(L"NEXUS_FAKE_LOG");
+    const std::string folder = fake::env("NEXUS_FAKE_LOG");
     const std::string path =
         folder.empty() ? std::string() : folder + "/appserver-" +
-                                               std::to_string(GetCurrentProcessId()) + ".jsonl";
+                                               std::to_string(fake::pid()) + ".jsonl";
     Server server(path);
     std::string args_json = "[";
     for (std::size_t i = 0; i < args.size(); ++i)

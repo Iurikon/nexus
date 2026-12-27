@@ -1,10 +1,7 @@
 // Shared helpers for the GitService test executables.
 // Spec: docs/design/source-control.md sections 2.3, 3, 4, 5 and checks 11-25.
 #pragma once
-#define NOMINMAX
-#define WIN32_LEAN_AND_MEAN
-#include <windows.h>
-#include <tlhelp32.h>
+#include "platform_support.h"
 
 #include <doctest/doctest.h>
 
@@ -24,6 +21,7 @@
 #include <utility>
 #include <vector>
 
+#include <nexus/config.h>
 #include <nexus/git.h>
 #include <nexus/git_service.h>
 #include <nexus/process.h>
@@ -34,46 +32,10 @@ using namespace std::chrono_literals;
 
 namespace {
 
-std::wstring env_wide(const wchar_t* name) {
-  const DWORD n = GetEnvironmentVariableW(name, nullptr, 0);
-  if (n == 0) return {};
-  std::wstring value(n, L'\0');
-  value.resize(GetEnvironmentVariableW(name, value.data(), n));
-  return value;
-}
-
-std::string wide_utf8(std::wstring_view text) {
-  if (text.empty()) return {};
-  const int n = WideCharToMultiByte(CP_UTF8, 0, text.data(), static_cast<int>(text.size()),
-                                    nullptr, 0, nullptr, nullptr);
-  std::string out(static_cast<std::size_t>(n), '\0');
-  WideCharToMultiByte(CP_UTF8, 0, text.data(), static_cast<int>(text.size()), out.data(), n,
-                      nullptr, nullptr);
-  return out;
-}
-
-std::string env_utf8(const wchar_t* name) { return wide_utf8(env_wide(name)); }
-
 fs::path find_installed_git() {
   static const fs::path cached = [] {
-    const std::wstring path = env_wide(L"PATH");
-    std::size_t start = 0;
-    while (start <= path.size()) {
-      const std::size_t end = path.find(L';', start);
-      std::wstring entry =
-          path.substr(start, end == std::wstring::npos ? std::wstring::npos : end - start);
-      auto is_space = [](wchar_t c) { return c == L' ' || c == L'\t' || c == L'"'; };
-      while (!entry.empty() && is_space(entry.front())) entry.erase(entry.begin());
-      while (!entry.empty() && is_space(entry.back())) entry.pop_back();
-      if (!entry.empty()) {
-        std::error_code error;
-        const fs::path candidate = fs::path(entry) / L"git.exe";
-        if (fs::is_regular_file(candidate, error)) return candidate;
-      }
-      if (end == std::wstring::npos) break;
-      start = end + 1;
-    }
-    return fs::path();
+    const HostEnv host = HostEnv::system();
+    return find_git(host.vars, {});
   }();
   return cached;
 }
@@ -84,8 +46,8 @@ struct SkipNotice {
   SkipNotice() {
     if (!kGitAvailable) {
       std::fputs(
-          "test_git_service: SKIP: git.exe was not found on PATH; source control service "
-          "tests need Git for Windows.\n",
+          "test_git_service: SKIP: git was not found on PATH; source control service "
+          "tests need git.\n",
           stdout);
       std::fflush(stdout);
     }
@@ -135,11 +97,15 @@ bool same_path(const fs::path& a, const fs::path& b) {
   fs::path cb = fs::weakly_canonical(b, error);
   if (error) cb = b;
   std::string sa = utf8(ca), sb = utf8(cb);
+#ifdef _WIN32
   for (char& c : sa)
     if (c == '\\') c = '/';
   for (char& c : sb)
     if (c == '\\') c = '/';
   return lower_ascii(sa) == lower_ascii(sb);
+#else
+  return sa == sb;
+#endif
 }
 
 bool wait_until(const std::function<bool()>& done, std::chrono::milliseconds limit = 10s,
@@ -152,28 +118,11 @@ bool wait_until(const std::function<bool()>& done, std::chrono::milliseconds lim
   }
 }
 
-bool process_alive(DWORD pid) {
-  if (pid == 0) return false;
-  HANDLE process = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
-  if (process == nullptr) return false;
-  const DWORD state = WaitForSingleObject(process, 0);
-  CloseHandle(process);
-  return state == WAIT_TIMEOUT;
-}
+bool process_alive(unsigned long pid) { return nexus_test::process_alive(pid); }
 
-std::set<DWORD> child_git_pids() {
-  std::set<DWORD> out;
-  const HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-  if (snapshot == INVALID_HANDLE_VALUE) return out;
-  PROCESSENTRY32W entry{};
-  entry.dwSize = sizeof entry;
-  for (BOOL more = Process32FirstW(snapshot, &entry); more;
-       more = Process32NextW(snapshot, &entry)) {
-    if (entry.th32ParentProcessID != GetCurrentProcessId()) continue;
-    if (_wcsicmp(entry.szExeFile, L"git.exe") == 0) out.insert(entry.th32ProcessID);
-  }
-  CloseHandle(snapshot);
-  return out;
+std::set<unsigned long> child_git_pids() {
+  const auto pids = nexus_test::child_pids_named("git");
+  return {pids.begin(), pids.end()};
 }
 
 struct TestEnv {
@@ -184,7 +133,7 @@ struct TestEnv {
   explicit TestEnv(const char* tag) {
     static int count = 0;
     root = fs::temp_directory_path() / ("nexus-gitsvc-" +
-                                        std::to_string(GetCurrentProcessId()) + "-" +
+                                        std::to_string(nexus_test::test_process_id()) + "-" +
                                         std::to_string(++count) + "-" + tag);
     home = root / "home";
     tmp = root / "tmp";
@@ -204,10 +153,12 @@ struct TestEnv {
                 "[user]\n"
                 "\tname = Nexus Test\n"
                 "\temail = nexus@example.invalid\n");
-    vars["SystemRoot"] = env_utf8(L"SystemRoot");
-    vars["PATH"] = env_utf8(L"PATH");
+    nexus_test::add_base_env(vars);
+    const std::string path_env = nexus_test::variable("PATH");
+    vars["PATH"] = path_env.empty() ? HostEnv::system().vars["PATH"] : path_env;
     vars["TEMP"] = utf8(tmp);
     vars["TMP"] = utf8(tmp);
+    vars["TMPDIR"] = utf8(tmp);
     vars["HOME"] = utf8(home);
     vars["USERPROFILE"] = utf8(home);
     vars["GIT_CONFIG_GLOBAL"] = utf8(config);

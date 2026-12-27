@@ -17,6 +17,11 @@ std::optional<int> number(std::string_view text, int low, int high) {
 
 // Takes the value of one option. False: the value is not valid.
 bool set_value(AppArgs& args, std::string_view option, const std::string& value) {
+  if (option == "--theme" || option == "--switch-from") {
+    auto& target = option == "--theme" ? args.theme : args.switch_from;
+    target = parse_theme(value);
+    return target.has_value();
+  }
   if (option == "--screenshot") {
     args.screenshot = value;
     return !value.empty();
@@ -29,6 +34,11 @@ bool set_value(AppArgs& args, std::string_view option, const std::string& value)
     const auto frames = number(value, 1, 100000);
     if (frames) args.frames = *frames;
     return frames.has_value();
+  }
+  if (option == "--offices") {
+    const auto offices = number(value, 1, 4);
+    if (offices) args.offices = *offices;
+    return offices.has_value();
   }
   const std::size_t x = value.find('x');
   if (x == std::string::npos) return false;
@@ -45,14 +55,24 @@ bool set_value(AppArgs& args, std::string_view option, const std::string& value)
 
 AppArgs parse_args(const std::vector<std::string>& args) {
   AppArgs result;
+  bool has_offices = false;
   for (std::size_t i = 0; i < args.size(); ++i) {
     const std::string& option = args[i];
     if (option == "--demo") {
       result.demo = true;
       continue;
     }
+    if (option == "--version") {
+      result.version = true;
+      continue;
+    }
+    if (option == "--multi-root") {
+      result.multi_root = true;
+      continue;
+    }
     if (option != "--screenshot" && option != "--frames" && option != "--size" &&
-        option != "--select") {
+        option != "--select" && option != "--offices" && option != "--theme" &&
+        option != "--switch-from") {
       result.error = "Unknown option: " + option;
       return result;
     }
@@ -65,6 +85,14 @@ AppArgs parse_args(const std::vector<std::string>& args) {
       result.error = "Invalid value for " + option + ": " + value;
       return result;
     }
+    if (option == "--offices") has_offices = true;
+  }
+  if (has_offices && (!result.demo || result.screenshot.empty())) {
+    result.error = "--offices needs --demo and --screenshot";
+  } else if (result.switch_from && (!result.demo || result.screenshot.empty())) {
+    result.error = "--switch-from needs --demo and --screenshot";
+  } else if (result.multi_root && (!result.demo || result.screenshot.empty())) {
+    result.error = "--multi-root needs --demo and --screenshot";
   }
   return result;
 }

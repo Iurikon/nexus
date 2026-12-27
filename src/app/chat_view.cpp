@@ -1,5 +1,9 @@
 #include <app/chat_view.h>
 
+#include <algorithm>
+
+#include <app/workspace_model.h>
+
 namespace nexus::app {
 
 ComposerView composer_view(const Continuation& chat, RunStatus shown, bool busy, bool has_prompt,
@@ -22,10 +26,29 @@ ComposerView composer_view(const Continuation& chat, RunStatus shown, bool busy,
   return view;
 }
 
-std::string history_detail(const RunInfo& info, std::string_view selected_workspace) {
+namespace {
+
+// The same paths in any order. A missing folder of the selection is not one that a run can have.
+bool same_folders(const std::vector<WorkspaceFolder>& run, const std::vector<WorkspaceFolder>& selected) {
+  const std::vector<WorkspaceFolder> usable = existing_folders(selected);
+  return run.size() == usable.size() && std::ranges::all_of(run, [&](const WorkspaceFolder& folder) {
+    return std::ranges::any_of(usable, [&](const WorkspaceFolder& other) {
+      return same_path(folder.path, other.path);
+    });
+  });
+}
+
+}  // namespace
+
+std::string history_detail(const RunInfo& info, std::string_view selected_workspace,
+                           const std::vector<WorkspaceFolder>& selected_folders) {
   std::string detail(to_string(info.status));
   if (info.runs > 1) detail += "  " + std::to_string(info.runs) + " messages";
-  if (info.workspace != selected_workspace) detail += "  " + info.workspace;
+  if (!info.folders.empty()) {
+    if (!same_folders(info.folders, selected_folders)) detail += "  " + folders_title(info.folders);
+  } else if (info.workspace != selected_workspace) {
+    detail += "  " + info.workspace;
+  }
   return detail;
 }
 

@@ -4,10 +4,10 @@
 // Every run uses an injected ManualRunner and moved clock; persistence uses temporary folders.
 #include <doctest/doctest.h>
 
-#define NOMINMAX
-#define WIN32_LEAN_AND_MEAN
-#include <windows.h>
+#include "platform_support.h"
+#ifdef _WIN32
 #include <share.h>
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -1296,7 +1296,7 @@ struct Machine {
   Machine() {
     static int count = 0;
     root = fs::temp_directory_path() /
-           ("nexus-live-session-" + std::to_string(GetCurrentProcessId()) + "-" +
+           ("nexus-live-session-" + std::to_string(nexus_test::test_process_id()) + "-" +
             std::to_string(++count));
     local = root / "local";
     home = root / "home";
@@ -1306,7 +1306,7 @@ struct Machine {
     for (const fs::path& folder : {local, home, log, work_a, work_b}) fs::create_directories(folder);
     host.home = home;
     host.local_app_data = local;
-    host.vars["SystemRoot"] = "C:\\Windows";
+    nexus_test::add_base_env(host.vars);
     host.vars["NEXUS_FAKE_LOG"] = utf8(log);
     host.registry = [this](EnvScope, std::string_view name) -> std::optional<std::string> {
       const auto it = user.find(std::string(name));
@@ -1330,7 +1330,7 @@ struct Machine {
       providers.push_back(
           json{{"id", id},
                {"enabled", std::find(enabled.begin(), enabled.end(), id) != enabled.end()},
-               {"exe", (fs::path(NEXUS_FAKES) / "fake_cli.exe").string()}});
+               {"exe", nexus_test::fake_program("fake_cli").string()}});
     write_file(config_file(),
                json{{"schema", 1}, {"lead", lead}, {"last_workspace", last_workspace},
                     {"providers", providers}}.dump());
@@ -1520,6 +1520,8 @@ TEST_CASE("Workspace selection: active run, locked settings, locked startup and 
     REQUIRE(drive(session, m, [&] { return !session.busy(); }));
   }
 
+#ifdef _WIN32
+  // Windows-only: mandatory deny-write lock via _SH_DENYWR (POSIX has no mandatory lock, and CI runs as root).
   SUBCASE("a failed save keeps the old selection and reports the config detail") {
     Machine m;
     m.settings({"claude"});
@@ -1545,6 +1547,7 @@ TEST_CASE("Workspace selection: active run, locked settings, locked startup and 
     std::fclose(lock);
   }
 
+  // Windows-only: mandatory deny-rw lock via _SH_DENYRW.
   SUBCASE("settings locked at startup are not overwritten by a selection") {
     Machine m;
     m.settings({"claude"});
@@ -1563,6 +1566,7 @@ TEST_CASE("Workspace selection: active run, locked settings, locked startup and 
     CHECK(read_file(m.config_file()) == before);
     CHECK_FALSE(fs::exists(m.data() / "config.json.bad"));
   }
+#endif
 
   SUBCASE("demo refuses selection and writes no settings") {
     Machine m;
@@ -1578,6 +1582,8 @@ TEST_CASE("Workspace selection: active run, locked settings, locked startup and 
   }
 }
 
+#ifdef _WIN32
+// Windows-only: mandatory deny-write lock via _SH_DENYWR (POSIX has no mandatory lock, and CI runs as root).
 TEST_CASE("Legacy direct submit with unwritable settings runs in the chosen folder") {
   Machine m;
   const std::string a = canonical_utf8(m.work_a);
@@ -1611,6 +1617,7 @@ TEST_CASE("Legacy direct submit with unwritable settings runs in the chosen fold
   CHECK(read_file(m.config_file()) == before);
   std::fclose(lock);
 }
+#endif
 
 TEST_CASE("Workspace selection: stale draft, history open and continuation workspace") {
   Machine m;
@@ -2626,7 +2633,7 @@ TEST_CASE("U16 a Codex provider without a window and without a failure is not po
 
 TEST_CASE("U17 every enabled Codex provider is read at the start and after a save") {
   AccountRig rig({"codex"});
-  const std::string exe = (fs::path(NEXUS_FAKES) / "fake_cli.exe").string();
+  const std::string exe = nexus_test::fake_program("fake_cli").string();
   json providers = json::array();
   for (const char* id : {"codex", "codex-2", "codex-off"})
     providers.push_back(json{{"id", id}, {"kind", "codex"}, {"exe", exe},
@@ -2815,7 +2822,7 @@ TEST_CASE("End-to-end fake session: steering, blocked review, token counters and
   const std::string secret = "sk-registry-secret-0123456789";
   m.user["DEEPSEEK_API_KEY"] = secret;
   const std::string key_name = "DEEPSEEK_API_KEY";
-  const std::string cli_exe = (fs::path(NEXUS_FAKES) / "fake_cli.exe").string();
+  const std::string cli_exe = nexus_test::fake_program("fake_cli").string();
   const json providers = json::array({
       json{{"id", "claude"}, {"enabled", true}, {"exe", cli_exe}},
       json{{"id", "codex"}, {"enabled", true}, {"exe", cli_exe}},

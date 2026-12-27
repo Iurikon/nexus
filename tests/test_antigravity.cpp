@@ -2,9 +2,7 @@
 // rules, the ACP turn, refusals, sessions and usage. No real provider, account or network.
 #include <doctest/doctest.h>
 
-#define NOMINMAX
-#define WIN32_LEAN_AND_MEAN
-#include <windows.h>
+#include "platform_support.h"
 
 #include <algorithm>
 #include <chrono>
@@ -50,21 +48,23 @@ struct Rig {
 
   Rig() {
     static int count = 0;
-    root = fs::temp_directory_path() / ("nexus-antigravity-" + std::to_string(GetCurrentProcessId()) +
+    root = fs::temp_directory_path() / ("nexus-antigravity-" + std::to_string(nexus_test::test_process_id()) +
                                         "-" + std::to_string(++count));
+    fs::create_directories(root);
+    root = fs::canonical(root);  // the temporary folder can be reached through a link
     workspace = root / u8"work \u010D";
     log = root / "log";
     for (const auto& folder : {workspace, log, root / "home", root / "local"})
       fs::create_directories(folder);
     host.home = root / "home";
     host.local_app_data = root / "local";
-    host.vars["SystemRoot"] = "C:\\Windows";
+    nexus_test::add_base_env(host.vars);
     host.vars["NEXUS_FAKE_LOG"] = path_to_utf8(log);
     host.registry = [](EnvScope, std::string_view) { return std::optional<std::string>(); };
     for (auto& provider : Config::defaults().providers)
       if (provider.id == "gemini") config.providers.push_back(provider);
     config.lead = "gemini";
-    config.providers.at(0).exe = path_to_utf8(fs::path(NEXUS_FAKES) / "fake_agy.exe");
+    config.providers.at(0).exe = path_to_utf8(nexus_test::fake_program("fake_agy"));
   }
   ~Rig() {
     std::error_code ignored;
@@ -161,22 +161,31 @@ constexpr std::int64_t kNow = 1'798'000'000'000, kReset = 1'798'844'547'000;
 
 // ---- Discovery and environment -------------------------------------------------------------
 
-TEST_CASE("G1 agy.exe is found on PATH, then in its install folder") {
+TEST_CASE("G1 agy is found on PATH, then in its install folder") {
   Rig rig;
   rig.config.providers[0].exe.clear();
   auto status = discover_providers(rig.config, rig.host).at(0);
   CHECK_FALSE(status.available);
   CHECK(status.reason == "Antigravity CLI not found");
 
+#ifdef _WIN32
+  // Windows-only: %LOCALAPPDATA%\agy\bin\agy.exe fallback install location.
   const auto installed = rig.host.local_app_data / "agy" / "bin" / "agy.exe";
   write_file(installed, "x");
   status = discover_providers(rig.config, rig.host).at(0);
   CHECK(status.available);
   CHECK((status.exe == installed));
+#endif
 
-  write_file(rig.root / "path" / "agy.exe", "x");
+  const auto on_path = rig.root / "path" / nexus_test::program_filename("agy");
+  write_file(on_path, "x");
+  nexus_test::make_executable(on_path);
+#ifdef _WIN32
   rig.host.vars["Path"] = path_to_utf8(rig.root / "path");
-  CHECK((discover_providers(rig.config, rig.host).at(0).exe == rig.root / "path" / "agy.exe"));
+#else
+  rig.host.vars["PATH"] = path_to_utf8(rig.root / "path");
+#endif
+  CHECK((discover_providers(rig.config, rig.host).at(0).exe == on_path));
 }
 
 TEST_CASE("G1 a key or an address is refused, because only the signed-in account is used") {
@@ -222,7 +231,10 @@ TEST_CASE("G2 agy's tools follow the task's folders and access") {
   for (const char* tool : {"write_file", "edit_file"}) {
     CAPTURE(tool);
     CHECK(check(tool, {{"Path", inside}}).verdict == allow);
+#ifdef _WIN32
+    // Windows-only: leading slash before drive letter (e.g. /C:/...) from URI-style paths.
     CHECK(check(tool, {{"Path", "/" + inside}}).verdict == allow);
+#endif
     CHECK(check(tool, {{"Path", beside}}).verdict == deny);
     CHECK(check(tool, {{"Path", outside}}).verdict == deny);
     CHECK(check(tool, {{"Path", path_to_utf8(rig.workspace / "src" / ".." / "other.txt")}}).verdict == deny);
@@ -594,4 +606,69 @@ TEST_CASE("G9 a refresh runs agy usage and publishes the meter") {
   CHECK(updates[0].probe_failed != works);
   CHECK(updates[0].problem.empty() == works);
   CHECK(rig.logged("start").at(0)["args"] == json{"usage", "--json"});
+}
+
+TEST_CASE("multi-root R6 Gemini negotiates new and resumed sessions with extra directories") {
+  const std::string notice = "Gemini was not told about the other folders of this workspace";
+  for (const std::string mode : {"folders", "", "folders-refused"}) {
+    for (const std::string session : {"", "saved-session"}) {
+      CAPTURE(mode);
+      CAPTURE(session);
+      Rig rig;
+      rig.host.vars["NEXUS_FAKE_AGY"] = mode;
+      fs::create_directory(rig.root / "server");
+      fs::create_directory(rig.root / "docs");
+      const auto server = path_to_utf8(fs::canonical(rig.root / "server"));
+      const auto docs = path_to_utf8(fs::canonical(rig.root / "docs"));
+      auto turn = rig.request("Go", Access::read);
+      turn.session = session;
+      turn.folders = {{"app", path_to_utf8(fs::canonical(rig.workspace))},
+                      {"server", server}, {"docs", docs}};
+      CHECK(rig.run(turn).outcome == TurnOutcome::ok);
+
+      const char* method = session.empty() ? "session/new" : "session/resume";
+      const auto calls = rig.logged("in", method);
+      REQUIRE(calls.size() == (mode == "folders-refused" ? 2 : 1));
+      CHECK(rig.logged("in", session.empty() ? "session/resume" : "session/new").empty());
+      if (mode.empty()) {
+        CHECK_FALSE(calls.front().at("params").contains("additionalDirectories"));
+      } else {
+        CHECK(calls.front().at("params").at("additionalDirectories") == json::array({server, docs}));
+      }
+      if (!session.empty()) {
+        for (const auto& call : calls) CHECK(call.at("params").at("sessionId") == session);
+      }
+      if (mode == "folders-refused") {
+        auto expected_retry = calls.front().at("params");
+        expected_retry.erase("additionalDirectories");
+        CHECK(calls.back().at("params") == expected_retry);
+      }
+      int notices = 0;
+      for (const auto* event : rig.all(TurnEventKind::notice))
+        if (event->text == notice) ++notices;
+      CHECK(notices == (mode == "folders" ? 0 : 1));
+    }
+  }
+}
+
+TEST_CASE("multi-root R7 Gemini still lists the second root when the first overruns its budget") {
+  Rig rig;
+  const auto server = rig.root / "server";
+  write_file(server / "src/api.cpp", "api");
+  write_file(rig.workspace / "local.txt", "app");
+  SUBCASE("small roots") {}
+  SUBCASE("the first root has over 32 KiB of filenames") {
+    for (int i = 0; i < 250; ++i) {
+      write_file(rig.workspace / ("z" + std::to_string(i) + std::string(145, 'x') + ".txt"), "");
+    }
+  }
+  auto turn = rig.request("Go", Access::read);
+  turn.folders = {{"app", path_to_utf8(fs::canonical(rig.workspace))},
+                  {"server", path_to_utf8(fs::canonical(server))}};
+  CHECK(rig.run(turn).outcome == TurnOutcome::ok);
+  const auto prompt = rig.prompt_text();
+  CHECK(has(prompt, "These are the files of the workspace folders, without build and dependency folders"));
+  CHECK(has(prompt, "app/: "));
+  CHECK(has(prompt, "local.txt"));
+  CHECK(has(prompt, "server/src/: api.cpp"));
 }

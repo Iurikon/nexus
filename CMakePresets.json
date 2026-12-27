@@ -8,11 +8,19 @@
       "generator": "Visual Studio 18 2026",
       "architecture": "x64",
       "binaryDir": "${sourceDir}/build"
+    },
+    {
+      "name": "unix",
+      "displayName": "Linux and macOS, Release",
+      "generator": "Unix Makefiles",
+      "binaryDir": "${sourceDir}/build/unix",
+      "cacheVariables": { "CMAKE_BUILD_TYPE": "Release" }
     }
   ],
   "buildPresets": [
     { "name": "debug", "configurePreset": "msvc", "configuration": "Debug", "jobs": 4 },
-    { "name": "release", "configurePreset": "msvc", "configuration": "Release", "jobs": 4 }
+    { "name": "release", "configurePreset": "msvc", "configuration": "Release", "jobs": 4 },
+    { "name": "unix", "configurePreset": "unix", "jobs": 4 }
   ],
   "testPresets": [
     {
@@ -26,6 +34,12 @@
       "name": "release",
       "configurePreset": "msvc",
       "configuration": "Release",
+      "execution": { "jobs": 8 },
+      "output": { "outputOnFailure": true }
+    },
+    {
+      "name": "unix",
+      "configurePreset": "unix",
       "execution": { "jobs": 8 },
       "output": { "outputOnFailure": true }
     }

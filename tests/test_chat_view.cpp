@@ -146,3 +146,28 @@ TEST_CASE("CV2 offer_fresh only for a failed run with resume; history_detail for
     CHECK_FALSE(has(same, "C:/other"));
   }
 }
+
+TEST_CASE("multi-root C1 history compares the set of folder paths and describes another workspace") {
+  RunInfo info;
+  info.id = "r1";
+  info.workspace = "C:/w/app";
+  info.status = RunStatus::done;
+  info.folders = {{"app", "C:/w/app"}, {"server", "C:/w/server"}};
+  const auto same = history_detail(info, "C:/w/server",
+                                   {{"server", "C:/w/server"}, {"app", "C:/w/app"}});
+  CHECK(same == "done");
+  const auto different = history_detail(info, "C:/w/app",
+                                        {{"app", "C:/w/app"}, {"docs", "C:/w/docs"}});
+  CHECK(different == "done  app + server");
+  info.runs = 3;
+  CHECK(history_detail(info, "C:/w/server",
+                       {{"server", "C:/w/server"}, {"app", "C:/w/app"}}) ==
+        "done  3 messages");
+  CHECK(history_detail(info, "C:/w/app",
+                       {{"app", "C:/w/app"}, {"docs", "C:/w/docs"}}) ==
+        "done  3 messages  app + server");
+  info.runs = 1;
+  info.folders.clear();
+  CHECK(history_detail(info, "C:/w/server") == "done  C:/w/app");
+  CHECK(history_detail(info, "C:/w/app") == "done");
+}

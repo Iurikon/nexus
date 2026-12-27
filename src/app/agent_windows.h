@@ -8,6 +8,8 @@
 #include <nexus/config.h>
 #include <nexus/events.h>
 
+namespace nexus { struct ProviderRefresh; }
+
 namespace nexus::app {
 
 enum class ProviderMark { unassigned, claude, codex, gemini, deepseek, other };
@@ -25,7 +27,8 @@ struct ProviderIdentity {
 
 ProviderIdentity provider_identity(const Config&, std::string_view provider_id);
 std::string provider_work_text(const RunState&, std::string_view provider);
-std::string local_time(std::int64_t ms);
+std::string local_time(std::int64_t ms, const char* format = "%Y-%m-%d %H:%M");
+std::string refresh_text(const ProviderRefresh&, const Config&, std::string_view clock);
 std::string usage_reset_text(const UsageWindow&, std::int64_t now_ms);
 struct UsageMeterView {
   std::string title, value, reset, freshness;

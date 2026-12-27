@@ -1133,3 +1133,16 @@ TEST_CASE("U13: caps, error constants and returned error strings are exact") {
   CHECK_FALSE(save_error.has_value());
   CHECK(error == kErrorSave);
 }
+
+TEST_CASE("multi-root C2 screenshot messaging uses an absolute path when supplied") {
+  AttachmentDraft draft;
+  draft.items.push_back(make_attachment(".nexus/screenshots/a.png"));
+  const std::string prefix =
+      "Fix.\n\n[Nexus screenshot attachments]\n"
+      "The user attached image files to this message. Read every image file "
+      "listed below with your file-reading tools before planning or acting; "
+      "do not modify or delete them. They are saved in the workspace at:\n- ";
+  CHECK(compose_message("Fix.", draft) == prefix + ".nexus/screenshots/a.png");
+  draft.items.front().absolute_path = "C:/w/app/.nexus/screenshots/a.png";
+  CHECK(compose_message("Fix.", draft) == prefix + "C:/w/app/.nexus/screenshots/a.png");
+}

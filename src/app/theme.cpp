@@ -1,7 +1,9 @@
 #include <app/theme.h>
 #include <app/agent_windows.h>
+#include <app/asset_lookup.h>
 #include <app/chrome.h>
 #include <app/provider_marks_font.h>
+#include <app/theme_model.h>
 
 #include <algorithm>
 #include <array>
@@ -9,10 +11,12 @@
 #include <cstdio>
 #include <filesystem>
 #include <iterator>
+#include <numbers>
 
 #include <extras/FA6FreeSolidFontData.h>
 #include <extras/IconsFontAwesome6.h>
 #include <imgui_internal.h>
+#include <nexus/config.h>
 
 namespace nexus::app {
 namespace {
@@ -26,11 +30,11 @@ struct MarkGlyph {
 std::array g_mark_glyphs{MarkGlyph{ProviderMark::claude}, MarkGlyph{ProviderMark::codex},
                          MarkGlyph{ProviderMark::gemini}, MarkGlyph{ProviderMark::deepseek}};
 
-ImFont* load_font(const char* path, float size) {
-  std::error_code ignored;
-  if (!std::filesystem::is_regular_file(path, ignored)) return nullptr;
+ImFont* load_font(FontRole role, float size) {
+  const auto path = path_to_utf8(system_font(role));
+  if (path.empty()) return nullptr;
   // No glyph ranges: ImGui rasterises whatever a text needs, so č and ć just work.
-  return ImGui::GetIO().Fonts->AddFontFromFileTTF(path, size);
+  return ImGui::GetIO().Fonts->AddFontFromFileTTF(path.c_str(), size);
 }
 
 // Font Awesome as shipped with rlImGui, for the few icons on buttons.
@@ -48,14 +52,17 @@ ImVec4 mix(ImVec4 a, ImVec4 b, float t) {
           a.w + (b.w - a.w) * t};
 }
 
-// Cuts the upper left and the lower right corner.
-void cut_path(ImDrawList* list, ImVec2 min, ImVec2 max, float cut) {
-  list->PathLineTo({min.x + cut, min.y});
-  list->PathLineTo({max.x, min.y});
-  list->PathLineTo({max.x, max.y - cut});
-  list->PathLineTo({max.x - cut, max.y});
-  list->PathLineTo({min.x, max.y});
-  list->PathLineTo({min.x, min.y + cut});
+void trace_path(ImDrawList* list, Corner corner, ImVec2 min, ImVec2 max, float cut) {
+  const CornerPath path = corner_path(corner, {min.x, min.y}, {max.x, max.y}, cut);
+  for (int i = 0; i < path.count; ++i) {
+    const Vec2 p = path.points[static_cast<std::size_t>(i)];
+    list->PathLineTo({p.x, p.y});
+  }
+}
+
+ImU32 line_opacity(ImU32 colour, float factor) {
+  const auto alpha = static_cast<ImU32>(static_cast<float>(colour >> IM_COL32_A_SHIFT) * factor);
+  return (colour & ~IM_COL32_A_MASK) | (alpha << IM_COL32_A_SHIFT);
 }
 
 // ImGui has drawn the tabs. This cuts their upper corners and gives the selected and the
@@ -76,16 +83,36 @@ void draw_tab_edges(ImDrawList* list, const ImGuiTabBar& bar, bool focused) {
     }
     const float cut = std::round(chrome::tab_cut(right - left, bottom - top, g_scale));
     const ImU32 strip = packed(chrome::strip);
-    list->AddTriangleFilled({left, top}, {left + cut, top}, {left, top + cut}, strip);
-    list->AddTriangleFilled({right - cut, top}, {right, top}, {right, top + cut}, strip);
     const bool selected = bar.VisibleTabContentsId == tab.ID;
-    if (selected || g.HoveredId == tab.ID || g.ActiveId == tab.ID) {
-      const float line = std::max(1.0f, chrome::kEdge * g_scale), half = line / 2;
-      list->PathLineTo({left + half, top + cut});
-      list->PathLineTo({left + cut, top + half});
-      list->PathLineTo({right - cut, top + half});
-      list->PathLineTo({right - half, top + cut});
-      list->PathStroke(packed(selected && focused ? palette::gold : palette::gold_deep), 0, line);
+    const bool edge = selected || g.HoveredId == tab.ID || g.ActiveId == tab.ID;
+    const auto ink = packed(selected && focused ? palette::gold : palette::gold_deep);
+    const auto theme = active_theme();
+    const float tall = theme == ThemeId::taldarim ? std::min(bottom - top, 1.5f * cut) : cut;
+    if (theme == ThemeId::nerazim) {
+      constexpr float quarter = std::numbers::pi_v<float> / 2;
+      std::array<ImVec2, 7> arc{};
+      for (std::size_t i = 0; i < arc.size(); ++i) {
+        const float angle = -quarter + quarter * static_cast<float>(i) / 6;
+        arc[i] = {right - cut + cut * std::cos(angle), top + cut + cut * std::sin(angle)};
+        if (i > 0) list->AddTriangleFilled({right, top}, arc[i - 1], arc[i], strip);
+      }
+      if (edge) {
+        list->PathLineTo({left, top + 0.5f});
+        for (const ImVec2 point : arc) list->PathLineTo({point.x - 0.5f, point.y + 0.5f});
+        list->PathStroke(line_opacity(ink, 0.7f));
+      }
+    } else {
+      list->AddTriangleFilled({left, top}, {left + cut, top}, {left, top + tall}, strip);
+      list->AddTriangleFilled({right - cut, top}, {right, top}, {right, top + tall}, strip);
+      if (edge) {
+        const float line = theme == ThemeId::nexus ? std::max(1.0f, chrome::kEdge * g_scale) : 1;
+        const float half = line / 2;
+        list->PathLineTo({left + half, top + tall});
+        list->PathLineTo({left + cut, top + half});
+        list->PathLineTo({right - cut, top + half});
+        list->PathLineTo({right - half, top + tall});
+        list->PathStroke(ink, 0, line);
+      }
     }
     if (!fixed) list->PopClipRect();
   }
@@ -107,13 +134,13 @@ const Fonts& fonts() { return g_fonts; }
 float px(float at_100_percent) { return at_100_percent * g_scale; }
 
 void load_fonts() {
-  g_fonts.text = load_font("C:/Windows/Fonts/segoeui.ttf", kTextSize);
+  g_fonts.text = load_font(FontRole::text, kTextSize);
   if (!g_fonts.text) g_fonts.text = ImGui::GetIO().Fonts->AddFontDefaultVector();
-  g_fonts.strong = load_font("C:/Windows/Fonts/seguisb.ttf", kTextSize);
+  g_fonts.strong = load_font(FontRole::strong, kTextSize);
   if (!g_fonts.strong) g_fonts.strong = g_fonts.text;
   add_icons(g_fonts.text);
   if (g_fonts.strong != g_fonts.text) add_icons(g_fonts.strong);
-  g_fonts.mono = load_font("C:/Windows/Fonts/consola.ttf", kMonoSize);
+  g_fonts.mono = load_font(FontRole::mono, kMonoSize);
   if (!g_fonts.mono) g_fonts.mono = g_fonts.text;
   ImFontConfig marks_config;
   marks_config.FontDataOwnedByAtlas = false;
@@ -252,6 +279,19 @@ TaskStatus as_task_status(RunStatus status) {
 
 std::uint32_t status_colour(RunStatus status) { return status_colour(as_task_status(status)); }
 
+TaskStatus sign_mark(SignTone tone) {
+  switch (tone) {
+    case SignTone::working: return TaskStatus::running;
+    case SignTone::waiting: return TaskStatus::waiting;
+    case SignTone::done: return TaskStatus::done;
+    case SignTone::failed: return TaskStatus::failed;
+    case SignTone::quiet: break;
+  }
+  return TaskStatus::pending;
+}
+
+std::uint32_t sign_colour(SignTone tone) { return status_colour(sign_mark(tone)); }
+
 std::uint32_t message_colour(MessageKind kind) {
   switch (kind) {
     case MessageKind::question: return palette::gold;
@@ -343,18 +383,19 @@ void draw_provider_mark(ImDrawList* list, ImVec2 centre, float size,
   }
 }
 
-void draw_status(ImDrawList* list, ImVec2 c, float r, TaskStatus status, std::int64_t now_ms) {
-  const ImU32 colour = packed(status_colour(status));
+void draw_status(ImDrawList* list, ImVec2 c, float r, TaskStatus status, std::int64_t now_ms,
+                 float alpha) {
+  const ImU32 colour = packed(status_colour(status), alpha);
   const float line = std::max(1.5f, r * 0.24f);
   const float w = r * 0.8f;
   switch (status) {
     case TaskStatus::pending:
       list->AddQuad({c.x, c.y - r}, {c.x + w, c.y}, {c.x, c.y + r}, {c.x - w, c.y},
-                    packed(palette::ivory_shade, 0.6f), line * 0.8f);
+                    packed(palette::ivory_shade, 0.6f * alpha), line * 0.8f);
       break;
     case TaskStatus::running: {
       const float turn = static_cast<float>(now_ms % 1400) / 1400.0f * 2 * IM_PI;
-      list->AddCircle(c, r * 0.92f, packed(palette::cyan, 0.25f), 0, line);
+      list->AddCircle(c, r * 0.92f, packed(palette::cyan, 0.25f * alpha), 0, line);
       list->PathArcTo(c, r * 0.92f, turn, turn + 1.9f);
       list->PathStroke(colour, 0, line);
       draw_gem(list, c, r * 0.5f, colour);
@@ -362,7 +403,8 @@ void draw_status(ImDrawList* list, ImVec2 c, float r, TaskStatus status, std::in
     }
     case TaskStatus::waiting:   // an hourglass
       list->AddTriangleFilled({c.x - w, c.y - r}, {c.x + w, c.y - r}, c, colour);
-      list->AddTriangleFilled(c, {c.x + w, c.y + r}, {c.x - w, c.y + r}, packed(palette::gold, 0.55f));
+      list->AddTriangleFilled(c, {c.x + w, c.y + r}, {c.x - w, c.y + r},
+                              packed(palette::gold, 0.55f * alpha));
       break;
     case TaskStatus::done:
       list->PathLineTo({c.x - r * 0.8f, c.y + r * 0.05f});
@@ -373,8 +415,10 @@ void draw_status(ImDrawList* list, ImVec2 c, float r, TaskStatus status, std::in
     case TaskStatus::failed:
       list->AddQuadFilled({c.x, c.y - r * 1.1f}, {c.x + r * 1.1f, c.y}, {c.x, c.y + r * 1.1f},
                           {c.x - r * 1.1f, c.y}, colour);
-      list->AddLine({c.x, c.y - r * 0.5f}, {c.x, c.y + r * 0.12f}, packed(palette::void_blue), line);
-      list->AddCircleFilled({c.x, c.y + r * 0.45f}, line * 0.6f, packed(palette::void_blue));
+      list->AddLine({c.x, c.y - r * 0.5f}, {c.x, c.y + r * 0.12f},
+                    packed(palette::void_blue, alpha), line);
+      list->AddCircleFilled({c.x, c.y + r * 0.45f}, line * 0.6f,
+                            packed(palette::void_blue, alpha));
       break;
     case TaskStatus::cancelled:
       list->AddLine({c.x - w * 0.8f, c.y - w * 0.8f}, {c.x + w * 0.8f, c.y + w * 0.8f}, colour, line);
@@ -388,12 +432,15 @@ void draw_status(ImDrawList* list, ImVec2 c, float r, TaskStatus status, std::in
 
 void draw_cut_rect(ImDrawList* list, ImVec2 min, ImVec2 max, float cut, ImU32 fill, ImU32 line,
                    float thickness) {
+  const auto shape = theme_shape(active_theme());
   if (fill >> IM_COL32_A_SHIFT) {
-    cut_path(list, min, max, cut);
+    trace_path(list, shape.corner, min, max, cut);
     list->PathFillConvex(fill);
   }
   if (line >> IM_COL32_A_SHIFT) {
-    cut_path(list, {min.x + 0.5f, min.y + 0.5f}, {max.x - 0.5f, max.y - 0.5f}, cut);
+    const float inset = shape.corner == Corner::cut ? 0.5f : thickness / 2;
+    trace_path(list, shape.corner, {min.x + inset, min.y + inset}, {max.x - inset, max.y - inset}, cut);
+    if (shape.corner == Corner::crescent) line = line_opacity(line, 0.7f);
     list->PathStroke(line, ImDrawFlags_Closed, thickness);
   }
 }
@@ -413,7 +460,7 @@ bool cut_button(const char* label, ButtonKind kind, ImVec2 size) {
   if (kind == ButtonKind::main) {
     face = palette::gold, edge = palette::gold_light, ink = palette::void_blue;
   } else if (kind == ButtonKind::danger) {
-    face = 0x5A1F33, edge = palette::error;
+    face = palette::danger_fill, edge = palette::error;
   }
   ImVec4 fill = rgba(face);
   if (kind == ButtonKind::normal) {
@@ -425,7 +472,20 @@ bool cut_button(const char* label, ButtonKind kind, ImVec2 size) {
   }
   ImDrawList* const list = ImGui::GetWindowDrawList();
   const float cut = std::min(px(8), size.y * 0.3f);
-  draw_cut_rect(list, min, max, cut, ImGui::GetColorU32(fill), ImGui::GetColorU32(rgba(edge, 0.8f)));
+  const auto shape = theme_shape(active_theme());
+  const float line = kind == ButtonKind::main ? shape.line : 1;
+  draw_cut_rect(list, min, max, cut, ImGui::GetColorU32(fill), ImGui::GetColorU32(rgba(edge, 0.8f)), line);
+  if (kind == ButtonKind::main && shape.corner == Corner::crescent) {
+    list->PathArcTo({min.x + px(11), (min.y + max.y) / 2}, px(6), 1.9f, 4.4f, 8);
+    list->PathStroke(ImGui::GetColorU32(rgba(palette::gold_light, 0.7f)));
+  } else if (kind == ButtonKind::main && shape.barbs) {
+    const float y = (min.y + max.y) / 2;
+    for (const float side : {-1.0f, 1.0f}) {
+      const float x = side < 0 ? min.x + px(3) : max.x - px(3);
+      list->AddTriangleFilled({x, y}, {x - side * px(5), y - px(3)},
+                              {x - side * px(5), y + px(3)}, ImGui::GetColorU32(rgba(palette::gold_deep)));
+    }
+  }
   list->AddText({min.x + (size.x - text.x) / 2, min.y + (size.y - text.y) / 2},
                 ImGui::GetColorU32(rgba(ink)), label, end);
   if (ImGui::IsItemFocused() && ImGui::GetIO().NavVisible) {
@@ -465,6 +525,21 @@ void decorate_dock_tabs() {
 
 void section(const char* title) {
   ImGui::Dummy({0, px(2)});
+  const auto corner = theme_shape(active_theme()).corner;
+  if (corner != Corner::cut) {
+    const ImVec2 at = ImGui::GetCursorScreenPos();
+    ImGui::Dummy({px(9), ImGui::GetTextLineHeight()});
+    ImGui::SameLine(0, px(3));
+    ImDrawList* const list = ImGui::GetWindowDrawList();
+    const float y = at.y + px(6);
+    if (corner == Corner::crescent) {
+      list->PathArcTo({at.x + px(6), y}, px(4), 1.1f, 5.2f, 8);
+      list->PathStroke(packed(palette::gold, 0.7f));
+    } else {
+      list->AddTriangleFilled({at.x, y}, {at.x + px(7), y - px(3)}, {at.x + px(7), y + px(3)},
+                              packed(palette::gold));
+    }
+  }
   ImGui::PushFont(g_fonts.strong, kSmallSize);
   ImGui::TextColored(rgba(palette::gold), "%s", title);
   ImGui::PopFont();
@@ -472,7 +547,25 @@ void section(const char* title) {
   const float right = ImGui::GetCursorScreenPos().x + ImGui::GetContentRegionAvail().x;
   const float y = std::round((min.y + max.y) / 2) + 1;
   if (right > max.x + px(12)) {
-    ImGui::GetWindowDrawList()->AddRectFilledMultiColor(
+    auto* const list = ImGui::GetWindowDrawList();
+    if (corner == Corner::crescent) {
+      const float left = max.x + px(10);
+      list->AddRectFilledMultiColor({left, y - 0.5f}, {right, y + 0.5f}, packed(palette::gold_deep, 0.7f),
+          packed(palette::gold_deep, 0), packed(palette::gold_deep, 0), packed(palette::gold_deep, 0.25f));
+      return;
+    }
+    if (corner == Corner::barbed) {
+      const auto ink = packed(palette::gold_deep);
+      list->AddTriangleFilled({max.x + px(10), y}, {max.x + px(3), y - px(3)},
+                              {max.x + px(3), y + px(3)}, packed(palette::gold));
+      if (right > max.x + px(22)) {
+        list->AddLine({max.x + px(12), y}, {right - px(8), y}, ink);
+        list->AddLine({right - px(8), y}, {right - px(4), y - px(3)}, ink);
+        list->AddLine({right - px(4), y - px(3)}, {right, y}, ink);
+      }
+      return;
+    }
+    list->AddRectFilledMultiColor(
         {max.x + px(10), y}, {right, y + 1}, packed(palette::gold_deep, 0.9f),
         packed(palette::gold_deep, 0), packed(palette::gold_deep, 0),
         packed(palette::gold_deep, 0.9f));
@@ -513,6 +606,46 @@ void decorate_panel() {
   const float cut = px(12);
   const ImU32 outside = packed(palette::void_blue);
   list->PushClipRect(min, max, false);
+  const auto shape = theme_shape(active_theme());
+  if (shape.corner != Corner::cut) {
+    const CornerPath path = corner_path(shape.corner, {min.x, min.y}, {max.x, max.y}, cut);
+    const auto edge = [&](ImVec2 tip, int first, int last) {
+      for (int i = first; i < last; ++i) {
+        const Vec2 a = path.points[static_cast<std::size_t>(i)];
+        const Vec2 b = path.points[static_cast<std::size_t>(i + 1)];
+        list->AddTriangleFilled(tip, {a.x, a.y}, {b.x, b.y}, outside);
+      }
+    };
+    if (shape.corner == Corner::crescent) {
+      edge({max.x, min.y}, 1, 7);
+      edge({min.x, max.y}, 9, 15);
+      for (int inset : {0, 4}) {
+        const float offset = px(static_cast<float>(inset));
+        const auto arc = corner_path(shape.corner, {min.x + offset, min.y + offset},
+                                     {max.x - offset, max.y - offset}, cut);
+        for (int i = 1; i <= 7; ++i) {
+          const Vec2 point = arc.points[static_cast<std::size_t>(i)];
+          list->PathLineTo({point.x, point.y});
+        }
+        list->PathStroke(packed(palette::gold, 0.7f), 0, inset ? 0.7f : 1);
+      }
+    } else {
+      edge({max.x, min.y}, 1, 2);
+      edge(max, 3, 4);
+      edge({min.x, max.y}, 5, 6);
+      list->AddTriangleFilled(min, {min.x + cut, min.y}, {min.x, min.y + cut}, outside);
+      for (const float side : {-1.0f, 1.0f}) {
+        const float x = side < 0 ? min.x + cut : max.x - cut;
+        list->AddTriangleFilled({x, min.y}, {x + side * px(6), min.y + px(6)},
+                                {x - side * px(6), min.y + px(3)}, packed(palette::gold));
+      }
+    }
+    trace_path(list, shape.corner, min, max, cut);
+    list->PathStroke(packed(palette::gold_deep, shape.corner == Corner::crescent ? 0.56f : 0.8f),
+                     ImDrawFlags_Closed, shape.line);
+    list->PopClipRect();
+    return;
+  }
   list->AddTriangleFilled(min, {min.x + cut, min.y}, {min.x, min.y + cut}, outside);
   list->AddTriangleFilled(max, {max.x - cut, max.y}, {max.x, max.y - cut}, outside);
   draw_cut_rect(list, min, max, cut, 0, packed(palette::gold_deep, 0.8f));
@@ -520,6 +653,37 @@ void decorate_panel() {
   list->AddLine({min.x, min.y + cut}, {min.x + cut, min.y}, packed(palette::gold), px(1.5f));
   list->AddLine({max.x - cut, max.y}, {max.x, max.y - cut}, packed(palette::gold), px(1.5f));
   list->PopClipRect();
+}
+
+std::string display_label(std::string name) {
+  for (std::size_t pos = 0; (pos = name.find("##", pos)) != name.npos; pos += 4)
+    name.replace(pos, 2, "#\xE2\x80\x8B#");
+  return name;
+}
+
+bool folder_list(const std::vector<std::string>& names, int& chosen) {
+  const int before = chosen;
+  ImGui::AlignTextToFramePadding();
+  ImGui::TextColored(rgba(palette::ivory_shade), "Folder");
+  ImGui::SameLine();
+  // Its own popup must not disable it.
+  const ImGuiID own = ImHashStr("##ComboPopup", 0, ImGui::GetID("##folder"));
+  ImGui::BeginDisabled(ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopup) &&
+                       !ImGui::IsPopupOpen(own, ImGuiPopupFlags_None));
+  ImGui::SetNextItemWidth(std::min(px(280), ImGui::GetContentRegionAvail().x));
+  const std::string shown = names.at(static_cast<std::size_t>(chosen));
+  if (ImGui::BeginCombo("##folder", shown.c_str())) {
+    for (int i = 0; i < static_cast<int>(names.size()); ++i) {
+      const std::string& name = names[static_cast<std::size_t>(i)];
+      ImGui::PushID(name.c_str());
+      if (ImGui::Selectable(display_label(name).c_str(), i == chosen)) chosen = i;
+      if (i == before) ImGui::SetItemDefaultFocus();
+      ImGui::PopID();
+    }
+    ImGui::EndCombo();
+  }
+  ImGui::EndDisabled();
+  return chosen != before;
 }
 
 }  // namespace nexus::app

@@ -12,11 +12,24 @@ enum class DirtyChoice { save_all, discard, cancel };
 enum class ToolResult { ok, needs_decision, cancelled, error };
 struct EditorDocument { std::string path, text; bool dirty = false; };
 
+// A folder as WorkspaceFiles needs it, looked up beforehand.
+struct PreparedWorkspaceRoot {
+  std::filesystem::path requested;   // input folder path, matched by same_path
+  std::filesystem::path root;        // final path from the directory handle; empty if invalid
+  std::string identity;              // names the folder on disk; empty if invalid
+  bool operator==(const PreparedWorkspaceRoot&) const = default;
+};
+
+// Opens the folder, which can take long, so it can run on any thread.
+PreparedWorkspaceRoot prepare_workspace_root(const std::filesystem::path& path);
+
 class WorkspaceFiles {
  public:
   static constexpr std::size_t max_file_size = 2 * 1024 * 1024;
   bool set_workspace(const std::filesystem::path&);
+  bool set_workspace(const PreparedWorkspaceRoot& prepared);   // no disk access
   const std::filesystem::path& workspace() const { return workspace_; }
+  PreparedWorkspaceRoot prepared_root() const { return {workspace_, workspace_, workspace_identity_}; }
   ToolResult resolve_dirty(DirtyChoice, std::string& error);
   bool has_dirty() const;
   ToolResult open_file(std::string_view, std::string& error);
@@ -44,5 +57,9 @@ class WorkspaceFiles {
   std::vector<Snapshot> snapshots_;
   std::string opened_path_;
 };
+
+// What WorkspaceFiles::list does, for any thread.
+std::vector<WorkspaceFiles::Entry> list_directory(const PreparedWorkspaceRoot& root,
+                                                  std::string_view directory, std::string& error);
 
 }

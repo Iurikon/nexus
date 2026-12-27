@@ -20,6 +20,7 @@ struct HostEnv {
   std::map<std::string, std::string> vars;     // process environment
   std::function<std::optional<std::string>(EnvScope, std::string_view name)> registry;
   std::filesystem::path home, local_app_data;
+  std::function<HostEnv()> reload;
   static HostEnv system();
 };
 
@@ -56,6 +57,9 @@ struct Config {
   Limits limits;
   std::vector<ProviderConfig> providers;
   int revision = kConfigRevision;
+  std::string theme = "nexus";
+  std::vector<std::string> recent_workspaces;   // newest first, up to 10
+  bool winner_leads = true;
   static Config defaults();
 };
 

@@ -16,7 +16,10 @@ class AgentWindows {
   static constexpr const char* activity_window = "Activity###Output";
   void menu();
   void open_activity(const RunState&, std::string_view agent = {}, bool focus = true);
-  void draw(const RunState&, const Config&, std::int64_t now_ms, std::string& selected);
+  void draw(const RunState&, const Config&, std::int64_t now_ms, std::string& selected, int slot = 0);
+  // On a switch from the office with `other`: its two windows stay open or closed. A window that
+  // was just asked for here opens in any case.
+  void take_windows(const AgentWindows& other);
 
  private:
   void sync_run(const RunState&);

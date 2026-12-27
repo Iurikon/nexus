@@ -1,8 +1,9 @@
-"""Static contract tests for the release pipeline (design cases W1-W12).
+"""Static contract tests for the release pipeline (design checks B1-B4, B10 and release-pipeline.md).
 
 The workflow, CMakeLists.txt, docs and ignore file are parsed as text with the
 Python standard library only (no PyYAML, no GitHub calls). Expected values and
-tokens come from docs/design/release-pipeline.md sections 3, 4, 6, 7 and 9.2.
+tokens come from docs/design/releases-ports-scores.md section 2 and
+docs/design/release-pipeline.md sections 4, 6 and 7.
 """
 
 import ast
@@ -18,6 +19,16 @@ PACKAGED_README = REPO_ROOT / "packaging" / "README.txt"
 RELEASING_DOC = REPO_ROOT / "docs" / "RELEASING.md"
 TESTS_DIR = Path(__file__).resolve().parent
 
+EXPECTED_JOBS = {
+    "version",
+    "windows",
+    "macos",
+    "debian",
+    "fedora",
+    "arch",
+    "publish",
+}
+
 README_TOKENS = [
     "Windows 10",
     "Windows 11",
@@ -25,11 +36,9 @@ README_TOKENS = [
     "assets/floor",
     "Claude",
     "Codex",
-    "Gemini",
     "DeepSeek",
     "claude.exe",
     "codex.exe",
-    "agy.exe",
     "DEEPSEEK_API_KEY",
     "config.json",
     "SmartScreen",
@@ -39,19 +48,15 @@ README_TOKENS = [
 ]
 
 RELEASING_TOKENS = [
-    "git tag v0.1.0",
-    "git push origin v0.1.0",
-    "git push origin master",
-    "https://github.com/Iurikon/nexus/releases/latest/download/nexus-windows-x64.zip",
-    "https://github.com/Iurikon/nexus/releases/latest/download/nexus.exe",
+    "git tag 0.0.1",
+    "git push origin 0.0.1",
+    "workflow_dispatch",
+    "NEXUS_VERSION",
     "Visual Studio 17 2022",
     "Visual Studio 18 2026",
     "python -m unittest discover -s tests/release -v",
-    "python scripts/package_release.py",
-    "--cleanup-tag",
-    "Workflow permissions",
+    "python scripts/package_release.py windows",
     "GITHUB_TOKEN",
-    "public",
     "SHA256SUMS.txt",
     "dumpbin /dependents",
 ]
@@ -244,17 +249,21 @@ def parse_steps(job_block: str) -> list:
     return steps
 
 
-def step_scalar(step_text: str, field: str):
+def step_run_body(step_text: str) -> str:
+    """Return the text of a step's run: field (inline or block scalar), or ''."""
     lines = step_text.splitlines()
     if not lines:
-        return None
-    pattern = re.compile(rf"^['\"]?{re.escape(field)}['\"]?\s*:(.*)$")
+        return ""
+    pattern = re.compile(r"^['\"]?run['\"]?\s*:(.*)$")
     first = lines[0].strip()
     if first.startswith("-"):
         first = first[1:].strip()
-    match = pattern.match(first)
-    if match:
-        return clean_scalar(match.group(1))
+    first_match = pattern.match(first)
+    if first_match:
+        rest = first_match.group(1).strip()
+        if rest and rest[0] not in "|>":
+            return rest
+        return "\n".join(lines[1:])
     prop_indent = None
     for line in lines[1:]:
         stripped = line.strip()
@@ -263,14 +272,22 @@ def step_scalar(step_text: str, field: str):
         prop_indent = indent_of(line)
         break
     if prop_indent is None:
-        return None
-    for line in lines[1:]:
+        return ""
+    for index, line in enumerate(lines[1:], start=1):
         if indent_of(line) != prop_indent:
             continue
         match = pattern.match(line.strip())
         if match:
-            return clean_scalar(match.group(1))
-    return None
+            rest = match.group(1).strip()
+            if rest and rest[0] not in "|>":
+                return rest
+            body = []
+            for sub in lines[index + 1:]:
+                if sub.strip() and indent_of(sub) <= prop_indent:
+                    break
+                body.append(sub)
+            return "\n".join(body)
+    return ""
 
 
 class WorkflowContractTests(unittest.TestCase):
@@ -299,10 +316,7 @@ class WorkflowContractTests(unittest.TestCase):
         return jobs[name]
 
     def job_steps(self, name: str) -> list:
-        jobs = self.jobs(self.workflow_stripped())
-        if name not in jobs:
-            self.fail(f"workflow has no job {name!r}; jobs={sorted(jobs)}")
-        return parse_steps(jobs[name][1])
+        return parse_steps(self.job(name, self.workflow_stripped())[1])
 
     def find_step(self, steps: list, predicate, description: str):
         for index, step in enumerate(steps):
@@ -310,31 +324,108 @@ class WorkflowContractTests(unittest.TestCase):
                 return index, step
         self.fail(f"no workflow step found for: {description}")
 
-    # -- W1: triggers ------------------------------------------------------
+    # -- B1: triggers and forbidden tokens ---------------------------------
 
-    def test_w1_triggers(self):
+    def test_b1_triggers_and_no_rolling_release(self):
         text = self.workflow_stripped()
-        self.assertNotIn("pull_request_target", text)
         on_node = find_entry_block(text, "on", 0)
         self.assertIsNotNone(on_node, "workflow must have a top-level on: block")
         events = mapping_children(on_node[1])
         self.assertEqual(
             set(events),
-            {"push", "pull_request", "workflow_dispatch"},
+            {"push", "workflow_dispatch"},
             f"unexpected trigger set: {sorted(events)}",
         )
         push = mapping_children(events["push"][1])
-        self.assertIn("branches", push, "push trigger must filter branches")
-        self.assertIn("tags", push, "push trigger must filter tags")
-        self.assertIn("master", list_values(push["branches"]))
-        self.assertIn("v*", list_values(push["tags"]))
-        pull_request = mapping_children(events["pull_request"][1])
-        self.assertIn("branches", pull_request)
-        self.assertIn("master", list_values(pull_request["branches"]))
+        self.assertEqual(
+            set(push),
+            {"tags"},
+            f"push trigger must only filter tags; found {sorted(push)}",
+        )
+        self.assertEqual(
+            list_values(push["tags"]),
+            ["[0-9]+.[0-9]+.[0-9]+"],
+            "push tags must match MAJOR.MINOR.PATCH without v",
+        )
+        for forbidden in (
+            "branches:",
+            "pull_request",
+            "release delete",
+            "--cleanup-tag",
+            "cmake --preset",
+            "CMakePresets.json",
+        ):
+            self.assertNotIn(
+                forbidden,
+                text,
+                f"workflow must not contain {forbidden!r}",
+            )
 
-    # -- W2: permissions and credentials -----------------------------------
+    # -- B2: jobs, publish needs and gating --------------------------------
 
-    def test_w2_permissions_and_credentials(self):
+    def test_b2_jobs_and_publish_gating(self):
+        text = self.workflow_stripped()
+        jobs = self.jobs(text)
+        self.assertEqual(
+            set(jobs),
+            EXPECTED_JOBS,
+            f"expected exactly the seven jobs {sorted(EXPECTED_JOBS)}; got {sorted(jobs)}",
+        )
+
+        publish = jobs["publish"]
+        children = mapping_children(publish[1])
+        self.assertIn("needs", children)
+        self.assertEqual(
+            set(list_values(children["needs"])),
+            EXPECTED_JOBS - {"publish"},
+            "publish must wait for all six platform/version jobs",
+        )
+        self.assertIn("if", children)
+        condition = clean_scalar(children["if"][2])
+        condition = re.sub(r"^\$\{\{\s*|\s*\}\}$", "", condition)
+        condition = condition.replace('"', "'")
+        compact = re.sub(r"\s+", " ", condition).strip()
+        compact = re.sub(r"\s*(&&|\|\||==|,|\(|\))\s*", r"\1", compact)
+        self.assertEqual(
+            compact,
+            "github.event_name=='push'&&github.ref_type=='tag'",
+            "publish must run only on push of a tag, never workflow_dispatch or always()",
+        )
+        self.assertNotIn("always()", condition)
+
+        # Publish downloads all platform artifacts, runs collect, and publishes once.
+        steps = parse_steps(publish[1])
+        i_download, download = self.find_step(
+            steps,
+            lambda s: re.search(r"uses\s*:\s*actions/download-artifact@v8\b", s),
+            "actions/download-artifact@v8 in publish",
+        )
+        self.assertRegex(download, r"pattern\s*:\s*['\"]?nexus-\*['\"]?")
+        self.assertRegex(download, r"merge-multiple\s*:\s*true\b")
+
+        i_collect, collect_step = self.find_step(
+            steps,
+            lambda s: re.search(r"scripts/package_release\.py\s+collect\b", s),
+            "package_release.py collect step in publish",
+        )
+        self.assertRegex(collect_step, r"--in\s+packages\b")
+        self.assertRegex(collect_step, r"--out\s+dist\b")
+
+        i_release, release_step = self.find_step(
+            steps,
+            lambda s: re.search(r"gh\s+release\s+create\b", s),
+            "gh release create step in publish",
+        )
+        release_clean = flatten_continuations(strip_comments(release_step))
+        self.assertRegex(release_clean, r"--verify-tag\b")
+        self.assertRegex(release_clean, r"--latest\b")
+        self.assertRegex(release_clean, r"gh\s+release\s+upload\b.*--clobber\b")
+        self.assertLess(i_download, i_collect)
+        self.assertLess(i_collect, i_release)
+
+    # -- B3: permissions and secrets ---------------------------------------
+
+    def test_b3_permissions_and_secrets(self):
         text = self.workflow_stripped()
         top_permissions = find_entry_block(text, "permissions", 0)
         self.assertIsNotNone(
@@ -356,10 +447,15 @@ class WorkflowContractTests(unittest.TestCase):
         )
         writes = re.findall(r"contents\s*:\s*['\"]?write['\"]?", text)
         self.assertEqual(
-            len(writes), 1, "only publish may request contents: write"
+            len(writes), 1, "contents: write must occur once, only in publish"
         )
-        build_block = strip_comments(self.job("build", text)[1])
-        self.assertNotRegex(build_block, r"contents\s*:\s*['\"]?write['\"]?")
+        for name in EXPECTED_JOBS - {"publish"}:
+            job_text = strip_comments(self.job(name, text)[1])
+            self.assertNotRegex(
+                job_text,
+                r"contents\s*:\s*['\"]?write['\"]?",
+                f"job {name} must not request contents: write",
+            )
 
         secret_refs = set(re.findall(r"secrets\.([A-Za-z0-9_]+)", text))
         self.assertEqual(
@@ -373,288 +469,105 @@ class WorkflowContractTests(unittest.TestCase):
             "workflow must not reference a PAT or GH_PAT",
         )
 
-    # -- W3: build job commands, generator and ordering --------------------
+    # -- B4: containers, runners, shell injection guard --------------------
 
-    def test_w3_build_job_commands_and_order(self):
+    def test_b4_containers_runners_and_no_expression_in_run(self):
         text = self.workflow_stripped()
-        build_children = mapping_children(self.job("build", text)[1])
-        self.assertIn("runs-on", build_children)
-        self.assertEqual(
-            clean_scalar(build_children["runs-on"][2]), "windows-2022"
-        )
-        steps = parse_steps(self.job("build", text)[1])
 
-        i_checkout, _ = self.find_step(
-            steps,
-            lambda s: re.search(r"uses\s*:\s*actions/checkout@v4\b", s),
-            "actions/checkout@v4",
-        )
-        i_python, python_step = self.find_step(
-            steps,
-            lambda s: re.search(r"uses\s*:\s*actions/setup-python@v5\b", s),
-            "actions/setup-python@v5",
-        )
-        self.assertRegex(
-            strip_comments(python_step),
-            r"python-version\s*:\s*['\"]?3\.x['\"]?",
-        )
-        i_tests, _ = self.find_step(
-            steps,
-            lambda s: re.search(
-                r"python\s+-m\s+unittest\s+discover\s+-s\s+tests/release\s+-v",
-                s,
-            ),
-            "offline unittest command",
-        )
-        i_configure, configure_step = self.find_step(
-            steps,
-            lambda s: re.search(r"cmake\s+-S\s+\.\s+-B\s+build", s),
-            "cmake configure command",
-        )
-        i_build, build_step = self.find_step(
-            steps,
-            lambda s: re.search(r"cmake\s+--build\s+build", s),
-            "cmake build command",
-        )
-        i_static, _ = self.find_step(
-            steps,
-            lambda s: re.search(r"dumpbin\s+/dependents", s),
-            "static runtime verification step",
-        )
-        i_ctest, ctest_step = self.find_step(
-            steps,
-            lambda s: re.search(r"ctest\s+--test-dir\s+build\s+-C\s+Release", s),
-            "ctest command",
-        )
-        i_package, package_step = self.find_step(
-            steps,
-            lambda s: re.search(r"scripts/package_release\.py", s),
-            "package step",
-        )
-        i_upload, _ = self.find_step(
-            steps,
-            lambda s: re.search(r"uses\s*:\s*actions/upload-artifact@v4\b", s),
-            "upload-artifact step",
-        )
+        expected_runners = {
+            "version": "ubuntu-24.04",
+            "windows": "windows-2022",
+            "macos": "${{ matrix.runner }}",
+            "debian": "ubuntu-24.04",
+            "fedora": "ubuntu-24.04",
+            "arch": "ubuntu-24.04",
+            "publish": "ubuntu-24.04",
+        }
+        for job_name, runner in expected_runners.items():
+            children = mapping_children(self.job(job_name, text)[1])
+            self.assertIn("runs-on", children, f"{job_name} needs runs-on")
+            self.assertEqual(
+                clean_scalar(children["runs-on"][2]),
+                runner,
+                f"{job_name} runs-on mismatch",
+            )
 
-        self.assertLess(i_checkout, i_python)
-        self.assertLess(i_python, i_tests)
-        self.assertLess(
-            i_tests, i_configure, "offline tests must run before cmake configure"
-        )
-        self.assertLess(i_configure, i_build)
-        self.assertLess(i_build, i_static)
-        self.assertLess(i_static, i_ctest)
-        self.assertLess(i_ctest, i_package)
-        self.assertLess(i_package, i_upload)
+        expected_containers = {
+            "debian": "debian:13",
+            "fedora": "fedora:44",
+            "arch": "archlinux:base-devel",
+        }
+        for job_name, image in expected_containers.items():
+            children = mapping_children(self.job(job_name, text)[1])
+            self.assertIn("container", children, f"{job_name} needs container:")
+            self.assertEqual(
+                clean_scalar(children["container"][2]),
+                image,
+                f"{job_name} container mismatch",
+            )
 
-        configure = strip_comments(configure_step)
-        self.assertRegex(
-            configure, r"-G\s+['\"]Visual Studio 17 2022['\"]"
-        )
-        self.assertRegex(configure, r"-A\s+x64\b")
-        self.assertRegex(configure, r"-DCMAKE_BUILD_TYPE=Release\b")
+        # macOS matrix must include both arm64 (macos-26) and x64 (macos-26-intel).
+        macos_block = strip_comments(self.job("macos", text)[1])
+        self.assertRegex(macos_block, r"arch\s*:\s*['\"]?arm64['\"]?.*runner\s*:\s*['\"]?macos-26['\"]?")
+        self.assertRegex(macos_block, r"arch\s*:\s*['\"]?x64['\"]?.*runner\s*:\s*['\"]?macos-26-intel['\"]?")
 
-        build = strip_comments(build_step)
-        self.assertRegex(build, r"--config\s+Release\b")
-        self.assertRegex(build, r"--parallel\b")
+        # Version and ref names must reach shell only via env, never ${{ }} inside run:.
+        for job_name, job_node in self.jobs(text).items():
+            for idx, step in enumerate(parse_steps(job_node[1])):
+                body = step_run_body(strip_comments(step))
+                self.assertNotIn(
+                    "${{ needs.version",
+                    body,
+                    f"{job_name} step {idx} interpolates needs.version inside run:",
+                )
+                self.assertNotIn(
+                    "${{ github.ref_name",
+                    body,
+                    f"{job_name} step {idx} interpolates github.ref_name inside run:",
+                )
 
-        ctest = strip_comments(ctest_step)
-        self.assertRegex(ctest, r"--output-on-failure\b")
-        self.assertRegex(ctest, r"--no-tests=error\b")
-
-        package = strip_comments(package_step)
-        self.assertRegex(
-            package,
-            r"scripts/package_release\.py\s+--exe\s+build/Release/nexus\.exe"
-            r"\s+--assets\s+assets/floor"
-            r"\s+--readme\s+packaging/README\.txt"
-            r"\s+--out\s+dist\b",
-        )
-
-        self.assertNotRegex(text, r"--preset\b", "CI must not use presets")
-        self.assertNotIn("CMakePresets.json", text)
-
-    # -- W4: artifact seam -------------------------------------------------
-
-    def test_w4_artifact_seam(self):
-        build_steps = self.job_steps("build")
-        _, upload = self.find_step(
-            build_steps,
-            lambda s: re.search(r"uses\s*:\s*actions/upload-artifact@v4\b", s),
-            "upload-artifact@v4 in build",
-        )
-        upload_clean = strip_comments(upload)
-        self.assertRegex(upload_clean, r"name\s*:\s*['\"]?release-dist['\"]?")
-        self.assertRegex(upload_clean, r"path\s*:\s*['\"]?dist/['\"]?")
-        self.assertRegex(
-            upload_clean, r"if-no-files-found\s*:\s*['\"]?error['\"]?"
-        )
-
-        publish_steps = self.job_steps("publish")
-        _, download = self.find_step(
-            publish_steps,
-            lambda s: re.search(
-                r"uses\s*:\s*actions/download-artifact@v4\b", s
-            ),
-            "download-artifact@v4 in publish",
-        )
-        download_clean = strip_comments(download)
-        self.assertRegex(
-            download_clean, r"name\s*:\s*['\"]?release-dist['\"]?"
-        )
-        self.assertRegex(download_clean, r"path\s*:\s*['\"]?dist/?['\"]?")
-
-    # -- W5: publish gating ------------------------------------------------
-
-    def test_w5_publish_gating(self):
-        text = self.workflow_stripped()
-        publish = self.job("publish", text)
-        children = mapping_children(publish[1])
-        self.assertIn("needs", children)
-        self.assertIn("build", list_values(children["needs"]))
-        self.assertIn("runs-on", children)
-        self.assertEqual(
-            clean_scalar(children["runs-on"][2]), "windows-2022"
-        )
-        self.assertIn("if", children)
-        condition = clean_scalar(children["if"][2])
-        condition = re.sub(r"^\$\{\{\s*|\s*\}\}$", "", condition)
-        condition = condition.replace('"', "'")
-        compact = re.sub(r"\s+", " ", condition).strip()
-        compact = re.sub(r"\s*(&&|\|\||==|,|\(|\))\s*", r"\1", compact)
-        self.assertEqual(
-            compact,
-            "github.event_name=='push'"
-            "&&(github.ref=='refs/heads/master'"
-            "||startsWith(github.ref,'refs/tags/v'))",
-            "publish must be gated to push of master or v* tags only",
-        )
-        self.assertIn("permissions", children)
-        self.assertEqual(
-            mapping_values(children["permissions"]), {"contents": "write"}
-        )
-
-    # -- W6: release commands ----------------------------------------------
-
-    def test_w6_publish_release_commands(self):
-        text = self.workflow_stripped()
-        publish = self.job("publish", text)
-        children = mapping_children(publish[1])
-        self.assertIn("env", children)
-        env = mapping_values(children["env"])
-        self.assertEqual(
-            env.get("GH_TOKEN"),
-            "${{ secrets.GITHUB_TOKEN }}",
-            "publish env must set GH_TOKEN from secrets.GITHUB_TOKEN",
-        )
-        self.assertEqual(
-            env.get("GH_REPO"),
-            "${{ github.repository }}",
-            "publish env must set GH_REPO from github.repository",
-        )
-
-        steps = parse_steps(publish[1])
-        i_download, _ = self.find_step(
-            steps,
-            lambda s: re.search(
-                r"uses\s*:\s*actions/download-artifact@v4\b", s
-            ),
-            "download-artifact step",
-        )
-        i_latest, latest = self.find_step(
-            steps,
-            lambda s: re.search(r"gh\s+release\s+delete\s+latest", s),
-            "rolling latest release step",
-        )
-        i_version, version = self.find_step(
-            steps,
-            lambda s: re.search(r"--verify-tag", s),
-            "versioned release step",
-        )
-        self.assertLess(i_download, i_latest)
-        self.assertLess(i_download, i_version)
-
-        latest_clean = flatten_continuations(strip_comments(latest))
-        self.assertRegex(
-            latest_clean,
-            r"gh\s+release\s+delete\s+latest\s+--yes\s+--cleanup-tag\b",
-        )
-        self.assertRegex(
-            latest_clean,
-            r"gh\s+api\s+--method\s+DELETE\s+"
-            r"['\"]?repos/\$\{GITHUB_REPOSITORY\}/git/refs/tags/latest['\"]?",
-        )
-        self.assertRegex(
-            latest_clean,
-            r"gh\s+release\s+create\s+latest\s+"
-            r"dist/nexus\.exe\s+dist/nexus-windows-x64\.zip\s+dist/SHA256SUMS\.txt",
-        )
-        self.assertRegex(latest_clean, r"--target\b")
-        self.assertEqual(step_scalar(latest, "shell"), "bash")
-        latest_if = step_scalar(latest, "if") or ""
-        self.assertRegex(
-            latest_if, r"github\.ref\s*==\s*['\"]refs/heads/master['\"]"
-        )
-
-        version_clean = flatten_continuations(strip_comments(version))
-        self.assertRegex(
-            version_clean,
-            r"gh\s+release\s+create\s+['\"]?\$\{?tag\}?['\"]?\s+"
-            r"dist/nexus\.exe\s+dist/nexus-windows-x64\.zip\s+dist/SHA256SUMS\.txt",
-        )
-        self.assertRegex(version_clean, r"--verify-tag\b")
-        self.assertNotIn(
-            "--cleanup-tag",
-            version_clean,
-            "versioned releases must never delete the pushed tag",
-        )
-        self.assertRegex(
-            version_clean,
-            r"gh\s+release\s+upload\s+['\"]?\$\{?tag\}?['\"]?\s+"
-            r"dist/nexus\.exe\s+dist/nexus-windows-x64\.zip\s+dist/SHA256SUMS\.txt"
-            r"\s+--clobber\b",
-        )
-        self.assertEqual(step_scalar(version, "shell"), "bash")
-        version_if = step_scalar(version, "if") or ""
-        self.assertRegex(
-            version_if,
-            r"startsWith\(\s*github\.ref\s*,\s*['\"]refs/tags/v['\"]\s*\)",
-        )
-
-    # -- W7: concurrency ---------------------------------------------------
-
-    def test_w7_concurrency(self):
-        text = self.workflow_stripped()
+        # Concurrency guarantees remain intact.
         concurrency = find_entry_block(text, "concurrency", 0)
-        self.assertIsNotNone(
-            concurrency, "workflow needs top-level concurrency: block"
-        )
+        self.assertIsNotNone(concurrency)
         values = mapping_values(concurrency)
-        self.assertIn("group", values)
         self.assertRegex(
-            values["group"], r"^nexus-release-\$\{\{\s*github\.ref\s*\}\}$"
+            values.get("group", ""), r"^nexus-release-\$\{\{\s*github\.ref\s*\}\}$"
         )
-        self.assertEqual(
-            values.get("cancel-in-progress", "").lower(), "false"
+        self.assertEqual(values.get("cancel-in-progress", "").lower(), "false")
+
+        publish_children = mapping_children(self.job("publish", text)[1])
+        self.assertIn("concurrency", publish_children)
+        publish_conc = mapping_values(publish_children["concurrency"])
+        self.assertEqual(publish_conc.get("group"), "nexus-publish")
+        self.assertEqual(publish_conc.get("cancel-in-progress", "").lower(), "false")
+
+        # Offline tests run in the version job before any platform job starts.
+        version_steps = self.job_steps("version")
+        self.find_step(
+            version_steps,
+            lambda s: re.search(
+                r"python3?\s+-m\s+unittest\s+discover\s+-s\s+tests/release\s+-v", s
+            ),
+            "offline release unittest in version job",
+        )
+        self.find_step(
+            version_steps,
+            lambda s: re.search(r"scripts/package_release\.py\s+check-version\b", s),
+            "check-version in version job",
         )
 
-        publish = self.job("publish", text)
-        publish_children = mapping_children(publish[1])
-        self.assertIn(
-            "concurrency",
-            publish_children,
-            "publish job needs its own concurrency block",
-        )
-        publish_values = mapping_values(publish_children["concurrency"])
-        self.assertEqual(publish_values.get("group"), "nexus-publish")
-        self.assertEqual(
-            publish_values.get("cancel-in-progress", "").lower(), "false"
-        )
+    def test_debian_package_depends_on_both_font_packages(self):
+        # Since Debian 13 the mono font is no longer in fonts-dejavu-core.
+        text = (REPO_ROOT / "cmake" / "packaging.cmake").read_text(encoding="utf-8")
+        depends = re.search(r'CPACK_DEBIAN_PACKAGE_DEPENDS\s+"([^"]*)"', text)
+        self.assertIsNotNone(depends)
+        names = [name.strip() for name in depends.group(1).split(",")]
+        self.assertIn("fonts-dejavu-core", names)
+        self.assertIn("fonts-dejavu-mono", names)
 
-    # -- W8: static MSVC runtime -------------------------------------------
+    # -- Windows static MSVC runtime & package step ------------------------
 
-    def test_w8_static_msvc_runtime(self):
+    def test_windows_static_msvc_runtime_and_steps(self):
         cmake = self.require_file(CMAKE).read_text(encoding="utf-8")
         runtime = re.search(
             r'(?m)^\s*set\(\s*CMAKE_MSVC_RUNTIME_LIBRARY\s+'
@@ -669,25 +582,36 @@ class WorkflowContractTests(unittest.TestCase):
         dependencies = re.search(
             r"(?m)^\s*include\(\s*cmake/dependencies\.cmake\s*\)", cmake
         )
-        self.assertIsNotNone(
-            dependencies,
-            "CMakeLists.txt must include cmake/dependencies.cmake",
-        )
+        self.assertIsNotNone(dependencies)
         self.assertLess(
             runtime.start(),
             dependencies.start(),
             "static runtime must be set before include(cmake/dependencies.cmake)",
         )
         project = re.search(r"(?m)^\s*project\s*\(", cmake)
-        self.assertIsNotNone(project, "CMakeLists.txt must call project()")
+        self.assertIsNotNone(project)
         self.assertLess(
             project.start(),
             runtime.start(),
             "static runtime must be set after project()",
         )
 
-        steps = self.job_steps("build")
-        _, static_step = self.find_step(
+        steps = self.job_steps("windows")
+        i_cfg, cfg = self.find_step(
+            steps,
+            lambda s: re.search(r"cmake\s+-S\s+\.\s+-B\s+build", s),
+            "windows cmake configure",
+        )
+        self.assertRegex(cfg, r"-G\s+['\"]Visual Studio 17 2022['\"]")
+        self.assertRegex(cfg, r"-A\s+x64\b")
+        self.assertRegex(cfg, r'-DNEXUS_VERSION="\$VERSION"')
+
+        i_build, _ = self.find_step(
+            steps,
+            lambda s: re.search(r"cmake\s+--build\s+build\s+--config\s+Release", s),
+            "windows cmake build",
+        )
+        i_static, static_step = self.find_step(
             steps,
             lambda s: re.search(r"dumpbin\s+/dependents", s),
             "static runtime verification step",
@@ -699,21 +623,81 @@ class WorkflowContractTests(unittest.TestCase):
         self.assertRegex(
             static_clean,
             r"\bthrow\b|\bexit\s+[1-9]",
-            "the static runtime step must fail the job on a dynamic dependency",
+            "the static runtime step must fail on a dynamic dependency",
         )
 
-    # -- W9: .gitignore ----------------------------------------------------
+        i_ctest, ctest_step = self.find_step(
+            steps,
+            lambda s: re.search(r"ctest\s+--test-dir\s+build\s+-C\s+Release", s),
+            "windows ctest step",
+        )
+        self.assertRegex(ctest_step, r"--output-on-failure\b")
+        self.assertRegex(ctest_step, r"--no-tests=error\b")
 
-    def test_w9_gitignore(self):
+        i_pkg, pkg_step = self.find_step(
+            steps,
+            lambda s: re.search(r"scripts/package_release\.py\s+windows\b", s),
+            "windows package step",
+        )
+        self.assertRegex(pkg_step, r"--exe\s+build/Release/nexus\.exe\b")
+        self.assertRegex(pkg_step, r"--assets\s+assets/floor\b")
+        self.assertRegex(pkg_step, r"--themes\s+assets/themes\b")
+        self.assertRegex(pkg_step, r"--readme\s+packaging/README\.txt\b")
+        self.assertRegex(pkg_step, r"--out\s+dist\b")
+
+        i_upload, upload = self.find_step(
+            steps,
+            lambda s: re.search(r"uses\s*:\s*actions/upload-artifact@v7\b", s),
+            "windows upload-artifact@v7",
+        )
+        self.assertRegex(upload, r"name\s*:\s*['\"]?nexus-windows['\"]?")
+        self.assertLess(i_cfg, i_build)
+        self.assertLess(i_build, i_static)
+        self.assertLess(i_static, i_ctest)
+        self.assertLess(i_ctest, i_pkg)
+        self.assertLess(i_pkg, i_upload)
+
+    # -- B10: CMakeLists.txt version block ---------------------------------
+
+    def test_b10_cmake_version_block(self):
+        cmake = self.require_file(CMAKE).read_text(encoding="utf-8")
+        set_ver = re.search(
+            r'(?m)^\s*set\(\s*NEXUS_VERSION\s+"0\.0\.0"\s+CACHE\s+STRING\b',
+            cmake,
+        )
+        self.assertIsNotNone(
+            set_ver,
+            'CMakeLists.txt must define NEXUS_VERSION "0.0.0" CACHE STRING',
+        )
+        guard = re.search(
+            r'(?m)^\s*if\(\s*NOT\s+NEXUS_VERSION\s+MATCHES\s+'
+            r'"\^\(0\|\[1-9\]\[0-9\]\*\)\\\\\.\(0\|\[1-9\]\[0-9\]\*\)\\\\\.\(0\|\[1-9\]\[0-9\]\*\)\$"\s*\)',
+            cmake,
+        )
+        self.assertIsNotNone(
+            guard,
+            "CMakeLists.txt must validate NEXUS_VERSION as MAJOR.MINOR.PATCH",
+        )
+        proj = re.search(
+            r"(?m)^\s*project\(\s*nexus\s+VERSION\s+\$\{NEXUS_VERSION\}\s+LANGUAGES\s+C\s+CXX\s*\)",
+            cmake,
+        )
+        self.assertIsNotNone(
+            proj,
+            "CMakeLists.txt must call project(nexus VERSION ${NEXUS_VERSION} LANGUAGES C CXX)",
+        )
+        self.assertLess(set_ver.start(), guard.start())
+        self.assertLess(guard.start(), proj.start())
+
+    # -- .gitignore, packaging/README.txt, docs/RELEASING.md ---------------
+
+    def test_gitignore(self):
         text = self.require_file(GITIGNORE).read_text(encoding="utf-8")
         lines = {line.strip() for line in text.splitlines() if line.strip()}
-        self.assertIn("dist/", lines)
-        self.assertIn("build/", lines)
-        self.assertIn(".deps/", lines)
+        for entry in ("dist/", "build/", ".deps/", "__pycache__/"):
+            self.assertIn(entry, lines, f".gitignore must ignore {entry}")
 
-    # -- W10: packaging/README.txt -----------------------------------------
-
-    def test_w10_packaged_readme_tokens(self):
+    def test_packaged_readme_tokens(self):
         data = self.require_file(PACKAGED_README).read_bytes()
         self.assertNotIn(
             b"\r", data, "packaging/README.txt must use LF line endings"
@@ -724,20 +708,18 @@ class WorkflowContractTests(unittest.TestCase):
             missing, [], f"packaging/README.txt is missing tokens: {missing}"
         )
 
-    # -- W11: docs/RELEASING.md --------------------------------------------
-
-    def test_w11_releasing_doc_tokens(self):
+    def test_releasing_doc_tokens(self):
         text = self.require_file(RELEASING_DOC).read_text(encoding="utf-8")
         missing = [token for token in RELEASING_TOKENS if token not in text]
         self.assertEqual(
-            missing,
-            [],
-            f"docs/RELEASING.md is missing tokens: {missing}",
+            missing, [], f"docs/RELEASING.md is missing tokens: {missing}"
         )
+        self.assertNotIn("git tag v", text)
+        self.assertNotIn("git push origin master", text)
 
-    # -- W12: offline tests are offline ------------------------------------
+    # -- Offline test guard ------------------------------------------------
 
-    def test_w12_offline_tests_have_no_network_gh_or_secrets(self):
+    def test_offline_tests_have_no_network_gh_or_secrets(self):
         test_files = sorted(TESTS_DIR.rglob("*.py"))
         self.assertTrue(test_files, f"no test files under {TESTS_DIR}")
         network_modules = {
@@ -808,9 +790,7 @@ class WorkflowContractTests(unittest.TestCase):
                 if isinstance(node, ast.Call):
                     func = node.func
                     if isinstance(func, ast.Attribute) and func.attr in process_helpers:
-                        self.fail(
-                            f"{path.name} must not call os.{func.attr}"
-                        )
+                        self.fail(f"{path.name} must not call os.{func.attr}")
                     if isinstance(func, ast.Attribute) and func.attr in {
                         "run",
                         "Popen",
@@ -824,9 +804,7 @@ class WorkflowContractTests(unittest.TestCase):
                                 and isinstance(keyword.value, ast.Constant)
                                 and keyword.value.value is True
                             ):
-                                self.fail(
-                                    f"{path.name} must not use shell=True"
-                                )
+                                self.fail(f"{path.name} must not use shell=True")
                         for sub in ast.walk(node):
                             if (
                                 isinstance(sub, ast.Constant)

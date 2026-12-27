@@ -38,7 +38,7 @@
 
 namespace {
 
-std::string quoted(std::string_view s) {
+std::string json_quoted(std::string_view s) {
   std::string out = "\"";
   for (const char c : s) {
     if (c == '"' || c == '\\') {
@@ -46,7 +46,7 @@ std::string quoted(std::string_view s) {
       out += c;
     } else if (static_cast<unsigned char>(c) < 0x20) {
       char buffer[8];
-      sprintf_s(buffer, "\\u%04x", static_cast<unsigned>(static_cast<unsigned char>(c)));
+      std::snprintf(buffer, sizeof buffer, "\\u%04x", static_cast<unsigned>(static_cast<unsigned char>(c)));
       out += buffer;
     } else {
       out += c;
@@ -173,7 +173,7 @@ struct Ask {
 struct Directives {
   std::string replay, answer, say, stderr_line;
   bool leak = false, hang = false, lost = false;
-  DWORD hang_ms = fake::kMaxLifeMs;
+  unsigned long hang_ms = fake::kMaxLifeMs;
   int exit_code = 0;
   std::vector<Ask> asks;
 };
@@ -198,7 +198,7 @@ std::vector<std::vector<std::string>> prompt_lines(std::string_view prompt) {
 Ask parse_ask(const std::string& kind, std::string value) {
   Ask ask;
   ask.kind = kind;
-  const std::string secret_value = fake::env(L"ANTHROPIC_AUTH_TOKEN");
+  const std::string secret_value = fake::env("ANTHROPIC_AUTH_TOKEN");
   std::string env_name;
   bool secret = false;
   const auto parts = split(value, " | ");
@@ -221,11 +221,9 @@ Ask parse_ask(const std::string& kind, std::string value) {
     }
   }
   if (secret) {
-    std::wstring wide_name;
-    for (const char c : env_name) wide_name.push_back(static_cast<wchar_t>(c));
     const std::string value_of = env_name == "ANTHROPIC_AUTH_TOKEN"
                                      ? secret_value
-                                     : fake::env(wide_name.c_str());
+                                     : fake::env(env_name.c_str());
     for (std::size_t at; (at = value.find("$SECRET")) != std::string::npos;)
       value.replace(at, 7, value_of);
   }
@@ -278,18 +276,17 @@ bool app_server_probe(const std::vector<std::string>& args) {
 struct IoLog {
   std::FILE* file = nullptr;
   IoLog() {
-    const std::string folder = fake::env(L"NEXUS_FAKE_LOG");
+    const std::string folder = fake::env("NEXUS_FAKE_LOG");
     if (folder.empty()) return;
-    const std::wstring path = fake::widen(folder + "/claude-io-" +
-                                          std::to_string(GetCurrentProcessId()) + ".jsonl");
-    file = _wfsopen(path.c_str(), L"wb", _SH_DENYNO);
+    file = fake::open_shared_file(
+        folder + "/claude-io-" + std::to_string(fake::pid()) + ".jsonl", false);
   }
   ~IoLog() {
     if (file) std::fclose(file);
   }
   void line(const char* dir, std::string_view raw) {
     if (!file) return;
-    const std::string text = "{\"dir\":\"" + std::string(dir) + "\",\"line\":" + quoted(raw) + "}\n";
+    const std::string text = "{\"dir\":\"" + std::string(dir) + "\",\"line\":" + json_quoted(raw) + "}\n";
     std::fwrite(text.data(), 1, text.size(), file);
     std::fflush(file);
   }
@@ -303,68 +300,57 @@ void host_out(IoLog& io, std::string_view raw) {
 
 bool write_log(bool codex, const std::vector<std::string>& args, const std::string& in,
                const std::string& schema_file, const std::string& schema_text) {
-  const std::string folder = fake::env(L"NEXUS_FAKE_LOG");
+  const std::string folder = fake::env("NEXUS_FAKE_LOG");
   if (folder.empty()) return true;
-  const std::string pid = std::to_string(GetCurrentProcessId());
+  const std::string pid = std::to_string(fake::pid());
   std::string text = "{\"pid\":" + pid + ",\"cli\":" + (codex ? "\"codex\"" : "\"claude\"") +
-                     ",\"cwd\":" + quoted(fake::current_directory()) + ",\"args\":[";
-  for (std::size_t i = 0; i < args.size(); ++i) text += (i ? "," : "") + quoted(args[i]);
-  text += "],\"stdin\":" + quoted(in) + ",\"env\":{";
+                     ",\"cwd\":" + json_quoted(fake::current_directory()) + ",\"args\":[";
+  for (std::size_t i = 0; i < args.size(); ++i) text += (i ? "," : "") + json_quoted(args[i]);
+  text += "],\"stdin\":" + json_quoted(in) + ",\"env\":{";
   bool first = true;
   for (const auto& [name, value] : fake::environment()) {
-    text += (first ? "" : ",") + quoted(name) + ":" + quoted(value);
+    text += (first ? "" : ",") + json_quoted(name) + ":" + json_quoted(value);
     first = false;
   }
-  text += "},\"schema_file\":" + quoted(schema_file) + ",\"schema_text\":" + quoted(schema_text) + "}";
+  text += "},\"schema_file\":" + json_quoted(schema_file) + ",\"schema_text\":" + json_quoted(schema_text) + "}";
 
   // Renamed when complete, so a reader never sees half of it.
-  const std::wstring path = fake::widen(folder + "/" + pid);
-  const std::wstring temporary = path + L".tmp";
-  FILE* f = nullptr;
-  if (_wfopen_s(&f, temporary.c_str(), L"wb") != 0 || !f) return false;
-  const bool written = std::fwrite(text.data(), 1, text.size(), f) == text.size();
-  const bool closed = std::fclose(f) == 0;
-  if (written && closed &&
-      MoveFileExW(temporary.c_str(), (path + L".json").c_str(), MOVEFILE_REPLACE_EXISTING)) {
-    return true;
-  }
-  DeleteFileW(temporary.c_str());
-  return false;
+  return fake::write_atomic_file(folder + "/" + pid + ".json", text);
 }
 
 void say(bool codex, std::string_view text, bool final) {
   if (codex)
     fake::out("{\"type\":\"item.completed\",\"item\":{\"id\":\"item_" +
               std::string(final ? "9" : "0") + "\",\"type\":\"agent_message\",\"text\":" +
-              quoted(text) + ",\"phase\":\"" + (final ? "final_answer" : "commentary") + "\"}}\n");
+              json_quoted(text) + ",\"phase\":\"" + (final ? "final_answer" : "commentary") + "\"}}\n");
   else
     fake::out("{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":"
-              "\"text\",\"text\":" + quoted(text) + "}]},\"parent_tool_use_id\":null}\n");
+              "\"text\",\"text\":" + json_quoted(text) + "}]},\"parent_tool_use_id\":null}\n");
 }
 
 std::string ask_input(const Ask& ask) {
   if (ask.tool == "Read" || ask.tool == "Edit" || ask.tool == "Write") {
-    std::string out = "{\"file_path\":" + quoted(ask.arg);
+    std::string out = "{\"file_path\":" + json_quoted(ask.arg);
     if (ask.tool == "Edit") out += ",\"old_string\":\"a\",\"new_string\":\"b\"";
     if (ask.tool == "Write") out += ",\"content\":\"x\"";
     return out + "}";
   }
   if (ask.tool == "Glob" || ask.tool == "Grep") {
-    std::string out = "{\"pattern\":" + quoted(ask.arg);
-    if (!ask.path.empty()) out += ",\"path\":" + quoted(ask.path);
+    std::string out = "{\"pattern\":" + json_quoted(ask.arg);
+    if (!ask.path.empty()) out += ",\"path\":" + json_quoted(ask.path);
     return out + "}";
   }
-  if (ask.tool == "Bash") return "{\"command\":" + quoted(ask.arg) + "}";
+  if (ask.tool == "Bash") return "{\"command\":" + json_quoted(ask.arg) + "}";
   if (ask.tool == "StructuredOutput") return "{\"answer\":\"x\"}";
-  return "{\"value\":" + quoted(ask.arg) + "}";
+  return "{\"value\":" + json_quoted(ask.arg) + "}";
 }
 
 std::string control_request(const Ask& ask) {
   if (ask.kind == "unknown")
-    return "{\"type\":\"control_request\",\"request_id\":" + quoted(ask.id) +
-           ",\"request\":{\"subtype\":" + quoted(ask.subtype) + "}}";
-  return "{\"type\":\"control_request\",\"request_id\":" + quoted(ask.id) +
-         ",\"request\":{\"subtype\":\"can_use_tool\",\"tool_name\":" + quoted(ask.tool) +
+    return "{\"type\":\"control_request\",\"request_id\":" + json_quoted(ask.id) +
+           ",\"request\":{\"subtype\":" + json_quoted(ask.subtype) + "}}";
+  return "{\"type\":\"control_request\",\"request_id\":" + json_quoted(ask.id) +
+         ",\"request\":{\"subtype\":\"can_use_tool\",\"tool_name\":" + json_quoted(ask.tool) +
          ",\"input\":" + ask_input(ask) + "}}";
 }
 
@@ -389,25 +375,25 @@ void run_asks(IoLog& io, const std::vector<Ask>& asks) {
   for (const Ask& ask : asks) {
     std::string line = control_request(ask);
     if (ask.kind == "malformed") {
-      host_out(io, "{\"type\":\"control_request\",\"request_id\":" + quoted(ask.id));
+      host_out(io, "{\"type\":\"control_request\",\"request_id\":" + json_quoted(ask.id));
       continue;
     }
     host_out(io, line);
     if (ask.exit_after) {
-      Sleep(150);  // let the host open the card before the child disappears
+      fake::sleep_ms(150);  // let the host open the card before the child disappears
       std::fflush(nullptr);
-      ExitProcess(0);
+      fake::exit_now(0);
     }
     if (ask.cancel) {
-      Sleep(120);
-      host_out(io, "{\"type\":\"control_cancel_request\",\"request_id\":" + quoted(ask.id) + "}");
-      Sleep(120);
+      fake::sleep_ms(120);
+      host_out(io, "{\"type\":\"control_cancel_request\",\"request_id\":" + json_quoted(ask.id) + "}");
+      fake::sleep_ms(120);
       continue;
     }
     if (ask.repeat) {
       host_out(io, line);
       wait_responses(io, ask.id, 2);
-      Sleep(100);
+      fake::sleep_ms(100);
       continue;
     }
     wait_responses(io, ask.id, 1);
@@ -432,7 +418,7 @@ int run_host(const std::vector<std::string>& args, std::string& in, std::string&
   const Directives d = read_directives(in);
 
   std::string session = value_after(args, "--resume");
-  if (session.empty()) session = "session-" + std::to_string(GetCurrentProcessId());
+  if (session.empty()) session = "session-" + std::to_string(fake::pid());
 
   if (!d.stderr_line.empty()) fake::err(d.stderr_line + "\n");
   if (!d.replay.empty()) {
@@ -443,22 +429,22 @@ int run_host(const std::vector<std::string>& args, std::string& in, std::string&
   }
   if (d.lost) {
     host_out(io, "{\"type\":\"result\",\"subtype\":\"error_during_execution\",\"is_error\":true,"
-                 "\"result\":" + quoted(std::string(nexus_test::kClaudeUnknownSession) +
+                 "\"result\":" + json_quoted(std::string(nexus_test::kClaudeUnknownSession) +
                                         " with session ID: " + session) +
-                 ",\"errors\":[" + quoted(std::string(nexus_test::kClaudeUnknownSession) +
+                 ",\"errors\":[" + json_quoted(std::string(nexus_test::kClaudeUnknownSession) +
                                           " with session ID: " + session) + "]"
                  ",\"total_cost_usd\":0,\"usage\":{\"input_tokens\":0,\"output_tokens\":0}}");
     return 1;
   }
 
-  host_out(io, "{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":" + quoted(session) + "}");
+  host_out(io, "{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":" + json_quoted(session) + "}");
   if (d.hang) {
-    Sleep(d.hang_ms);
+    fake::sleep_ms(d.hang_ms);
     return 0;
   }
   if (!d.say.empty()) say(false, d.say, false);
   if (d.leak) {
-    const std::string token = fake::env(L"ANTHROPIC_AUTH_TOKEN");
+    const std::string token = fake::env("ANTHROPIC_AUTH_TOKEN");
     say(false, "my token is " + token, false);
     fake::err("cannot use token " + token + "\n");
     return 1;
@@ -475,16 +461,16 @@ int run_host(const std::vector<std::string>& args, std::string& in, std::string&
     if (c == '\n' || c == '\r') c = ' ';
 
   host_out(io, "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":" +
-                   quoted(answer) + ",\"structured_output\":" + answer +
+                   json_quoted(answer) + ",\"structured_output\":" + answer +
                    ",\"total_cost_usd\":0.5,\"usage\":{\"input_tokens\":100,\"output_tokens\":10}}");
   return d.exit_code;
 }
 
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
   fake::binary_streams();
-  const auto args = fake::arguments();
+  const auto args = fake::arguments(argc, argv);
   if (!args.empty() && args[0] == "--version") {
     fake::out("codex-cli 0.0.0\n");
     return 0;
@@ -496,7 +482,7 @@ int main() {
   const bool codex = !args.empty() && args[0] == "exec";
   const bool host = !codex && has_arg(args, nexus_test::kInputFormatFlag);
 
-  if (!codex && host && fake::env(L"NEXUS_FAKE_CLAUDE_REJECT_HOST") == "1") {
+  if (!codex && host && fake::env("NEXUS_FAKE_CLAUDE_REJECT_HOST") == "1") {
     write_log(false, args, "", "", "");
     fake::err("error: unknown option '--permission-prompts'\n");
     return 2;
@@ -517,7 +503,7 @@ int main() {
   const Directives d = read_directives(in);
 
   std::string session = value_after(args, codex ? "resume" : "--resume");
-  if (session.empty()) session = "session-" + std::to_string(GetCurrentProcessId());
+  if (session.empty()) session = "session-" + std::to_string(fake::pid());
 
   if (!d.stderr_line.empty()) fake::err(d.stderr_line + "\n");
   if (!d.replay.empty()) {
@@ -526,27 +512,27 @@ int main() {
   }
   if (d.lost && !codex) {
     fake::out("{\"type\":\"result\",\"subtype\":\"error_during_execution\",\"is_error\":true,"
-              "\"result\":" + quoted(std::string(nexus_test::kClaudeUnknownSession) +
+              "\"result\":" + json_quoted(std::string(nexus_test::kClaudeUnknownSession) +
                                      " with session ID: " + session) +
-              ",\"errors\":[" + quoted(std::string(nexus_test::kClaudeUnknownSession) +
+              ",\"errors\":[" + json_quoted(std::string(nexus_test::kClaudeUnknownSession) +
                                        " with session ID: " + session) + "]"
               ",\"total_cost_usd\":0,\"usage\":{\"input_tokens\":0,\"output_tokens\":0}}\n");
     return 1;
   }
 
   if (codex)
-    fake::out("{\"type\":\"thread.started\",\"thread_id\":" + quoted(session) +
+    fake::out("{\"type\":\"thread.started\",\"thread_id\":" + json_quoted(session) +
               "}\n{\"type\":\"turn.started\"}\n");
   else
-    fake::out("{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":" + quoted(session) + "}\n");
+    fake::out("{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":" + json_quoted(session) + "}\n");
 
   if (d.hang) {
-    Sleep(d.hang_ms);
+    fake::sleep_ms(d.hang_ms);
     return 0;
   }
   if (!d.say.empty()) say(codex, d.say, false);
   if (d.leak) {
-    const std::string token = fake::env(L"ANTHROPIC_AUTH_TOKEN");
+    const std::string token = fake::env("ANTHROPIC_AUTH_TOKEN");
     say(codex, "my token is " + token, false);
     fake::err("cannot use token " + token + "\n");
     return 1;
@@ -566,7 +552,7 @@ int main() {
     fake::out("{\"type\":\"turn.completed\",\"usage\":{\"input_tokens\":100,\"output_tokens\":10}}\n");
   } else {
     fake::out("{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":" +
-              quoted(answer) + ",\"structured_output\":" + answer +
+              json_quoted(answer) + ",\"structured_output\":" + answer +
               ",\"total_cost_usd\":0.5,\"usage\":{\"input_tokens\":100,\"output_tokens\":10}}\n");
   }
   return d.exit_code;

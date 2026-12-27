@@ -1,4 +1,5 @@
 #include <app/win_shell.h>
+#include <app/palette.h>
 
 #include <atomic>
 #include <cstddef>
@@ -30,21 +31,37 @@ namespace {
 
 using Microsoft::WRL::ComPtr;
 
-std::string choose_folder(HWND owner, const std::string& start) {
-  ComPtr<IFileOpenDialog> dialog;
-  if (FAILED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER,
-                              IID_PPV_ARGS(&dialog)))) {
+std::string choose_path(HWND owner, const std::string& start, DialogKind kind,
+                        const std::string& file_name) {
+  const bool save = kind == DialogKind::save_workspace;
+  const bool file = save || kind == DialogKind::open_workspace;
+  ComPtr<IFileDialog> dialog;
+  if (FAILED(CoCreateInstance(save ? CLSID_FileSaveDialog : CLSID_FileOpenDialog, nullptr,
+                              CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&dialog)))) {
     return "";
   }
   FILEOPENDIALOGOPTIONS options = 0;
   dialog->GetOptions(&options);
-  dialog->SetOptions(options | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST);
-  dialog->SetTitle(L"Choose a workspace folder");
+  options |= FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST;
+  if (!file) options |= FOS_PICKFOLDERS;
+  else options |= save ? FOS_OVERWRITEPROMPT | FOS_STRICTFILETYPES : FOS_FILEMUSTEXIST;
+  dialog->SetOptions(options);
+  dialog->SetTitle(kind == DialogKind::folder         ? L"Choose a workspace folder"
+                   : kind == DialogKind::add_folder   ? L"Add a folder to the workspace"
+                   : kind == DialogKind::open_workspace ? L"Open a workspace file"
+                                                        : L"Save the workspace as");
+  if (file) {
+    const COMDLG_FILTERSPEC type{L"Code workspace (*.code-workspace)", L"*.code-workspace"};
+    dialog->SetFileTypes(1, &type);
+    dialog->SetDefaultExtension(L"code-workspace");
+    if (!file_name.empty()) dialog->SetFileName(path_from_utf8(file_name).c_str());
+  }
 
   ComPtr<IFileDialogCustomize> customize;
-  if (SUCCEEDED(dialog.As(&customize))) {
+  if (!save && SUCCEEDED(dialog.As(&customize))) {
     customize->AddText(
-        1, L"Agents read and change files here. Choose only folders you trust.");
+        1, file ? L"Agents read and change files in all folders of the workspace. Open only workspaces you trust."
+                : L"Agents read and change files here. Choose only folders you trust.");
   }
   ComPtr<IShellItem> folder;
   if (!start.empty() &&
@@ -451,15 +468,17 @@ struct FolderDialog::State {
   std::atomic<bool> finished = false;
 };
 
-void FolderDialog::open(void* owner, const std::string& start_folder) {
+void FolderDialog::open(void* owner, const std::string& start, DialogKind kind,
+                        const std::string& file_name) {
   if (active()) return;
+  kind_ = kind;
   state_ = std::make_shared<State>();
   // Detached: the thread owns its share of the state, and an open dialog must not
   // keep the program from closing.
-  std::thread([state = state_, window = static_cast<HWND>(owner), start_folder] {
+  std::thread([state = state_, window = static_cast<HWND>(owner), start, kind, file_name] {
     if (SUCCEEDED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE))) {
       try {
-        state->chosen = choose_folder(window, start_folder);
+        state->chosen = choose_path(window, start, kind, file_name);
       } catch (const std::exception&) {
         // A start folder that is not valid text. The same as cancelling.
       }
@@ -478,6 +497,8 @@ std::optional<std::string> FolderDialog::take() {
   if (chosen.empty()) return std::nullopt;
   return chosen;
 }
+
+std::string FolderDialog::take_error() { return {}; }   // Windows always has its dialog
 
 std::filesystem::path program_folder() {
   std::wstring path(MAX_PATH, L'\0');
@@ -508,9 +529,83 @@ void style_title_bar(void* window) {
     DwmSetWindowAttribute(static_cast<HWND>(window), attribute, &value, sizeof value);
   };
   set(DWMWA_USE_IMMERSIVE_DARK_MODE, BOOL{TRUE});
-  set(DWMWA_CAPTION_COLOR, colour(0x070B18));   // Windows 11; ignored before
-  set(DWMWA_TEXT_COLOR, colour(0xE9B44C));
-  set(DWMWA_BORDER_COLOR, colour(0x8A5A1E));
+  set(DWMWA_CAPTION_COLOR, colour(palette::void_blue));   // Windows 11; ignored before
+  set(DWMWA_TEXT_COLOR, colour(palette::gold));
+  set(DWMWA_BORDER_COLOR, colour(palette::gold_deep));
+}
+
+struct LiveMoveLoop::Impl {
+  static constexpr wchar_t kProp[] = L"NexusLiveMoveLoop";
+  static constexpr UINT_PTR kTimerId = 0x4E584D56;   // "NXMV"
+
+  HWND hwnd = nullptr;
+  WNDPROC old_proc = nullptr;
+  std::function<void()> tick;
+  bool in_size_move = false;
+  bool ticking = false;
+
+  void uninstall() {
+    if (!hwnd || !old_proc) return;
+    if (in_size_move) {
+      KillTimer(hwnd, kTimerId);
+      in_size_move = false;
+    }
+    if (reinterpret_cast<WNDPROC>(GetWindowLongPtrW(hwnd, GWLP_WNDPROC)) == &wnd_proc) {
+      SetWindowLongPtrW(hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(old_proc));
+    }
+    RemovePropW(hwnd, kProp);
+    hwnd = nullptr;
+    old_proc = nullptr;
+  }
+
+  static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    auto* const self = static_cast<Impl*>(GetPropW(hwnd, kProp));
+    if (!self) return DefWindowProcW(hwnd, msg, wp, lp);
+    WNDPROC const prev = self->old_proc;
+    if (msg == WM_ENTERSIZEMOVE) {
+      self->in_size_move = true;
+      SetTimer(hwnd, kTimerId, 16, nullptr);
+    } else if (msg == WM_EXITSIZEMOVE) {
+      if (self->in_size_move) {
+        KillTimer(hwnd, kTimerId);
+        self->in_size_move = false;
+      }
+    } else if (msg == WM_TIMER && wp == kTimerId) {
+      if (self->in_size_move && !self->ticking && self->tick) {
+        self->ticking = true;
+        try {
+          self->tick();
+        } catch (...) {
+          self->ticking = false;
+          throw;
+        }
+        self->ticking = false;
+      }
+      return 0;
+    } else if (msg == WM_NCDESTROY) {
+      self->uninstall();
+    }
+    return prev ? CallWindowProcW(prev, hwnd, msg, wp, lp) : DefWindowProcW(hwnd, msg, wp, lp);
+  }
+};
+
+LiveMoveLoop::LiveMoveLoop(void* window, std::function<void()> tick)
+    : impl_(std::make_unique<Impl>()) {
+  const HWND hwnd = static_cast<HWND>(window);
+  if (!hwnd || !tick) return;
+  impl_->hwnd = hwnd;
+  impl_->tick = std::move(tick);
+  SetPropW(hwnd, Impl::kProp, impl_.get());
+  impl_->old_proc = reinterpret_cast<WNDPROC>(
+      SetWindowLongPtrW(hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(&Impl::wnd_proc)));
+  if (!impl_->old_proc) {
+    RemovePropW(hwnd, Impl::kProp);
+    impl_->hwnd = nullptr;
+  }
+}
+
+LiveMoveLoop::~LiveMoveLoop() {
+  if (impl_) impl_->uninstall();
 }
 
 ClipboardReadResult read_clipboard_image() {

@@ -48,6 +48,7 @@ struct Attachment {
   std::uint32_t width = 0;
   std::uint32_t height = 0;
   std::uint64_t bytes = 0;             // PNG byte count
+  std::string absolute_path;           // with '/'; set if the workspace has several folders
 };
 
 struct AttachmentDraft {

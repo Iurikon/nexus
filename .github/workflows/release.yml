@@ -2,10 +2,7 @@ name: Release
 
 on:
   push:
-    branches: [master]
-    tags: ['v*']
-  pull_request:
-    branches: [master]
+    tags: ['[0-9]+.[0-9]+.[0-9]+']
   workflow_dispatch:
 
 permissions:
@@ -15,19 +12,47 @@ concurrency:
   group: nexus-release-${{ github.ref }}
   cancel-in-progress: false
 
+defaults:
+  run:
+    shell: bash
+
 jobs:
-  build:
-    runs-on: windows-2022
+  version:
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.version.outputs.version }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Run offline release tests
+        run: python3 -m unittest discover -s tests/release -v
+      - name: Choose the version
+        id: version
+        run: |
+          set -euo pipefail
+          version=0.0.0
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            version="$GITHUB_REF_NAME"
+            python3 scripts/package_release.py check-version "$version"
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+  windows:
+    needs: version
+    runs-on: windows-2022
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
         with:
           python-version: '3.x'
-      - name: Run offline release tests
-        run: python -m unittest discover -s tests/release -v
-      - name: Configure (Release x64, MSVC)
-        run: cmake -S . -B build -G "Visual Studio 17 2022" -A x64 -DCMAKE_BUILD_TYPE=Release
-      - name: Build all targets (Release)
+      - name: Configure
+        run: cmake -S . -B build -G "Visual Studio 17 2022" -A x64 -DNEXUS_VERSION="$VERSION"
+      - name: Build
         run: cmake --build build --config Release --parallel
       - name: Verify static MSVC runtime
         shell: pwsh
@@ -41,21 +66,156 @@ jobs:
           if ($deps | Select-String -Pattern 'VCRUNTIME|MSVCP|ucrtbase|api-ms-win-crt' -CaseSensitive:$false) {
             throw "nexus.exe depends on the dynamic MSVC runtime"
           }
-      - name: Run CTest suites (Release)
+      - name: Test
         run: ctest --test-dir build -C Release --output-on-failure --no-tests=error
-      - name: Package release
-        run: python scripts/package_release.py --exe build/Release/nexus.exe --assets assets/floor --readme packaging/README.txt --out dist
-      - name: Upload release artifact
-        uses: actions/upload-artifact@v4
+      - name: Package
+        run: python scripts/package_release.py windows --exe build/Release/nexus.exe --assets assets/floor --themes assets/themes --readme packaging/README.txt --out dist
+      - uses: actions/upload-artifact@v7
         with:
-          name: release-dist
+          name: nexus-windows
           path: dist/
           if-no-files-found: error
 
+  macos:
+    needs: version
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {arch: arm64, runner: macos-26}
+          - {arch: x64, runner: macos-26-intel}
+    runs-on: ${{ matrix.runner }}
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      ARCH: ${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Configure
+        run: cmake -S . -B build -G "Unix Makefiles" -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_DEPLOYMENT_TARGET=14.0 -DNEXUS_VERSION="$VERSION"
+      - name: Build
+        run: cmake --build build --parallel 4
+      - name: Test
+        run: ctest --test-dir build --output-on-failure --no-tests=error
+      - name: Make the bundle
+        run: |
+          set -euo pipefail
+          cmake --install build --prefix stage
+          codesign --force --deep --sign - stage/Nexus.app
+          codesign --verify --deep --strict stage/Nexus.app
+          test "$(stage/Nexus.app/Contents/MacOS/nexus --version)" = "nexus $VERSION"
+      - name: Package
+        run: python3 scripts/package_release.py macos --app stage/Nexus.app --arch "$ARCH" --readme packaging/README-macos.txt --out dist
+      - uses: actions/upload-artifact@v7
+        with:
+          name: nexus-macos-${{ matrix.arch }}
+          path: dist/
+          if-no-files-found: error
+
+  debian:
+    needs: version
+    runs-on: ubuntu-24.04
+    container: debian:13
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - name: Install build tools
+        run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends build-essential ca-certificates cmake dpkg-dev file git python3 libcurl4-openssl-dev libgl-dev libx11-dev libxcursor-dev libxext-dev libxi-dev libxinerama-dev libxrandr-dev
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Configure
+        run: cmake -S . -B build -G "Unix Makefiles" -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr -DNEXUS_VERSION="$VERSION"
+      - name: Build
+        run: cmake --build build --parallel 4
+      - name: Test
+        run: ctest --test-dir build --output-on-failure --no-tests=error
+      - name: Package
+        run: |
+          set -euo pipefail
+          cpack --config build/CPackConfig.cmake -G DEB -B dist
+          rm -rf dist/_CPack_Packages
+          apt-get install -y ./dist/nexus_"$VERSION"-1_amd64.deb
+          test "$(nexus --version)" = "nexus $VERSION"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: nexus-debian
+          path: dist/*.deb
+          if-no-files-found: error
+
+  fedora:
+    needs: version
+    runs-on: ubuntu-24.04
+    container: fedora:44
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - name: Install build tools
+        run: dnf install -y cmake curl-devel findutils gcc-c++ git make python3 rpm-build tar xz libX11-devel libXcursor-devel libXext-devel libXi-devel libXinerama-devel libXrandr-devel mesa-libGL-devel
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Configure
+        run: cmake -S . -B build -G "Unix Makefiles" -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr -DNEXUS_VERSION="$VERSION"
+      - name: Build
+        run: cmake --build build --parallel 4
+      - name: Test
+        run: ctest --test-dir build --output-on-failure --no-tests=error
+      - name: Package
+        run: |
+          set -euo pipefail
+          cpack --config build/CPackConfig.cmake -G RPM -B dist
+          rm -rf dist/_CPack_Packages
+          dnf install -y ./dist/nexus-"$VERSION"-1.fc44.x86_64.rpm
+          test "$(nexus --version)" = "nexus $VERSION"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: nexus-fedora
+          path: dist/*.rpm
+          if-no-files-found: error
+
+  arch:
+    needs: version
+    runs-on: ubuntu-24.04
+    container: archlinux:base-devel
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - name: Install build tools
+        run: pacman -Syu --noconfirm --needed cmake curl git libglvnd libx11 libxcursor libxext libxi libxinerama libxrandr mesa python ttf-dejavu
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Configure
+        run: cmake -S . -B build -G "Unix Makefiles" -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr -DNEXUS_VERSION="$VERSION"
+      - name: Build
+        run: cmake --build build --parallel 4
+      - name: Test
+        run: ctest --test-dir build --output-on-failure --no-tests=error
+      - name: Package
+        run: |
+          set -euo pipefail
+          DESTDIR="$PWD/stage" cmake --install build
+          useradd -m builder
+          mkdir -p dist
+          cp packaging/arch/PKGBUILD dist/
+          chown -R builder dist
+          (cd dist && runuser -u builder -- env NEXUS_VERSION="$VERSION" NEXUS_STAGE="$OLDPWD/stage" makepkg --nodeps)
+          pacman -U --noconfirm dist/nexus-"$VERSION"-1-x86_64.pkg.tar.zst
+          test "$(nexus --version)" = "nexus $VERSION"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: nexus-arch
+          path: dist/*.pkg.tar.zst
+          if-no-files-found: error
+
   publish:
-    needs: build
-    if: ${{ github.event_name == 'push' && (github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/tags/v')) }}
-    runs-on: windows-2022
+    needs: [version, windows, macos, debian, fedora, arch]
+    if: ${{ github.event_name == 'push' && github.ref_type == 'tag' }}
+    runs-on: ubuntu-24.04
     permissions:
       contents: write
     concurrency:
@@ -64,33 +224,24 @@ jobs:
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       GH_REPO: ${{ github.repository }}
+      VERSION: ${{ needs.version.outputs.version }}
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@v7
         with:
-          name: release-dist
-          path: dist
-      - name: Update rolling latest release
-        if: ${{ github.ref == 'refs/heads/master' }}
-        shell: bash
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: nexus-*
+          path: packages
+          merge-multiple: true
+      - name: Collect the assets
+        run: python3 scripts/package_release.py collect --in packages --version "$VERSION" --out dist
+      - name: Publish the release
         run: |
           set -euo pipefail
-          gh release delete latest --yes --cleanup-tag || true
-          gh api --method DELETE "repos/${GITHUB_REPOSITORY}/git/refs/tags/latest" >/dev/null 2>&1 || true
-          gh release create latest dist/nexus.exe dist/nexus-windows-x64.zip dist/SHA256SUMS.txt \
-            --target "${GITHUB_SHA}" \
-            --title "Nexus latest build" \
-            --notes "Rolling build of master at ${GITHUB_SHA}."
-      - name: Publish versioned release
-        if: ${{ startsWith(github.ref, 'refs/tags/v') }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          tag="${GITHUB_REF_NAME}"
-          if gh release view "$tag" >/dev/null 2>&1; then
-            gh release upload "$tag" dist/nexus.exe dist/nexus-windows-x64.zip dist/SHA256SUMS.txt --clobber
+          if gh release view "$VERSION" >/dev/null 2>&1; then
+            gh release upload "$VERSION" dist/* --clobber
           else
-            gh release create "$tag" dist/nexus.exe dist/nexus-windows-x64.zip dist/SHA256SUMS.txt \
-              --verify-tag \
-              --title "Nexus ${tag}" \
-              --notes "Release ${tag} from ${GITHUB_SHA}."
+            gh release create "$VERSION" dist/* --verify-tag --latest \
+              --title "Nexus $VERSION" --notes "Nexus $VERSION, built from $GITHUB_SHA."
           fi

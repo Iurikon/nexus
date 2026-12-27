@@ -7,8 +7,10 @@ questions, and review each other's work. An isometric office shows who does what
 Profile: `EXECUTOR.md`. Art and sprite rules: `docs/design/art.md`. This document
 covers `src/`, the build files and the interfaces that tests use.
 
-Milestone 1 is one run at a time in one workspace folder. Code editing and voice
-input come later. Nothing is built for them.
+A session does one run at a time in one workspace folder. The program holds up to four
+sessions side by side, each in its own office: `docs/design/parallel-offices.md`, which is
+newer where the two differ. The code editor and the terminal are described in
+`docs/design/nexus-live-workspace.md`. Nothing is built for voice input.
 
 ## 1. Facts this rests on
 
@@ -38,9 +40,9 @@ all four: see text fallback, repair turn and rerouting.
 
 ```
 nexus.exe (src/app)                      raylib, Dear ImGui
-   |  Session: the only core object the app uses
+   |  Session: the app's way to runs, settings and history; one per office
 nexus_core (src/core)                    no raylib, no ImGui
-   Session -- Config, saved runs
+   Session -- SessionHub                 shared by all: Config, account usage, saved runs
       |
    Engine                                one thread, no clock or process of its own
       |  TurnRunner  <-- seam
@@ -51,7 +53,8 @@ nexus_core (src/core)                    no raylib, no ImGui
 
 | Module | Interface | What it hides | If deleted |
 |---|---|---|---|
-| `session` | one object the app calls each frame | wiring, history, config, redaction of prompts | the app would do it all |
+| `session` | one object per office that the app calls each frame | wiring, history, config, redaction of prompts | the app would do it all |
+| `session_hub` | one opaque object that sessions share | one copy of settings, account usage and saved runs; which folders and chats are in use | offices overwrite each other's files |
 | `engine` | `start`, `cancel`, `pump` | scheduling, messages, reviews, repair, rerouting, prompts | the product is gone |
 | `turn` | `TurnRunner` | how an agent runs. Two real adapters | no demo mode, no engine tests |
 | `cli_runner` | `TurnRunner` plus discovery | flags, stream formats, environments, keys, threads | every caller learns two CLIs |
@@ -919,8 +922,8 @@ exec --json --skip-git-repo-check -s <read-only|workspace-write> -C <workspace>
 ```
 
 No flag containing `dangerously`, `bypass` or `danger-full-access`, ever. The schema
-file is `<data_dir>/tmp/<process id>-<turn id>.json`, deleted after the turn. The
-child's working folder is the workspace.
+file is `<data_dir>/tmp/<process id>-<turn id>-<serial>.json`, deleted after the turn. The
+serial is counted per process, because every session counts its turns from 1. The child's working folder is the workspace.
 
 **Claude lines**
 
@@ -1022,9 +1025,12 @@ available one, with a notice. `lead_session` is then ignored.
 
 ```cpp
 #pragma once
+#include <filesystem>
 #include <memory>
+#include <nexus/turn.h>
 #include <nexus/config.h>
 #include <nexus/events.h>
+#include <nexus/session_hub.h>
 
 namespace nexus {
 
@@ -1032,6 +1038,9 @@ struct SessionOptions {
   bool demo = false;
   HostEnv host;                            // unused in demo mode
   std::function<std::int64_t()> now_ms;    // empty: system clock
+  std::function<std::unique_ptr<TurnRunner>(const Config&, const HostEnv&)> make_runner;
+  std::string workspace;                   // folder to start with; empty: the last one
+  std::shared_ptr<SessionHub> hub;         // empty: one of its own
 };
 
 struct SubmitRequest {
@@ -1039,25 +1048,48 @@ struct SubmitRequest {
   std::string workspace;                   // UTF-8 path of an existing folder
   std::string lead;                        // provider id; empty: from the config
   bool continue_conversation = false;
+  bool fresh_session = false;
 };
 
 struct RunInfo {
   std::string id, prompt, workspace;       // prompt: first line
   std::int64_t started_ms = 0;
   RunStatus status = RunStatus::idle;
+  std::string latest_prompt;
+  int runs = 1;
+  bool open_elsewhere = false;             // another session with this hub shows this chat
 };
 
-// The app's only way into the core. One thread.
+enum class ContinueMode { none, resume, replay };
+struct Continuation {
+  ContinueMode mode = ContinueMode::none;
+  std::string title, workspace, provider, reason;
+};
+
+// The app's way to runs, settings and history. One thread.
 class Session {
  public:
   explicit Session(SessionOptions);
-  ~Session();                              // no child is alive when it returns
+  ~Session();                              // no child of its turns is alive when it returns
   void update();                           // once per frame
   const RunState& run() const;             // the live run or the opened one
   bool busy() const;
   bool submit(const SubmitRequest&, std::string& error);
   void cancel();
+  bool respond_to_prompt(std::string_view id, PromptAction action, std::string_view answer,
+                         std::string& error);
+  bool steer(std::string_view text, std::string& id, std::string& error);
+  bool select_workspace(std::string_view path, std::string& error);
+  const std::string& workspace() const;
+  const std::string& workspace_error() const;
+  const std::vector<AccountTelemetry>& account_telemetry() const;
+  Continuation continuation() const;
   bool can_continue() const;
+  bool new_chat(std::string& error);
+  const std::vector<std::shared_ptr<const RunState>>& earlier_runs() const;
+  const std::string& target_workspace() const;
+  // A run of any session with this hub works in this folder, above it or below it.
+  bool folder_in_use(const std::filesystem::path& folder) const;
 
   const Config& config() const;
   const std::string& config_error() const;
@@ -1074,27 +1106,33 @@ class Session {
 }
 ```
 
-- `submit` looks for providers again, creates the run folder, starts the engine, and
-  saves `last_workspace`. Errors, first one wins: `A run is already active`, `The
-  prompt is empty`, `This conversation cannot be continued` (asked to continue while
-  `can_continue()` is false), `Choose a workspace folder` (the folder does not exist),
-  `No provider is available`. It never starts a new conversation in place of a
-  continued one, because the agents would act without the context the user expects.
-- `can_continue` is true when idle, the last run of this session has a lead session,
-  and its lead provider is available. Continuing uses that provider, session and
-  workspace, whatever the request says.
+Sessions with the same hub share settings, providers, account usage and saved runs. See
+`docs/design/parallel-offices.md`, section 4.
+
+- `submit` looks for providers again, starts the engine, creates the run folder, and
+  for a new chat saves `last_workspace`. Errors, first one wins: `A run is already active`,
+  `The prompt is empty`, `This conversation cannot be continued`, with `: <reason>` if there
+  is one, `Choose a workspace folder` (the folder does not exist), `Another office is running
+  agents in <folder>. Wait until that run ends, or choose another folder.`, `No provider is
+  available`. It never starts a new conversation in place of a continued one, because the
+  agents would act without the context the user expects.
+- `continuation` says how the shown chat goes on: `resume` in the lead's own provider
+  session, or `replay` with the earlier messages as text, if that session or its provider is
+  not there. `can_continue` is true unless the mode is `none`. Continuing uses the workspace
+  of the chat, whatever the request says.
 - Settings can be saved while busy; they apply from the next run.
 - A key found on this machine is redacted from the prompt before anything else.
-- `open_run` fails with `A run is active` while busy, or `Run not found`.
+- `open_run` fails with `A run is active` while busy, `Run not found`, or `This chat is open
+  in another office`.
 
 **Saved runs.** `<data_dir>/runs/<id>/events.jsonl`, one event per line, flushed each
 `update`. The id is `YYYYMMDD-HHMMSS-<4 hex digits>` in UTC. Lines that are not events
 are skipped. A run without `run_finished` is shown as `cancelled`, and so are its
-agents that had not ended. If writing fails, the run goes on, with one notice. Nothing
+agents that had not ended, unless the run is live in a session with the same hub. If writing fails, the run goes on, with one notice. Nothing
 is written to the workspace except by agents.
 
 **Demo mode** uses the real engine with a `ScriptedRunner`, three providers that look
-available, a workspace called `C:/Demo/aurora`, and a fixed prompt submitted on the
+available, a workspace called `C:/Demo/aurora` unless the options name another, and a fixed prompt submitted on the
 first `update`. It touches no file, registry key or process. `history` is empty,
 `can_continue` is false, `continue_conversation` is ignored, and `save_config` fails with `Not available in demo mode`; `submit` replays the script.
 Time zero is the first `update`:
@@ -1177,13 +1215,15 @@ struct AppArgs {
   int width = 1600, height = 900;          // 640x360 to 7680x4320
   std::string select;                      // agent to select, for screenshots
   std::string error;                       // not empty: print it, exit 2
+  int offices = 1;                         // 1 to 4, for screenshots
 };
 AppArgs parse_args(const std::vector<std::string>& args);   // without program name
 ```
 
 Options: `--demo`, `--screenshot <png>`, `--frames <n>`, `--size <w>x<h>`,
-`--select <id>`. Errors: `Unknown option: <x>`, `Missing value for <option>`,
-`Invalid value for <option>: <value>`. The first error wins. An argument that starts
+`--select <id>`, `--offices <n>`. Errors: `Unknown option: <x>`, `Missing value for
+<option>`, `Invalid value for <option>: <value>`. The first error wins. Only if there is
+none: `--offices needs --demo and --screenshot`. An argument that starts
 with `--` is never a value, so `--screenshot --demo` gives `Missing value for
 --screenshot`.
 
@@ -1254,6 +1294,10 @@ std::int64_t sprite_elapsed(const AgentState&, std::int64_t now_ms);
   state it counts from 0, plus an offset per agent id, so that agents do not move in
   step.
 
+Several rooms on one floor, their bounds, hits, signs and the warp-in are in
+`app/office_model.h`, section 5 of `docs/design/parallel-offices.md`. What stands here is one
+room, in its own coordinates.
+
 ### Drawing the floor
 
 Section 5 of `art.md` is the contract. In the terms used here, with `s` the zoom and
@@ -1295,7 +1339,7 @@ Docked panels around the floor, which has the most room:
 
 | Panel | Content |
 |---|---|
-| Floor | drag to pan, wheel to zoom at the pointer, click selects, click on nothing deselects, `F` fits the room |
+| Floor | drag to pan, wheel to zoom at the pointer, click selects, click on nothing deselects, `F` fits all rooms. `New office` in its menu bar; with several, a click on a room makes its office the one that the panels show |
 | Command (bottom) | prompt box, workspace with folder chooser, lead choice, "Continue conversation" when possible, Start or Stop. `Ctrl+Enter` starts |
 | Tasks (left) | run status and time, plan with status, provider and dependencies; click selects |
 | Providers (left) | label, ready or the reason, tokens in this run |
@@ -1307,13 +1351,15 @@ Docked panels around the floor, which has the most room:
   asking. Off: every command asks.`
 - The folder chooser says: `Agents read and change files here. Choose only folders you
   trust.`
-- Closing the window during a run asks first.
+- Closing the window, or an office, during a run or with unsaved files asks first. For
+  the window this covers every office.
 - Errors from `submit` stand next to the prompt box. The prompt is kept.
 - 60 frames a second, 10 when not in focus, near zero work when minimised.
-  `Session::update` runs in every case.
+  `Session::update` runs in every case, for every office.
 - Panel layout is kept in `<data_dir>/layout.ini`, not in demo or screenshot mode.
 
-**Theme**, from the palette in section 1 of `art.md`:
+**Theme**, from the palette in section 1 of `art.md`. This is the default; the themes Nerazim and
+Tal'darim are in `docs/design/themes.md`:
 
 | Use | Name | Hex |
 |---|---|---|
@@ -1593,9 +1639,10 @@ Two reviews: core, then app.
 
 ## 10. Out of scope
 
-Code editor, voice, several runs at once, talking to a single agent during a run,
-approving a plan before it starts, git operations, worktrees per agent, macOS and
-Linux, installer, automatic login checks, Codex's own MCP servers (they load from the
+Voice, several runs at once in one session or in one folder (several offices with folders
+of their own are possible), talking to a single agent during a run, other than steering the
+lead, approving a plan before it starts, git operations by agents, worktrees per agent, macOS
+and Linux, installer, automatic login checks, Codex's own MCP servers (they load from the
 user's Codex settings as usual).
 
 ## 11. Questions for the user

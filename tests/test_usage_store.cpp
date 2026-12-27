@@ -4,7 +4,9 @@
 // Everything is written below a temporary folder.
 #include <doctest/doctest.h>
 
+#ifdef _WIN32
 #include <share.h>
+#endif
 
 #include <chrono>
 #include <cstdint>
@@ -360,6 +362,8 @@ TEST_CASE("S9 without a data folder nothing is saved") {
   CHECK(loaded.empty());
 }
 
+#ifdef _WIN32
+// Windows-only: mandatory deny-write lock via _SH_DENYWR (POSIX has no mandatory lock, and CI runs as root).
 TEST_CASE("A save that fails leaves the existing file whole") {
   Machine machine;
   REQUIRE(save_account_usage(machine.host, machine.config, {claude_example()}));
@@ -373,3 +377,4 @@ TEST_CASE("A save that fails leaves the existing file whole") {
   CHECK_FALSE(saved);
   CHECK(machine.read() == before);
 }
+#endif

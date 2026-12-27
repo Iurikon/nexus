@@ -76,7 +76,7 @@ TEST_CASE("check 11: bare repository is unsupported and fake ownership error is 
     TestEnv env("state-untrusted");
     const fs::path ws = env.workspace("ws");
     env.vars["NEXUS_FAKE_GIT_MODE"] = "dubious";
-    const fs::path fake = fs::path(NEXUS_FAKES) / "fake_git.exe";
+    const fs::path fake = nexus_test::fake_program("fake_git");
     GitService service(env.service_options(fake));
     service.set_workspace(ws);
     const Snap snap = wait_refresh(service);

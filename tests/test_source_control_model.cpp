@@ -804,7 +804,12 @@ TEST_CASE("check 30: empty states, labels, busy, done and progress wording") {
     snap = GitSnapshot{};
     snap.state = GitRepoState::git_missing;
     check_empty(snap, false, "Git was not found",
-                "Install Git for Windows, then restart The Nexus.", "Try again");
+#ifdef _WIN32
+                "Install Git for Windows, then restart The Nexus.",
+#else
+                "Install git, then restart The Nexus.",
+#endif
+                "Try again");
 
     snap = GitSnapshot{};
     snap.state = GitRepoState::not_repository;

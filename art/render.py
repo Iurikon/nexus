@@ -1,9 +1,10 @@
 """Render raw frames. Runs in Blender:
 
 blender -b --factory-startup --python-exit-code 1 --python art/render.py --
-    [--only NAME[,NAME...]] [--out DIR] [--save-blend FILE]
+    [--theme ID] [--only NAME[,NAME...]] [--out DIR] [--save-blend FILE] [--frame N]
 """
 import argparse
+import importlib
 import os
 import shutil
 import sys
@@ -16,30 +17,40 @@ import bpy
 
 import spec
 
-MAX_TRIANGLES = 60000
-
 
 def parse():
     argv = sys.argv[sys.argv.index("--") + 1:] if "--" in sys.argv else []
     ap = argparse.ArgumentParser(prog="render.py")
+    ap.add_argument("--theme", default="nexus")
     ap.add_argument("--only")
-    ap.add_argument("--out", default=spec.RAW_DIR)
+    ap.add_argument("--out")
     ap.add_argument("--save-blend")
     ap.add_argument("--frame", type=int, help="this frame only, for quick looks")
     args = ap.parse_args(argv)
     try:
+        spec.use(args.theme)
         args.names = spec.select(args.only)
     except ValueError as e:
         print(e, file=sys.stderr)
         sys.exit(2)
+    args.out = os.path.abspath(args.out or spec.RAW_DIR)
     return args
+
+
+def load_builders():
+    if spec.THEME == "nexus":
+        import agents
+        import environment
+        return environment, agents
+    environment = importlib.import_module(f"themes.{spec.THEME}.environment")
+    agents = importlib.import_module(f"themes.{spec.THEME}.agents")
+    return environment, agents
 
 
 def main():
     args = parse()
-    import agents
-    import environment
     import lib
+    environment, agents = load_builders()
 
     start = time.time()
     scene = lib.setup_scene()
@@ -69,8 +80,8 @@ def main():
             most = max(most, lib.triangles(kit.objects))
             scene.render.filepath = os.path.join(folder, f"{i:02d}.png")
             bpy.ops.render.render(write_still=True)
-        if most > MAX_TRIANGLES:
-            raise RuntimeError(f"{name}: {most} triangles, at most {MAX_TRIANGLES}")
+        if most > spec.MAX_TRIANGLES:
+            raise RuntimeError(f"{name}: {most} triangles, at most {spec.MAX_TRIANGLES}")
         kit.reset()
         if args.save_blend:
             build(kit, 0, s["frames"])

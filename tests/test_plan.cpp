@@ -666,3 +666,15 @@ TEST_CASE("P10 the roles of a plan are those of section 3 without lead, each acc
     CHECK(good_plan(plan_text({task("t1", {{"role", role}})})).tasks.size() == 1);
   }
 }
+
+TEST_CASE("multi-root P1 plan paths start with a workspace folder name") {
+  auto r = rules();
+  r.folders = {"app", "server"};
+  const auto with_path = [](const char* path) {
+    return plan_text({task("t1", {{"paths", list({path})}})});
+  };
+  CHECK((good_plan(with_path("APP/src"), r).tasks.at(0).paths == Lines{"app/src"}));
+  CHECK(good_plan(with_path("."), r).tasks.at(0).paths.empty());
+  CHECK(plan_errors(with_path("src"), r) ==
+        R"([<task t1: path "src" must start with the name of a workspace folder: app, server>])");
+}

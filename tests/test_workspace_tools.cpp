@@ -1,10 +1,10 @@
 // Workspace tools headless seams: the editor model, path containment and dirty guards.
 // Spec: docs/design/nexus-live-workspace.md, tools.
-#define NOMINMAX
-#define WIN32_LEAN_AND_MEAN
-#include <windows.h>
+#include "platform_support.h"
 
+#ifdef _WIN32
 #include <share.h>
+#endif
 
 #include <doctest/doctest.h>
 
@@ -37,41 +37,23 @@ bool has(const std::string& text, const std::string& part) {
   return text.find(part) != std::string::npos;
 }
 
-bool make_junction(const fs::path& link, const fs::path& target) {
-  std::wstring command =
-      L"cmd.exe /c mklink /J \"" + link.wstring() + L"\" \"" + target.wstring() + L"\"";
-  STARTUPINFOW start{};
-  start.cb = sizeof start;
-  PROCESS_INFORMATION info{};
-  if (!CreateProcessW(nullptr, command.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW,
-                      nullptr, nullptr, &start, &info))
-    return false;
-  WaitForSingleObject(info.hProcess, 5000);
-  DWORD code = 1;
-  GetExitCodeProcess(info.hProcess, &code);
-  CloseHandle(info.hThread);
-  CloseHandle(info.hProcess);
-  std::error_code error;
-  return code == 0 && fs::exists(link, error);
-}
-
 struct Scratch {
   fs::path root, ws;
 
   Scratch() {
     static int count = 0;
     root = fs::temp_directory_path() /
-           ("nexus-tools-" + std::to_string(GetCurrentProcessId()) + "-" + std::to_string(++count));
+           ("nexus-tools-" + std::to_string(nexus_test::test_process_id()) + "-" +
+            std::to_string(++count));
     ws = root / "ws";
     fs::create_directories(ws);
   }
   ~Scratch() {
     std::error_code ignored;
-    // Remove junctions first so remove_all does not follow them.
+    // Remove folder links first so remove_all does not follow them.
     for (const auto& entry : fs::directory_iterator(ws, ignored)) {
       if (entry.is_symlink() || entry.is_directory()) {
-        std::error_code ignored_link;
-        fs::remove(entry.path(), ignored_link);
+        nexus_test::remove_folder_link(entry.path());
       }
     }
     fs::remove_all(root, ignored);
@@ -96,11 +78,16 @@ TEST_CASE("Editor: UTF-8 BOM and CRLF survive edit and save; case alias is one t
   REQUIRE(tools.documents().size() == 1);
   CHECK_FALSE(tools.has_dirty());
 
+#ifdef _WIN32
+  // Windows-only: case-insensitive file systems alias SRC/A.TXT to src/a.txt.
   error.clear();
   CHECK(tools.open_file("SRC/A.TXT", error) == ToolResult::ok);
   CHECK(tools.documents().size() == 1);
 
   CHECK(tools.edit_file("SRC/A.TXT", "two\n"));
+#else
+  CHECK(tools.edit_file("src/a.txt", "two\n"));
+#endif
   CHECK(tools.has_dirty());
   REQUIRE(tools.documents().size() == 1);
   CHECK(tools.documents()[0].dirty);
@@ -151,9 +138,17 @@ TEST_CASE("Editor: escapes, alternate streams, junctions and device paths are re
   CHECK(tools.open_file("../outside/secret.txt", error) == ToolResult::error);
   CHECK(refused(error));
 
+#ifdef _WIN32
+  // Windows-only: NTFS alternate data streams.
   error.clear();
   CHECK(tools.open_file("a.txt:stream", error) == ToolResult::error);
   CHECK(refused(error));
+#else
+  // POSIX counterpart: backslash in a file name is refused off Windows.
+  error.clear();
+  CHECK(tools.open_file("sub\\a.txt", error) == ToolResult::error);
+  CHECK(refused(error));
+#endif
 
   error.clear();
   CHECK(tools.open_file((outside / "secret.txt").string(), error) == ToolResult::error);
@@ -164,11 +159,32 @@ TEST_CASE("Editor: escapes, alternate streams, junctions and device paths are re
   CHECK_FALSE(error.empty());
 
   const fs::path link = scratch.ws / "linked";
-  REQUIRE(make_junction(link, outside));
+  REQUIRE(nexus_test::make_folder_link(link, outside));
   error.clear();
   CHECK(tools.open_file("linked/secret.txt", error) == ToolResult::error);
   CHECK(refused(error));
   CHECK(tools.documents().empty());
+}
+
+TEST_CASE("C11 Editor: parent folder replaced by a link between open and save fails safely") {
+  Scratch scratch;
+  const fs::path sub = scratch.ws / "sub";
+  const fs::path outside = scratch.root / "outside";
+  write_bytes(sub / "a.txt", "before\n");
+  write_bytes(outside / "a.txt", "secret\n");
+  WorkspaceTools tools;
+  tools.set_workspace(scratch.ws);
+  std::string error;
+  REQUIRE(tools.open_file("sub/a.txt", error) == ToolResult::ok);
+  REQUIRE(tools.edit_file("sub/a.txt", "evil\n"));
+
+  fs::rename(sub, scratch.ws / "sub_orig");
+  REQUIRE(nexus_test::make_folder_link(sub, outside));
+
+  error.clear();
+  CHECK(tools.save_file("sub/a.txt", error) == ToolResult::error);
+  CHECK_FALSE(error.empty());
+  CHECK(read_bytes(outside / "a.txt") == "secret\n");
 }
 
 TEST_CASE("Editor: binary, invalid UTF-8, oversized and missing or non-file paths") {
@@ -252,6 +268,8 @@ TEST_CASE("Editor: dirty tab close needs a choice; cancel, discard and save all 
   CHECK_FALSE(tools.has_dirty());
 }
 
+#ifdef _WIN32
+// Windows-only: mandatory write-deny file lock via _SH_DENYWR (POSIX has no mandatory lock, and CI runs as root).
 TEST_CASE("Editor: Save All stops on a failed write, keeps failed clean/earlier committed state") {
   Scratch scratch;
   const fs::path a = scratch.ws / "a.txt";
@@ -281,3 +299,4 @@ TEST_CASE("Editor: Save All stops on a failed write, keeps failed clean/earlier 
   CHECK(read_bytes(a) == "new-a\r\n");
   CHECK(read_bytes(b) == "old-b\r\n");
 }
+#endif

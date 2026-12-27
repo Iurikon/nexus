@@ -54,6 +54,7 @@ struct GitSnapshot {
   std::filesystem::path root;            // ready: top folder of this worktree
   GitProgress progress = GitProgress::none;
   GitStatus status;
+  std::vector<GitTag> tags;
   std::vector<GitBranch> branches;       // by name
   std::vector<std::string> remotes;
   std::vector<GitCommit> history;        // newest first, at most 100

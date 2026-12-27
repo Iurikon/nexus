@@ -1,112 +1,130 @@
 # Releasing Nexus
 
-This guide covers what the GitHub Actions release pipeline publishes, how to
-activate it, how to cut a versioned release, how to reproduce the CI build
-locally, and how the rolling `latest` release is maintained.
+This guide explains how the multi-platform GitHub Actions release pipeline
+works, how to cut a release such as `0.0.1`, how to run a build without
+publishing, and how to reproduce the Windows build locally.
 
 ## 1. What is published
 
-Two kinds of GitHub Releases are produced:
+A release is created **only** when a version tag `MAJOR.MINOR.PATCH` (without a
+leading `v`, for example `0.0.1`) is pushed. There is no rolling `latest`
+release and no build on branch pushes or pull requests.
 
-- **Rolling release `latest`** on every push to `master`. It is deleted and
-  recreated at the pushed commit, with these stable unauthenticated download
-  URLs:
-  - `https://github.com/Iurikon/nexus/releases/latest/download/nexus-windows-x64.zip`
-  - `https://github.com/Iurikon/nexus/releases/latest/download/nexus.exe`
-  - `https://github.com/Iurikon/nexus/releases/latest/download/SHA256SUMS.txt`
-- **Versioned releases** on `v*` tags. For example, tag `v0.1.0` publishes
-  assets at
-  `https://github.com/Iurikon/nexus/releases/download/v0.1.0/nexus-windows-x64.zip`
-  and
-  `https://github.com/Iurikon/nexus/releases/download/v0.1.0/nexus.exe` (and
-  `SHA256SUMS.txt`).
+Every published release contains eight assets, created only after all platform
+jobs succeed:
 
-`pull_request` and `workflow_dispatch` runs build, test and package, but never
-publish.
+| Platform | Asset |
+|---|---|
+| Windows x64 (standalone exe) | `nexus.exe` |
+| Windows x64 (zip with assets and README) | `nexus-windows-x64.zip` |
+| macOS Apple silicon | `nexus-macos-arm64.zip` |
+| macOS Intel | `nexus-macos-x64.zip` |
+| Debian 13 (amd64) | `nexus_<version>-1_amd64.deb` |
+| Fedora 44 (x86_64) | `nexus-<version>-1.fc44.x86_64.rpm` |
+| Arch Linux (x86_64) | `nexus-<version>-1-x86_64.pkg.tar.zst` |
+| Checksums for all seven packages | `SHA256SUMS.txt` |
 
-A published versioned release can become GitHub's "latest" release until the
-next `master` push recreates the rolling `latest` release. The asset names are
-identical on both kinds of release, so the
-`/releases/latest/download/...` URLs stay valid in the meantime.
+Versioned download URLs have the form:
 
-## 2. Activation
+- `https://github.com/Iurikon/nexus/releases/download/0.0.1/<asset>`
 
-Commit the pipeline files and push `master`. Committing and pushing to `master`
-activates latest publishing: the first push runs the workflow and creates or
-updates the `latest` release.
+Because the Windows and macOS filenames omit the version number, their stable
+latest-release URLs stay fixed across releases:
 
-```
-git add .github/workflows/release.yml scripts/package_release.py packaging/README.txt tests/release docs/RELEASING.md CMakeLists.txt .gitignore
-git commit -m "Add GitHub Actions release pipeline"
-git push origin master
-```
+- `https://github.com/Iurikon/nexus/releases/latest/download/nexus-windows-x64.zip`
+- `https://github.com/Iurikon/nexus/releases/latest/download/nexus.exe`
+- `https://github.com/Iurikon/nexus/releases/latest/download/nexus-macos-arm64.zip`
+- `https://github.com/Iurikon/nexus/releases/latest/download/nexus-macos-x64.zip`
+- `https://github.com/Iurikon/nexus/releases/latest/download/SHA256SUMS.txt`
 
-### Repository visibility
+Running the workflow manually via `workflow_dispatch` builds, tests and
+packages every platform (with `NEXUS_VERSION=0.0.0`), but **never** publishes a
+GitHub Release, even if started on a tag.
 
-The repository must be public (Settings -> General -> Visibility) for
-unauthenticated downloads. If the repository is private, the download URLs
-require authentication; make the repository public for anonymous downloads.
+## 2. Repository visibility and permissions
 
-### Workflow token permissions
+- **Visibility:** If the repository is private, release download URLs require
+  GitHub authentication and macOS runner minutes cost more. Consider making the
+  repository public (Settings -> General -> Visibility) before the first
+  release.
+- **Permissions:** The workflow sets `contents: read` at the top level and
+  requests `contents: write` only in the `publish` job. It uses only
+  `GITHUB_TOKEN` (no PAT or custom secret). Make sure Settings -> Actions ->
+  General -> Workflow permissions allows job-level `contents: write`.
+- **Reruns:** Re-running a release workflow for the same tag updates the
+  existing release assets in place (`gh release upload --clobber`).
 
-Set Settings -> Actions -> General -> Workflow permissions to "Read and write
-permissions", or make sure the organization policy allows the job-level
-`contents: write` request. The workflow declares top-level `contents: read` and
-job `publish` `contents: write`, uses only `GITHUB_TOKEN`, and needs no PAT or
-custom secret. Fork pull requests get a read-only token and never publish.
-Tags and releases created with `GITHUB_TOKEN` do not trigger further workflow
-runs.
+## 3. How to release 0.0.1
 
-## 3. Tag procedure
+1. **Commit and push `master`.** Make sure all required source, asset, theme,
+   packaging and test files are committed on `master` and pushed to `origin`.
+2. **Run the workflow by hand (`workflow_dispatch`). This must pass before the
+   first tag is pushed**, because the macOS and Linux builds have never run
+   anywhere else. Open the **Actions** tab on GitHub, select the **Release**
+   workflow, and click **Run workflow** on `master`. Confirm that `version`,
+   `windows`, `macos` (arm64 and x64), `debian`, `fedora` and `arch` all
+   succeed, and that `publish` is skipped. If a job fails, fix it, push
+   `master` and run the workflow again; do not push the tag yet.
+3. **Create and push the tag `0.0.1`.** You can do this either in The Nexus or
+   with git:
+   - **From The Nexus:** open the **Source Control** panel, click the **Tags**
+     button, create `0.0.1` on the current commit, then click **Push** and
+     confirm the prompt.
+   - **With git:**
+     ```
+     git switch master
+     git pull --ff-only
+     git tag 0.0.1
+     git push origin 0.0.1
+     ```
+4. **Verify the release.** Wait for all jobs including `publish` to finish,
+   then check that `Nexus 0.0.1` has all eight assets and that
+   `sha256sum -c SHA256SUMS.txt` passes on the downloaded files.
+5. **Remove the old rolling `latest` release once.** The workflow never touches
+   the legacy `latest` release or tag. Delete them once by hand after `0.0.1`
+   is live:
+   ```
+   gh release delete latest --cleanup-tag
+   ```
 
-Cut a versioned release by pushing a `v*` tag:
+## 4. Unsigned builds (Windows and macOS)
 
-```
-git switch master
-git pull --ff-only
-git tag v0.1.0
-git push origin v0.1.0
-```
+Neither the Windows nor the macOS build is signed with a paid certificate:
 
-Every `v*` tag push builds, tests and creates a versioned GitHub Release
-(`v0.1.0` is the example). Pushing a tag created by GitHub Actions would not
-retrigger workflows, but tags pushed by a user do.
+- **Windows (SmartScreen):** `nexus.exe` is unsigned. Windows SmartScreen may
+  show "Windows protected your PC". Choose **More info**, then **Run anyway**.
+- **macOS (Gatekeeper):** `Nexus.app` is signed ad hoc and not notarized. macOS
+  blocks the first launch. Open **System Settings > Privacy & Security** and
+  choose **Open Anyway**.
 
-## 4. Local reproduction
+Users can verify every download against `SHA256SUMS.txt`:
 
-These CI-equivalent commands run from the repository root on Windows with
-MSVC, CMake >= 3.30 and Python 3:
+- Windows PowerShell: `Get-FileHash -Algorithm SHA256 nexus-windows-x64.zip`
+- macOS: `shasum -a 256 nexus-macos-arm64.zip`
+- Linux: `sha256sum -c --ignore-missing SHA256SUMS.txt`
+
+## 5. Local reproduction (Windows)
+
+Run the offline release contract tests and package a local build from the
+repository root:
 
 ```
 python -m unittest discover -s tests/release -v
-cmake -S . -B build -G "Visual Studio 17 2022" -A x64 -DCMAKE_BUILD_TYPE=Release
+cmake -S . -B build -G "Visual Studio 17 2022" -A x64 -DNEXUS_VERSION=0.0.0
 cmake --build build --config Release --parallel
 ctest --test-dir build -C Release --output-on-failure --no-tests=error
-python scripts/package_release.py --exe build/Release/nexus.exe --assets assets/floor --readme packaging/README.txt --out dist
+python scripts/package_release.py windows --exe build/Release/nexus.exe --assets assets/floor --themes assets/themes --readme packaging/README.txt --out dist
 ```
 
-CI uses the `Visual Studio 17 2022` generator explicitly. The local preset
-uses the `Visual Studio 18 2026` generator (`cmake --preset msvc`,
-`cmake --build --preset release`, `ctest --preset release`); both produce
-`build/Release/nexus.exe`. The offline tests
-(`python -m unittest discover -s tests/release -v`) and packaging are offline.
+CI uses `Visual Studio 17 2022` on `windows-2022`. Local development on this
+machine uses `Visual Studio 18 2026` (via `build/t1-core` or the `msvc`
+preset).
 
-Verify the static runtime with `dumpbin /dependents build\Release\nexus.exe`
-from a Visual Studio x64 prompt: the dependency list must contain no VCRUNTIME
-or MSVCP DLLs (and no ucrtbase or api-ms-win-crt entries).
+Verify the static MSVC runtime from a Visual Studio x64 developer prompt:
 
-Verify checksums with `Get-FileHash -Algorithm SHA256` or
-`certutil -hashfile dist\nexus-windows-x64.zip SHA256`.
+```
+dumpbin /dependents build\Release\nexus.exe
+```
 
-## 5. Rolling release update detail
-
-Every push to `master` deletes and recreates tag `latest`:
-
-- `gh release delete latest --yes --cleanup-tag` removes the old release and
-  its tag.
-- `gh release create latest ... --target <sha>` creates the new release at the
-  pushed commit.
-
-Publishing jobs are serialized (workflow concurrency for the ref and a global
-`nexus-publish` job group on `publish`), so two releases are never updated at
-the same time. Local packaging output in `dist/` is ignored by git.
+The output must contain no `VCRUNTIME`, `MSVCP`, `ucrtbase` or `api-ms-win-crt`
+entries.

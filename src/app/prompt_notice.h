@@ -33,5 +33,7 @@ PromptNoticeView prompt_notice(PromptNoticeState&, const RunState&, bool busy, b
                                std::int64_t now_ms);   // once per frame
 void minimize_notice(PromptNoticeState&);
 void restore_notice(PromptNoticeState&, std::int64_t now_ms);
+// After a switch to this office: a click meant for something else must not answer.
+void rearm_notice(PromptNoticeState&, std::int64_t now_ms);   // stays minimized if it was
 
 }  // namespace nexus::app

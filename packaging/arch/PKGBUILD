@@ -1,0 +1,34 @@
+# Maintainer: The Nexus project <https://github.com/Iurikon/nexus>
+pkgname=nexus
+pkgver="${NEXUS_VERSION:?NEXUS_VERSION must be set}"
+pkgrel=1
+pkgdesc="Native desktop command centre for AI coding agents"
+arch=('x86_64')
+url="https://github.com/Iurikon/nexus"
+license=('custom')
+depends=(
+  'curl'
+  'gcc-libs'
+  'glibc'
+  'libglvnd'
+  'libx11'
+  'libxcursor'
+  'libxext'
+  'libxi'
+  'libxinerama'
+  'libxrandr'
+  'ttf-dejavu'
+)
+optdepends=(
+  'git: Source Control panel'
+  'zenity: folder chooser dialog'
+  'kdialog: folder chooser dialog (KDE)'
+  'xclip: screenshot paste on X11'
+  'wl-clipboard: screenshot paste on Wayland'
+  'xdg-utils: open links in browser'
+)
+options=(!strip !debug)
+
+package() {
+  cp -a "${NEXUS_STAGE:?NEXUS_STAGE must be set}/." "$pkgdir/"
+}

@@ -8,6 +8,7 @@
 #include <vector>
 #include <nexus/plan.h>
 #include <nexus/provider_usage.h>
+#include <nexus/workspace.h>
 
 namespace nexus {
 
@@ -98,6 +99,8 @@ struct Event {
   std::optional<ModelInfo> model;
   std::string parent;
   std::map<std::string, ModelInfo> models;
+  std::vector<WorkspaceFolder> folders;
+  std::string workspace_file;
 };
 
 std::string to_line(const Event&);                       // one JSON object, no newline
@@ -162,6 +165,8 @@ struct RunState {
 
   std::string id, parent;
   std::map<std::string, ModelInfo> configured_models;
+  std::vector<WorkspaceFolder> folders;
+  std::string workspace_file;
 
   const AgentState* agent(std::string_view id) const;   // nullptr if unknown
 };

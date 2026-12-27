@@ -1,6 +1,6 @@
 """Raw frames to sprite strips, and the manifest.
 
-python art/assemble.py [--only NAME[,NAME...]] [--raw DIR] [--out DIR]
+python art/assemble.py [--theme ID] [--only NAME[,NAME...]] [--raw DIR] [--out DIR] [--draft]
 """
 import argparse
 import json
@@ -13,7 +13,9 @@ from PIL import Image
 import spec
 
 
-VOID = tuple(int(spec.PALETTE["void"][i:i + 2], 16) for i in (1, 3, 5))
+def void_rgb():
+    h = spec.PALETTE["void"]
+    return tuple(int(h[i:i + 2], 16) for i in (1, 3, 5))
 
 
 def tile_mask():
@@ -43,7 +45,7 @@ def bleed(px, steps=3, solid=8):
         known |= new
     # nothing in the art is darker than the void; darker rims are rounding and ringing
     faint = px[..., 3] < 255
-    rgb[faint] = np.maximum(rgb[faint], VOID)
+    rgb[faint] = np.maximum(rgb[faint], void_rgb())
     near = np.pad(px[..., 3] > 0, 2)
     touch = np.zeros((h, w), bool)
     for dy in range(5):
@@ -73,11 +75,13 @@ def strip(name, raw):
     return Image.fromarray(np.hstack(frames), "RGBA")
 
 
-def write_manifest(out):
+def write_manifest(out, draft=False):
     sprites = {}
     for name, s in spec.SPRITES.items():
         file = f"{name}.png"
         if not os.path.isfile(os.path.join(out, file)):
+            if draft:
+                continue
             raise FileNotFoundError(f"{name}: {file} is not in {out}")
         sprites[name] = {"file": file, **s}
     text = json.dumps({"schema": spec.SCHEMA,
@@ -87,30 +91,39 @@ def write_manifest(out):
     with open(path + ".tmp", "w", encoding="utf-8", newline="\n") as f:
         f.write(text + "\n")
     os.replace(path + ".tmp", path)
+    return len(sprites)
 
 
 def main():
     ap = argparse.ArgumentParser()
+    ap.add_argument("--theme", default="nexus")
     ap.add_argument("--only")
-    ap.add_argument("--raw", default=spec.RAW_DIR)
-    ap.add_argument("--out", default=spec.OUT_DIR)
+    ap.add_argument("--raw")
+    ap.add_argument("--out")
+    ap.add_argument("--draft", action="store_true")
     args = ap.parse_args()
     try:
+        spec.use(args.theme)
         names = spec.select(args.only)
     except ValueError as e:
         print(e, file=sys.stderr)
         return 2
-    os.makedirs(args.out, exist_ok=True)
+    if args.draft and spec.THEME == "nexus":
+        print("--draft: requires a theme other than 'nexus'", file=sys.stderr)
+        return 2
+    raw = args.raw or spec.RAW_DIR
+    out = args.out or spec.OUT_DIR
+    os.makedirs(out, exist_ok=True)
     try:
         for name in names:
-            path = os.path.join(args.out, f"{name}.png")
-            strip(name, args.raw).save(path + ".tmp", "PNG", optimize=True)
+            path = os.path.join(out, f"{name}.png")
+            strip(name, raw).save(path + ".tmp", "PNG", optimize=True)
             os.replace(path + ".tmp", path)
-        write_manifest(args.out)
+        count = write_manifest(out, draft=args.draft)
     except (OSError, ValueError) as e:
         print(f"assemble: {e}", file=sys.stderr)
         return 1
-    print(f"[assemble] {len(names)} strips, manifest with {len(spec.SPRITES)} sprites")
+    print(f"[assemble] {len(names)} strips, manifest with {count} sprites")
     return 0
 
 

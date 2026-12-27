@@ -86,6 +86,7 @@ class CliTurnRunner final : public TurnRunner {
   bool respond_to_approval(std::uint64_t turn, std::string_view handle, ApprovalDecision) override;
   SteerOffer steer(std::uint64_t turn, std::string_view id, std::string_view text) override;
   void refresh_account(std::string_view provider) override;
+  void refresh_account_now(std::string_view provider) override;
   std::vector<AccountTelemetry> poll_account() override;
  private:
   struct Impl;

@@ -1,4 +1,7 @@
 #include <app/sprite_store.h>
+#include <app/theme_model.h>
+
+#include <chrono>
 
 #include <algorithm>
 #include <array>
@@ -38,6 +41,10 @@ constexpr const char* kStates[] = {"idle", "work", "talk", "done", "error"};
 // --- Placeholder shapes, in frame pixels round the anchor at (0, 0) ------------------
 
 using Points = std::vector<Vector2>;
+
+unsigned placeholder_ink(unsigned nexus_rgb, unsigned themed_rgb) {
+  return active_theme() == ThemeId::nexus ? nexus_rgb : themed_rgb;
+}
 
 // The projection of art.md, section 2.
 Vector2 iso(float x, float y, float z) { return {64 * (x + y), 32 * (x - y) - 78.384f * z}; }
@@ -90,7 +97,7 @@ void draw_screen() {
   const auto at = [](float along, float height) {   // on the panel, 0 to 1 each way
     return iso(-0.91f + 0.58f * along, -0.25f + 0.2f * along, 0.61f + 0.46f * height);
   };
-  fill({at(0, 0), at(1, 0), at(1, 1), at(0, 1)}, colour(0x14566F));
+  fill({at(0, 0), at(1, 0), at(1, 1), at(0, 1)}, colour(placeholder_ink(0x14566F, cyan_deep)));
   stroke({at(0, 0), at(1, 0), at(1, 1), at(0, 1)}, 2, colour(cyan), true);
   constexpr float bars[] = {0.7f, 0.45f, 0.62f, 0.3f, 0.55f};
   for (int i = 0; i < 5; ++i) {
@@ -158,20 +165,20 @@ void draw_plant() {
       blade.push_back({u * u * root.x + 2 * u * t * bend.x + t * t * tip.x,
                        u * u * root.y + 2 * u * t * bend.y + t * t * tip.y});
     }
-    stroke(blade, 4.5f, colour(i % 2 ? 0x147560u : leaf));
+    stroke(blade, 4.5f, colour(i % 2 ? placeholder_ink(0x147560u, leaf) : leaf));
     if (i % 4 == 2) crystal({tip.x, tip.y - 6}, 3.5f, 8, 6, violet_cloth, violet, violet_light);
   }
   fill({{-19, -22}, {19, -22}, {11, -6}, {-11, -6}}, colour(obsidian));
   DrawEllipse(0, -22, 20, 7, colour(gold));
-  DrawEllipse(0, -22, 16, 5, colour(0x0A2A2E));
+  DrawEllipse(0, -22, 16, 5, colour(placeholder_ink(0x0A2A2E, obsidian)));
 }
 
 void draw_wall() {
   const auto face = [](float x0, float x1, float z0, float z1, Color tint) {
     fill({iso(x0, 0.43f, z0), iso(x1, 0.43f, z0), iso(x1, 0.43f, z1), iso(x0, 0.43f, z1)}, tint);
   };
-  face(-0.5f, 0.5f, 0.16f, 0.9f, colour(0x123048));
-  face(-0.5f, 0.5f, 0.16f, 0.4f, colour(0x1A2C5C));
+  face(-0.5f, 0.5f, 0.16f, 0.9f, colour(placeholder_ink(0x123048, navy)));
+  face(-0.5f, 0.5f, 0.16f, 0.4f, colour(placeholder_ink(0x1A2C5C, navy)));
   for (float x : {-0.24f, 0.0f, 0.24f}) {
     stroke({iso(x, 0.43f, 0.3f), iso(x, 0.43f, 0.76f)}, 2, colour(x == 0 ? violet : cyan_deep));
   }
@@ -204,7 +211,7 @@ void draw_headgear(std::string_view archetype) {
     fill({{-7, -121}, {7, -121}, {7, -98}, {-7, -98}}, colour(slate));
   } else if (archetype == "reviewer") {
     fill({{-21, -96}, {6, -146}, {21, -96}}, colour(ivory_shade));
-    fill({{4, -96}, {6, -146}, {21, -96}}, colour(0x9AA8D0));
+    fill({{4, -96}, {6, -146}, {21, -96}}, colour(placeholder_ink(0x9AA8D0, ivory_shade)));
     stroke({{-21, -97}, {21, -97}}, 3, colour(gold));
   } else if (archetype == "artist") {
     DrawEllipse(-6, -108, 25, 10, colour(violet_cloth));
@@ -222,7 +229,7 @@ void draw_headgear(std::string_view archetype) {
 void draw_agent(std::string_view archetype, std::string_view state) {
   const unsigned cloth = archetype == "designer"   ? slate_light
                          : archetype == "tester"   ? teal
-                         : archetype == "reviewer" ? 0xA9B6DA
+                         : archetype == "reviewer" ? placeholder_ink(0xA9B6DA, ivory_shade)
                          : archetype == "artist"   ? violet_cloth
                          : archetype == "lead"     ? navy
                                                    : slate;
@@ -231,7 +238,11 @@ void draw_agent(std::string_view archetype, std::string_view state) {
   const float wide = archetype == "lead" ? 1.3f : 1.0f;
 
   fill({{-13, -42}, {13, -42}, {0, -8}}, colour(cloth));
-  crystal({0, -18}, 5, 8, 12, cyan_deep, cyan, cyan_core);
+  if (failed && active_theme() == ThemeId::taldarim) {
+    crystal({0, -18}, 5, 8, 12, void_blue, obsidian, navy);
+  } else {
+    crystal({0, -18}, 5, 8, 12, cyan_deep, cyan, cyan_core);
+  }
   fill({{-16, -72}, {16, -72}, {20, -40}, {-20, -40}}, colour(cloth));
   stroke({{0, -72}, {0, -44}}, 2.5f, colour(gold));
   for (float side : {-1.0f, 1.0f}) {
@@ -264,8 +275,9 @@ void draw_agent(std::string_view archetype, std::string_view state) {
   } else if (failed) {
     fill({{glyph.x, glyph.y - 12}, {glyph.x + 12, glyph.y}, {glyph.x, glyph.y + 12}, {glyph.x - 12, glyph.y}},
          colour(error));
-    stroke({{glyph.x, glyph.y - 6}, {glyph.x, glyph.y + 1}}, 3, colour(ivory));
-    DrawCircleV({glyph.x, glyph.y + 6}, 1.8f, colour(ivory));
+    const Color ink = colour(active_theme() == ThemeId::taldarim ? void_blue : ivory);
+    stroke({{glyph.x, glyph.y - 6}, {glyph.x, glyph.y + 1}}, 3, ink);
+    DrawCircleV({glyph.x, glyph.y + 6}, 1.8f, ink);
   } else if (talk) {
     DrawRectangleRounded({glyph.x - 12, glyph.y - 9, 24, 15}, 0.5f, 8, colour(cyan));
     DrawRectangleRounded({glyph.x - 10.5f, glyph.y - 7.5f, 21, 12}, 0.5f, 8, colour(obsidian));
@@ -282,16 +294,16 @@ Image tile_image(std::string_view name) {
       const float edge = std::abs(dx) + std::abs(dy);
       if (edge >= 64) continue;
       const float round = std::hypot(dx, dy);
-      unsigned pixel = 0x101B3A;
+      unsigned pixel = placeholder_ink(0x101B3A, obsidian);
       if (edge > 62) {
-        pixel = 0x070C1C;
+        pixel = placeholder_ink(0x070C1C, void_blue);
       } else if (edge > 53 && edge < 55) {
-        pixel = 0x17254A;
+        pixel = placeholder_ink(0x17254A, navy);
       }
-      if (name == "tile_floor_b" && (std::abs(round - 24) < 3 && std::abs(dy) < 18)) pixel = 0x1F3060;
+      if (name == "tile_floor_b" && (std::abs(round - 24) < 3 && std::abs(dy) < 18)) pixel = placeholder_ink(0x1F3060, slate);
       if (name == "tile_floor_glow") {
         const bool channel = std::abs(std::abs(dx) - std::abs(dy)) < 1.6f && round > 22;
-        if (std::abs(round - 21) < 1.8f || channel) pixel = 0x25A6CC;
+        if (std::abs(round - 21) < 1.8f || channel) pixel = placeholder_ink(0x25A6CC, cyan);
         if (std::abs(dx) + std::abs(dy) < 8) pixel = violet;
       }
       ImageDrawPixel(&image, x, y, colour(pixel));
@@ -384,6 +396,7 @@ Strip make_placeholder(const std::string& name) {
 
 // "" and a texture, or what is wrong.
 std::string load_strip(const std::filesystem::path& folder, const Sprite& sprite, Texture2D& texture) {
+  if (folder.empty()) return "file not found";
   std::ifstream file(folder / path_from_utf8(sprite.file), std::ios::binary);
   if (!file) return "file not found";
   const std::vector<char> bytes{std::istreambuf_iterator<char>(file), {}};
@@ -413,49 +426,63 @@ void begin_layer_blend() {
   BeginBlendMode(BLEND_CUSTOM_SEPARATE);
 }
 
-SpriteStore::SpriteStore(const std::filesystem::path& folder) {
-  Manifest manifest;
-  std::ifstream file(folder / "manifest.json", std::ios::binary);
-  if (file) {
-    manifest = parse_manifest(std::string{std::istreambuf_iterator<char>(file), {}});
-  } else {
-    TraceLog(LOG_WARNING, "NEXUS: no floor art found, drawing simple shapes");
-  }
-  for (const std::string& warning : manifest.warnings) {
-    TraceLog(LOG_WARNING, "NEXUS: %s", warning.c_str());
-  }
+SpriteStore::SpriteStore(const std::filesystem::path& folder) : folder_(folder) {}
 
-  std::vector<std::string> names;
-  for (const Shape& shape : kRoomShapes) names.push_back(shape.name);
-  for (const char* archetype : kArchetypes) {
-    for (const char* state : kStates) {
-      names.push_back(std::string("agent_") + archetype + "_" + state);
+bool SpriteStore::load(int budget_ms) {
+  const auto start = std::chrono::steady_clock::now();
+  if (!started_) {
+    started_ = true;
+    std::ifstream file;
+    if (!folder_.empty()) file.open(folder_ / "manifest.json", std::ios::binary);
+    if (file) manifest_ = parse_manifest(std::string{std::istreambuf_iterator<char>(file), {}});
+    for (const std::string& warning : manifest_.warnings) {
+      TraceLog(LOG_WARNING, "NEXUS: %s", warning.c_str());
     }
-  }
-  for (const std::string& name : names) {
-    Strip strip;
-    if (const auto it = manifest.sprites.find(name); it != manifest.sprites.end()) {
-      strip.sprite = it->second;
-      const std::string problem = load_strip(folder, strip.sprite, strip.texture);
-      if (!problem.empty()) {
-        TraceLog(LOG_WARNING, "NEXUS: %s: %s", name.c_str(), problem.c_str());
-        strip.texture = {};
-      } else if (!name.starts_with("tile_")) {
-        sharpen_when_small(strip.texture);
+    for (const Shape& shape : kRoomShapes) pending_.push_back(shape.name);
+    for (const char* archetype : kArchetypes) {
+      for (const char* state : kStates) {
+        pending_.push_back(std::string("agent_") + archetype + "_" + state);
       }
     }
-    if (strip.texture.id == 0) strip = make_placeholder(name);
-    strips_[name] = strip;
+    if (manifest_.sprites.contains("fx_ambient")) pending_.push_back("fx_ambient");
   }
+
+  while (next_ < pending_.size()) {
+    const std::string& name = pending_[next_++];
+    Strip strip;
+    std::string problem = "sprite absent from manifest";
+    if (const auto it = manifest_.sprites.find(name); it != manifest_.sprites.end()) {
+      strip.sprite = it->second;
+      problem = load_strip(folder_, strip.sprite, strip.texture);
+    }
+    if (problem.empty()) {
+      if (!name.starts_with("tile_")) sharpen_when_small(strip.texture);
+      strips_.emplace(name, strip);
+    } else {
+      const bool already_warned = std::ranges::any_of(manifest_.warnings, [&](const std::string& warning) {
+        return warning.starts_with(name) && warning.compare(name.size(), 2, ": ") == 0;
+      });
+      if (!already_warned) TraceLog(LOG_WARNING, "NEXUS: %s: %s", name.c_str(), problem.c_str());
+      if (name != "fx_ambient") strips_.emplace(name, make_placeholder(name));
+    }
+    if (budget_ms >= 0 &&
+        std::chrono::steady_clock::now() - start >= std::chrono::milliseconds(budget_ms)) break;
+  }
+  return next_ == pending_.size();
 }
 
 SpriteStore::~SpriteStore() {
   for (const auto& [name, strip] : strips_) UnloadTexture(strip.texture);
 }
 
-const Strip& SpriteStore::get(const std::string& name) const {
+const Strip* SpriteStore::find(const std::string& name) const {
   const auto it = strips_.find(name);
-  return it != strips_.end() ? it->second : strips_.at("agent_implementer_idle");
+  return it != strips_.end() ? &it->second : nullptr;
+}
+
+const Strip& SpriteStore::get(const std::string& name) const {
+  if (const Strip* strip = find(name)) return *strip;
+  return strips_.at("agent_implementer_idle");
 }
 
 }  // namespace nexus::app

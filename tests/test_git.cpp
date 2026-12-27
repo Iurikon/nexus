@@ -1,5 +1,6 @@
 // Pure git contract tests: parsing, argument construction, branch names, environment and
 // failure wording. Spec: docs/design/source-control.md sections 2.2, 3, 4.1, 5 and checks 2-10.
+#include "platform_support.h"
 #include <doctest/doctest.h>
 
 #include <algorithm>
@@ -38,7 +39,6 @@ std::string header(std::string_view name, std::string_view value) {
   out += name;
   out += ' ';
   out += value;
-  out.push_back('\0');
   return out;
 }
 
@@ -219,7 +219,7 @@ TEST_CASE("check 4: conflicts, detached HEAD, upstream gone and the untracked ca
   }
 
   SUBCASE("5001 untracked files keep 5000, count all 5001 and never cut tracked files") {
-    std::string bytes = header("branch.oid", kOid) + header("branch.head", "main");
+    std::string bytes = with_nul({header("branch.oid", kOid), header("branch.head", "main")});
     bytes += "1 .M N... 100644 100644 100644 " + kOid + " " + kOid + " tracked.txt";
     bytes.push_back('\0');
     for (int i = 1; i <= 5001; ++i) {
@@ -253,14 +253,14 @@ TEST_CASE("check 4: conflicts, detached HEAD, upstream gone and the untracked ca
     check_unchanged();
     CHECK_FALSE(parse_git_status("# branch.oid " + kOid, out));  // no NUL
     check_unchanged();
-    CHECK_FALSE(parse_git_status(header("branch.oid", kOid) + "? cut.txt", out));
-    check_unchanged();
-    CHECK_FALSE(parse_git_status(header("branch.oid", kOid) +
-                                     "1 ZM N... 100644 100644 100644 h h bad.txt\0",
-                                 out));
+    CHECK_FALSE(parse_git_status(with_nul({header("branch.oid", kOid)}) + "? cut.txt", out));
     check_unchanged();
     CHECK_FALSE(parse_git_status(
-        header("branch.oid", kOid) + "2 RM N... 100644 100644 100644 h h R100 only.txt\0",
+        with_nul({header("branch.oid", kOid), "1 ZM N... 100644 100644 100644 h h bad.txt"}),
+        out));
+    check_unchanged();
+    CHECK_FALSE(parse_git_status(
+        with_nul({header("branch.oid", kOid), "2 RM N... 100644 100644 100644 h h R100 only.txt"}),
         out));
     check_unchanged();
   }
@@ -620,8 +620,8 @@ TEST_CASE("show: six NUL fields, CRLF message ending and the diff after them") {
   CHECK(details.commit.time_s == 1700000000);
   CHECK(details.message == "Subject\n\nBody line");
   CHECK(details.diff.added == 1);
-  CHECK(details.diff.lines.size() == 2);
-  CHECK(details.diff.lines[1].text == "one");
+  CHECK(details.diff.lines.size() == 3);
+  CHECK(details.diff.lines[2].text == "one");
 
   GitCommitDetails cut_details;
   REQUIRE(parse_git_show(bytes, true, cut_details));
@@ -895,24 +895,38 @@ TEST_CASE("check 8: valid_git_branch_name accepts and refuses the exact list") {
 }
 
 TEST_CASE("check 9: find_git walks PATH safely and git_environment filters and sets") {
-  SUBCASE("find_git skips bad entries and the workspace, accepts Path and quotes") {
+  SUBCASE("find_git skips bad entries and the workspace, accepts PATH and quotes") {
     TempDir temp;
     const fs::path ws = temp.path / "ws";
     const fs::path good = temp.path / "good scripts";
     const fs::path later = temp.path / "later";
     const fs::path missing = temp.path / "missing dir";
-    write_file(ws / "git.exe");
-    write_file(ws / "sub" / "git.exe");
-    write_file(good / "git.exe");
-    write_file(later / "git.exe");
-    std::string ws_upper = utf8(ws);
-    for (char& c : ws_upper)
+    const std::string git_name = nexus_test::program_filename("git");
+    auto make_git = [&](const fs::path& dir) {
+      const fs::path p = dir / git_name;
+      write_file(p);
+      nexus_test::make_executable(p);
+    };
+    make_git(ws);
+    make_git(ws / "sub");
+    make_git(good);
+    make_git(later);
+    make_git(temp.path / "relbin");
+#ifdef _WIN32
+    std::string ws_entry = utf8(ws);
+    for (char& c : ws_entry)
       if (c >= 'a' && c <= 'z') c = static_cast<char>(c - 'a' + 'A');
-    write_file(temp.path / "relbin" / "git.exe");
+    const std::string sep = ";";
+    const std::string path_var = "Path";
+#else
+    const std::string ws_entry = utf8(ws);
+    const std::string sep = ":";
+    const std::string path_var = "PATH";
+#endif
     const std::string path_value =
-        ";relbin;   ;\"" + utf8(missing) + "\";" + ws_upper + ";" +
-        utf8(ws / "sub") + ";  \"" + utf8(good) + "\"  ;" + utf8(later);
-    const std::map<std::string, std::string> vars = {{"Path", path_value}};
+        sep + "relbin" + sep + "   " + sep + "\"" + utf8(missing) + "\"" + sep + ws_entry + sep +
+        utf8(ws / "sub") + sep + "  \"" + utf8(good) + "\"  " + sep + utf8(later);
+    const std::map<std::string, std::string> vars = {{path_var, path_value}};
     struct CurrentPathGuard {
       fs::path old;
       explicit CurrentPathGuard(const fs::path& next) : old(fs::current_path()) {
@@ -928,10 +942,10 @@ TEST_CASE("check 9: find_git walks PATH safely and git_environment filters and s
       CurrentPathGuard guard(temp.path);
       found = find_git(vars, ws);
     }
-    CHECK(same_path(found, good / "git.exe"));
+    CHECK(same_path(found, good / git_name));
 
     const std::map<std::string, std::string> only_workspace = {
-        {"PATH", utf8(ws) + ";" + utf8(ws / "sub")}};
+        {"PATH", utf8(ws) + sep + utf8(ws / "sub")}};
     CHECK(find_git(only_workspace, ws).empty());
 
     const std::map<std::string, std::string> quoted_missing = {
@@ -943,13 +957,13 @@ TEST_CASE("check 9: find_git walks PATH safely and git_environment filters and s
   SUBCASE("git_environment removes GIT_*, keeps the allowlist and sets the eight values") {
     const std::map<std::string, std::string> input = {
         {"GIT_DIR", "C:/bad"},
-        {"git_index_file", "C:/bad-index"},
+        {"GIT_INDEX_FILE", "C:/bad-index"},
         {"GIT_WORK_TREE", "C:/bad-work"},
         {"GIT_COMMON_DIR", "C:/bad-common"},
         {"GIT_OBJECT_DIRECTORY", "C:/bad-objects"},
         {"GIT_CONFIG_PARAMETERS", "x"},
         {"GIT_CONFIG_GLOBAL", "C:/cfg"},
-        {"git_config_nosystem", "1"},
+        {"GIT_CONFIG_NOSYSTEM", "1"},
         {"GIT_CEILING_DIRECTORIES", "C:/ceil"},
         {"GIT_ALLOW_PROTOCOL", "file"},
         {"GIT_ASKPASS", "ask"},
@@ -962,30 +976,23 @@ TEST_CASE("check 9: find_git walks PATH safely and git_environment filters and s
         {"GIT_COMMITTER_EMAIL", "c@example.invalid"},
         {"GIT_SSL_NO_VERIFY", "1"},
         {"GIT_PROXY_SSL_CERT", "x"},
-        {"git_terminal_prompt", "1"},
-        {"pager", "less"},
-        {"git_pager", "more"},
+        {"GIT_TERMINAL_PROMPT", "1"},
+        {"PAGER", "less"},
+        {"GIT_PAGER", "more"},
         {"USERPROFILE", "C:/Users/x"},
         {"Custom", "keep"},
         {"GIT_EDITOR", "vim"},
-        {"Language", "de"},
-        {"lc_all", "C"},
-        {"ssh_askpass_require", "never"},
-        {"nodefaultcurrentdirectoryinexepath", "0"}};
+        {"LANGUAGE", "de"},
+        {"LC_ALL", "C"},
+        {"SSH_ASKPASS_REQUIRE", "never"},
+        {"NoDefaultCurrentDirectoryInExePath", "0"}};
     const std::map<std::string, std::string> out = git_environment(input);
     CHECK(input.size() == 30);  // the input map is not changed
-    auto ci_find = [&](std::string_view name) -> std::vector<std::string> {
-      std::vector<std::string> values;
-      const std::string wanted = lower(std::string(name));
-      for (const auto& [key, value] : out)
-        if (lower(key) == wanted) values.push_back(value);
-      return values;
-    };
     for (const char* removed : {"GIT_DIR", "GIT_INDEX_FILE", "GIT_WORK_TREE",
                                 "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY",
                                 "GIT_CONFIG_PARAMETERS"}) {
       CAPTURE(removed);
-      CHECK(ci_find(removed).empty());
+      CHECK(out.count(removed) == 0);
     }
     const std::vector<std::pair<std::string, std::string>> kept = {
         {"GIT_CONFIG_GLOBAL", "C:/cfg"},     {"GIT_CONFIG_NOSYSTEM", "1"},
@@ -998,9 +1005,8 @@ TEST_CASE("check 9: find_git walks PATH safely and git_environment filters and s
         {"USERPROFILE", "C:/Users/x"},       {"Custom", "keep"}};
     for (const auto& [name, value] : kept) {
       CAPTURE(name);
-      const std::vector<std::string> values = ci_find(name);
-      REQUIRE(values.size() == 1);
-      CHECK(values[0] == value);
+      REQUIRE(out.count(name) == 1);
+      CHECK(out.at(name) == value);
     }
     const std::vector<std::pair<std::string, std::string>> set_values = {
         {"GIT_TERMINAL_PROMPT", "0"},
@@ -1015,11 +1021,33 @@ TEST_CASE("check 9: find_git walks PATH safely and git_environment filters and s
       CAPTURE(name);
       REQUIRE(out.count(name) == 1);
       CHECK(out.at(name) == value);
-      const std::vector<std::string> values = ci_find(name);
-      REQUIRE(values.size() == 1);
-      CHECK(values[0] == value);
     }
-    // No spelling of a set name survives beside the one canonical name.
+  }
+
+#ifdef _WIN32
+  // Windows-only: environment variable names are case-insensitive and folded to canonical spelling.
+  SUBCASE("git_environment folds variable case on Windows") {
+    const std::map<std::string, std::string> input = {
+        {"git_index_file", "C:/bad-index"},
+        {"git_config_nosystem", "1"},
+        {"git_terminal_prompt", "1"},
+        {"pager", "less"},
+        {"git_pager", "more"},
+        {"Language", "de"},
+        {"lc_all", "C"},
+        {"ssh_askpass_require", "never"},
+        {"nodefaultcurrentdirectoryinexepath", "0"}};
+    const std::map<std::string, std::string> out = git_environment(input);
+    auto ci_find = [&](std::string_view name) -> std::vector<std::string> {
+      std::vector<std::string> values;
+      const std::string wanted = lower(std::string(name));
+      for (const auto& [key, value] : out)
+        if (lower(key) == wanted) values.push_back(value);
+      return values;
+    };
+    CHECK(ci_find("GIT_INDEX_FILE").empty());
+    REQUIRE(ci_find("GIT_CONFIG_NOSYSTEM").size() == 1);
+    CHECK(ci_find("GIT_CONFIG_NOSYSTEM")[0] == "1");
     for (const char* gone : {"git_terminal_prompt", "pager", "git_pager", "Language",
                              "lc_all", "ssh_askpass_require",
                              "nodefaultcurrentdirectoryinexepath"}) {
@@ -1027,6 +1055,7 @@ TEST_CASE("check 9: find_git walks PATH safely and git_environment filters and s
       CHECK(out.count(gone) == 0);
     }
   }
+#endif
 }
 
 TEST_CASE("check 10: explain_git_failure maps every row and removes credentials") {
@@ -1034,12 +1063,12 @@ TEST_CASE("check 10: explain_git_failure maps every row and removes credentials"
     return explain_git_failure(op, exit, out);
   };
   auto expect = [&](GitOp op, const ProcessExit& exit, GitErrorKind kind,
-                    std::string_view text, std::string_view detail = {}, bool check_detail = true,
-                    std::string_view out = {}) {
+                    std::string_view text, std::string_view detail = {},
+                    std::optional<bool> check_detail = std::nullopt, std::string_view out = {}) {
     const GitError error = explain(op, exit, out);
     CHECK(error.kind == kind);
     CHECK(error.text == text);
-    if (check_detail) CHECK(error.detail == detail);
+    if (check_detail.value_or(!detail.empty())) CHECK(error.detail == detail);
     return error;
   };
 

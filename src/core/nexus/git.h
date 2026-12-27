@@ -103,9 +103,19 @@ std::string git_display_text(std::string_view);
 
 // ---- Commands ----
 
+struct GitTag {
+  std::string name, oid, commit;
+  bool operator==(const GitTag&) const = default;
+};
+inline constexpr std::size_t kGitMaxTags = 1000;
+bool parse_git_tags(std::string_view, std::vector<GitTag>& out);
+bool valid_git_tag_name(std::string_view);
+bool is_version_tag(std::string_view);
+std::string suggested_git_tag(const std::vector<GitTag>&);
+
 enum class GitOp {
   init, stage, stage_all, unstage, unstage_all, discard, commit,
-  create_branch, switch_branch, fetch, pull, push
+  create_branch, switch_branch, fetch, pull, push, create_tag, push_tag
 };
 
 struct GitAction {
@@ -116,6 +126,7 @@ struct GitAction {
   std::string branch;                    // commit, pull, push: the branch the user saw, "" if detached
   std::string remote;                    // push: "" lets the service choose
   bool set_upstream = false;             // push: filled in by the service
+  std::string oid;                       // the confirmed commit or tag object
 };
 
 // "" or why the action can never run (section 5). Needs no repository.
@@ -149,7 +160,7 @@ std::map<std::string, std::string> git_environment(const std::map<std::string, s
 
 enum class GitErrorKind {
   none, invalid, locked, missing_identity, nothing_staged, conflicts, changed, rejected,
-  not_fast_forward, would_overwrite, authentication, timed_out, cancelled, failed
+  not_fast_forward, would_overwrite, authentication, timed_out, cancelled, failed, exists
 };
 struct GitError {
   GitErrorKind kind = GitErrorKind::none;

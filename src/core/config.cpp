@@ -8,14 +8,8 @@
 #include <system_error>
 #include <utility>
 
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#include <windows.h>
-
+#include "platform.h"
+#include "replace_file.h"
 #include "text_util.h"
 
 namespace nexus {
@@ -24,54 +18,6 @@ namespace {
 using nlohmann::json;
 using nlohmann::ordered_json;
 namespace fs = std::filesystem;
-
-// ---- The machine -----------------------------------------------------------------------
-
-std::map<std::string, std::string> process_variables() {
-  std::map<std::string, std::string> vars;
-  wchar_t* const block = GetEnvironmentStringsW();
-  if (!block) return vars;
-  for (const wchar_t* at = block; *at != L'\0';) {
-    const std::wstring_view entry(at);
-    // Names such as "=C:" hold the current folder of each drive.
-    const std::size_t equals = entry.find(L'=', 1);
-    if (entry[0] != L'=' && equals != std::wstring_view::npos) {
-      vars[utf8_from_wide(entry.substr(0, equals))] = utf8_from_wide(entry.substr(equals + 1));
-    }
-    at += entry.size() + 1;
-  }
-  FreeEnvironmentStringsW(block);
-  return vars;
-}
-
-std::optional<std::string> registry_variable(EnvScope scope, std::string_view name) {
-  const bool user = scope == EnvScope::user;
-  const HKEY root = user ? HKEY_CURRENT_USER : HKEY_LOCAL_MACHINE;
-  const wchar_t* const key =
-      user ? L"Environment" : L"SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment";
-  const std::wstring value_name = wide_from_utf8(name);
-  if (value_name.empty()) return std::nullopt;   // would be the default value of the key
-  // Expands REG_EXPAND_SZ too. The value can grow between two calls, so try again then.
-  std::wstring value(256, L'\0');
-  for (;;) {
-    DWORD bytes = static_cast<DWORD>(value.size() * sizeof(wchar_t));
-    const LSTATUS status = RegGetValueW(root, key, value_name.c_str(), RRF_RT_REG_SZ, nullptr,
-                                        value.data(), &bytes);
-    if (status == ERROR_MORE_DATA) {
-      value.resize(std::max<std::size_t>(value.size() * 2, bytes / sizeof(wchar_t) + 1));
-      continue;
-    }
-    if (status != ERROR_SUCCESS) return std::nullopt;
-    return utf8_from_wide(value.c_str());
-  }
-}
-
-fs::path folder_variable(const std::map<std::string, std::string>& vars, std::string_view name) {
-  for (const auto& [key, value] : vars) {
-    if (equal_ignoring_case(key, name)) return path_from_utf8(value);
-  }
-  return {};
-}
 
 // ---- Values ------------------------------------------------------------------------------
 
@@ -209,13 +155,18 @@ std::string to_text(const Config& config) {
                          {"api_key_env", p.api_key_env},
                          {"base_url", p.base_url}});
   }
-  const ordered_json doc = {{"schema", 1},
-                            {"revision", config.revision},
-                            {"lead", config.lead},
-                            {"last_workspace", config.last_workspace},
-                            {"allow_shell", config.allow_shell},
-                            {"limits", std::move(limits)},
-                            {"providers", std::move(providers)}};
+  ordered_json doc = {{"schema", 1},
+                      {"revision", config.revision},
+                      {"lead", config.lead},
+                      {"last_workspace", config.last_workspace},
+                      {"allow_shell", config.allow_shell},
+                      {"winner_leads", config.winner_leads},
+                      {"limits", std::move(limits)},
+                      {"providers", std::move(providers)},
+                      {"theme", config.theme}};
+  if (!config.recent_workspaces.empty()) {
+    doc["recent_workspaces"] = config.recent_workspaces;
+  }
   return doc.dump(2, ' ', false, ordered_json::error_handler_t::replace) + "\n";
 }
 
@@ -252,21 +203,19 @@ SettingsFile read_settings(const fs::path& path) {
 
 }  // namespace
 
-std::filesystem::path path_from_utf8(std::string_view text) { return wide_from_utf8(text); }
-std::string path_to_utf8(const std::filesystem::path& path) {
-  return utf8_from_wide(path.native());
+std::filesystem::path path_from_utf8(std::string_view text) {
+#ifdef _WIN32
+  return wide_from_utf8(text);
+#else
+  return text;
+#endif
 }
-
-HostEnv HostEnv::system() {
-  HostEnv host;
-  host.vars = process_variables();
-  host.registry = registry_variable;
-  host.home = folder_variable(host.vars, "USERPROFILE");
-  host.local_app_data = folder_variable(host.vars, "LOCALAPPDATA");
-  if (host.local_app_data.empty() && !host.home.empty()) {
-    host.local_app_data = host.home / "AppData" / "Local";
-  }
-  return host;
+std::string path_to_utf8(const std::filesystem::path& path) {
+#ifdef _WIN32
+  return utf8_from_wide(path.native());
+#else
+  return with_valid_utf8(path.native());
+#endif
 }
 
 Config Config::defaults() {
@@ -329,6 +278,17 @@ Config load_config(const HostEnv& host, std::string& error, bool* migrated) {
   }
   read(doc, "lead", config.lead);
   read(doc, "last_workspace", config.last_workspace);
+  read(doc, "theme", config.theme);
+  if (const auto it = doc.find("recent_workspaces"); it != doc.end() && it->is_array()) {
+    for (const json& item : *it) {
+      if (!item.is_string()) continue;
+      if (config.recent_workspaces.size() >= 10) break;
+      config.recent_workspaces.push_back(item.get<std::string>());
+    }
+  }
+  if (const auto it = doc.find("winner_leads"); it != doc.end() && it->is_boolean()) {
+    config.winner_leads = it->get<bool>();
+  }
   if (const auto it = doc.find("allow_shell"); it != doc.end() && it->is_boolean()) {
     config.allow_shell = it->get<bool>();
   }
@@ -376,8 +336,7 @@ bool save_config(const HostEnv& host, const Config& config, std::string& error, 
   const fs::path path = settings_path(host);
   const fs::path folder = path.parent_path();
   std::error_code code;
-  fs::create_directories(folder, code);
-  if (!fs::is_directory(folder, code)) {
+  if (!make_private_folder(folder)) {
     return fail("cannot create the folder " + path_to_utf8(folder));
   }
   const SettingsFile old = read_settings(path);
@@ -390,27 +349,8 @@ bool save_config(const HostEnv& host, const Config& config, std::string& error, 
   }
 
   const std::string text = to_text(config);
-  fs::path temporary = path;
-  temporary += "." + std::to_string(GetCurrentProcessId()) + ".tmp";
-  const HANDLE file = CreateFileW(temporary.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW,
-                                  FILE_ATTRIBUTE_NORMAL, nullptr);
-  if (file == INVALID_HANDLE_VALUE) return fail("cannot write in " + path_to_utf8(folder));
-  const auto fail_clean = [&](const std::string& reason) {
-    std::error_code ignored;
-    fs::remove(temporary, ignored);
-    return fail(reason);
-  };
-  DWORD written = 0;
-  const bool flushed = text.size() <= std::numeric_limits<DWORD>::max() &&
-                       WriteFile(file, text.data(), static_cast<DWORD>(text.size()), &written, nullptr) &&
-                       written == text.size() && FlushFileBuffers(file);
-  const bool closed = CloseHandle(file);
-  if (!flushed || !closed) {
-    return fail_clean("cannot write in " + path_to_utf8(folder));
-  }
-  if (!MoveFileExW(temporary.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
-    return fail_clean("cannot replace " + path_to_utf8(path));
-  }
+  std::string detail;
+  if (!replace_file(path, text, detail)) return fail(detail);
   return true;
 }
 

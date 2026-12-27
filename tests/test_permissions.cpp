@@ -3,9 +3,7 @@
 // malformed requests. Children are tests/fakes/fake_cli.exe and fake_codex_server.exe.
 #include <doctest/doctest.h>
 
-#define NOMINMAX
-#define WIN32_LEAN_AND_MEAN
-#include <windows.h>
+#include "platform_support.h"
 
 #include <algorithm>
 #include <atomic>
@@ -80,21 +78,7 @@ bool has(const std::string& text, const std::string& part) {
 }
 
 bool make_junction(const fs::path& link, const fs::path& target) {
-  std::wstring command =
-      L"cmd.exe /c mklink /J \"" + link.wstring() + L"\" \"" + target.wstring() + L"\"";
-  STARTUPINFOW start{};
-  start.cb = sizeof start;
-  PROCESS_INFORMATION info{};
-  if (!CreateProcessW(nullptr, command.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW,
-                      nullptr, nullptr, &start, &info))
-    return false;
-  WaitForSingleObject(info.hProcess, 5000);
-  DWORD code = 1;
-  GetExitCodeProcess(info.hProcess, &code);
-  CloseHandle(info.hThread);
-  CloseHandle(info.hProcess);
-  std::error_code error;
-  return code == 0 && fs::exists(link, error);
+  return nexus_test::make_folder_link(link, target);
 }
 
 std::string upper(std::string text) {
@@ -111,8 +95,10 @@ struct Machine {
   Machine() {
     static int count = 0;
     root = fs::temp_directory_path() /
-           ("nexus-permissions-" + std::to_string(GetCurrentProcessId()) + "-" +
+           ("nexus-permissions-" + std::to_string(nexus_test::test_process_id()) + "-" +
             std::to_string(++count));
+    fs::create_directories(root);
+    root = fs::canonical(root);  // the temporary folder can be reached through a link
     local = root / "local";
     home = root / "home";
     log = root / "log";
@@ -123,7 +109,7 @@ struct Machine {
     fs::create_directories(work / "docs");
     host.home = home;
     host.local_app_data = local;
-    host.vars["SystemRoot"] = "C:\\Windows";
+    nexus_test::add_base_env(host.vars);
     host.vars["NEXUS_FAKE_LOG"] = utf8(log);
     host.registry = [this](EnvScope, std::string_view name) -> std::optional<std::string> {
       const auto it = user.find(std::string(name));
@@ -152,7 +138,7 @@ struct Machine {
 Config defaults_with_fakes() {
   Config config = Config::defaults();
   for (ProviderConfig& provider : config.providers) {
-    provider.exe = utf8(fs::path(NEXUS_FAKES) / "fake_cli.exe");
+    provider.exe = utf8(nexus_test::fake_program("fake_cli"));
   }
   return config;
 }
@@ -450,8 +436,14 @@ TEST_CASE("PR1 check_permission follows the table of 6.1 with canonical paths") 
     const std::string sibling = utf8(m.root / "work2" / "a.txt");
     const std::string junction = utf8(m.work / "link" / "a.txt");
 
-    // Escaping with .. and another drive are outside the workspace: reads ask, edits deny.
-    for (const std::string& path : {dotdot, std::string("D:/elsewhere/a.txt"), junction, sibling}) {
+    // Escaping with .., another root, a link and a sibling prefix are outside the workspace.
+    const std::string other_root =
+#ifdef _WIN32
+        "D:/elsewhere/a.txt";
+#else
+        "/etc/passwd";
+#endif
+    for (const std::string& path : {dotdot, other_root, junction, sibling}) {
       CAPTURE(path);
       CHECK(check(config, read, "Read", json{{"file_path", path}}.dump()).verdict ==
             PermissionVerdict::ask);
@@ -459,11 +451,12 @@ TEST_CASE("PR1 check_permission follows the table of 6.1 with canonical paths") 
                   json{{"file_path", path}, {"old_string", "a"}, {"new_string", "b"}}.dump())
                 .verdict == PermissionVerdict::deny);
     }
-    // Upper and lower case name the same workspace.
+#ifdef _WIN32
+    // Windows-only: case-insensitive file systems map upper-case to the same workspace.
     const PermissionCheck upper_case = check(config, read, "Read",
                                              json{{"file_path", upper(inside)}}.dump());
     CHECK(upper_case.verdict == PermissionVerdict::allow);
-    // Network and device paths are denied without asking.
+    // Windows-only: UNC network and device paths are denied without asking.
     for (const std::string& path : {std::string("\\\\server\\share\\a.txt"),
                                     std::string("\\\\.\\C:\\a.txt")}) {
       CAPTURE(path);
@@ -473,6 +466,22 @@ TEST_CASE("PR1 check_permission follows the table of 6.1 with canonical paths") 
                   json{{"file_path", path}, {"old_string", "a"}, {"new_string", "b"}}.dump())
                 .verdict == PermissionVerdict::deny);
     }
+#else
+    // POSIX counterparts (C8, C9, C10): case mismatch and backslash are refused; absolute POSIX path accepted.
+    const std::string wrong_case = utf8(m.work / "Src" / "a.txt");
+    CHECK(check(config, write, "Edit",
+                json{{"file_path", wrong_case}, {"old_string", "a"}, {"new_string", "b"}}.dump())
+              .verdict == PermissionVerdict::deny);
+    const std::string backslash = utf8(m.work) + "/src\\a.txt";
+    CHECK(check(config, read, "Read", json{{"file_path", backslash}}.dump()).verdict ==
+          PermissionVerdict::deny);
+    CHECK(check(config, write, "Edit",
+                json{{"file_path", backslash}, {"old_string", "a"}, {"new_string", "b"}}.dump())
+              .verdict == PermissionVerdict::deny);
+    CHECK(check(config, write, "Edit",
+                json{{"file_path", inside}, {"old_string", "a"}, {"new_string", "b"}}.dump())
+              .verdict == PermissionVerdict::allow);
+#endif
   }
 
   SUBCASE("a known key in the input is denied") {
@@ -686,7 +695,7 @@ TEST_CASE("PR4 timeout deadline, cancel, destroyed runner and an ended child nev
     };
     Config codex_config = Config::defaults();
     provider_with(codex_config, "codex").exe =
-        utf8(fs::path(NEXUS_FAKES) / "fake_codex_server.exe");
+        utf8(nexus_test::fake_program("fake_codex_server"));
     NativeApprovalPolicy allow = [](const TurnRequest&, const NativeApprovalOperation*) {
       return true;
     };
@@ -1048,8 +1057,7 @@ TEST_CASE("PR13 Session sends on-request for Codex write turns and never for rea
                     {"providers",
                      json::array({json{{"id", "codex"},
                                        {"enabled", true},
-                                       {"exe", utf8(fs::path(NEXUS_FAKES) /
-                                                    "fake_codex_server.exe")}},
+                                       {"exe", utf8(nexus_test::fake_program("fake_codex_server"))}},
                                   json{{"id", "claude"}, {"enabled", false}},
                                   json{{"id", "deepseek"}, {"enabled", false}}})}}
                    .dump());
@@ -1096,7 +1104,7 @@ TEST_CASE("PR13 Session sends on-request for Codex write turns and never for rea
     Machine m;
     Config config = defaults_with_fakes();
     provider_with(config, "codex").exe =
-        utf8(fs::path(NEXUS_FAKES) / "fake_codex_server.exe");
+        utf8(nexus_test::fake_program("fake_codex_server"));
     m.host.vars["NEXUS_FAKE_CODEX_APPSERVER_MODE"] = "unsupported";
     CliTurnRunner runner(config, m.host);
     runner.start(1, request_for(m, "codex", Access::write, "write it", {"src"}));
@@ -1162,5 +1170,166 @@ TEST_CASE("PR14 malformed, repeated and unknown control requests open no second 
     for (const std::string& text : notices(events))
       if (text.starts_with(nexus_test::kRefusedPrefix)) noticed = true;
     CHECK(noticed);
+  }
+}
+
+// Multi-root R1 to R4 of docs/design/multi-root-workspaces.md §5.8.
+TEST_CASE("multi-root R1-R2 check_permission scopes writes and reads across folders") {
+  Machine m;
+  const fs::path server = m.root / "server";
+  const fs::path docs = m.root / "docs";
+  write_file(m.work / "src" / "a", "app");
+  write_file(server / "src" / "a", "server-src");
+  write_file(server / "b", "server-b");
+  write_file(docs / "d", "docs");
+  Config config = Config::defaults();
+
+  TurnRequest write = request_for(m, "claude", Access::write, "go", {"server/src"});
+  write.folders = {{"app", canonical_utf8(m.work)}, {"server", canonical_utf8(server)}};
+
+  CHECK(check_permission(config, write, "Edit",
+                         json{{"file_path", utf8(server / "src" / "a")},
+                              {"old_string", "a"}, {"new_string", "b"}}.dump(), {})
+            .verdict == PermissionVerdict::allow);
+  CHECK(check_permission(config, write, "Edit",
+                         json{{"file_path", utf8(server / "b")},
+                              {"old_string", "a"}, {"new_string", "b"}}.dump(), {})
+            .verdict == PermissionVerdict::deny);
+  CHECK(check_permission(config, write, "Edit",
+                         json{{"file_path", utf8(m.work / "src" / "a")},
+                              {"old_string", "a"}, {"new_string", "b"}}.dump(), {})
+            .verdict == PermissionVerdict::deny);
+  CHECK(check_permission(config, write, "Read",
+                         json{{"file_path", utf8(m.work / "src" / "a")}}.dump(), {})
+            .verdict == PermissionVerdict::allow);
+  CHECK(check_permission(config, write, "Read",
+                         json{{"file_path", utf8(server / "b")}}.dump(), {})
+            .verdict == PermissionVerdict::allow);
+  CHECK(check_permission(config, write, "Read",
+                         json{{"file_path", utf8(docs / "d")}}.dump(), {})
+            .verdict == PermissionVerdict::ask);
+  // Leaving a root with ".." is refused, also when the text begins with a named root.
+  CHECK(check_permission(config, write, "Edit",
+                         json{{"file_path", utf8(server / "src" / ".." / ".." / "docs" / "d")},
+                              {"old_string", "a"}, {"new_string", "b"}}.dump(), {})
+            .verdict == PermissionVerdict::deny);
+
+  TurnRequest read = write;
+  read.access = Access::read;
+  for (const auto& [tool, input] : {
+           std::pair{"Edit", json{{"file_path", utf8(server / "src" / "a")},
+                                  {"old_string", "a"}, {"new_string", "b"}}.dump()},
+           std::pair{"Write", json{{"file_path", utf8(server / "src" / "a")},
+                                   {"content", "x"}}.dump()},
+           std::pair{"Bash", json{{"command", "echo hi"}}.dump()}}) {
+    const auto res = check_permission(config, read, tool, input, {});
+    CHECK(res.verdict == PermissionVerdict::deny);
+    CHECK(has(res.reason, "the task is read-only"));
+  }
+}
+
+TEST_CASE("multi-root R3 refuses a link escape and resolves relative tools from the main root") {
+  Machine m;
+  const fs::path server = m.root / "server";
+  const fs::path docs = m.root / "docs";
+  write_file(m.work / "src" / "a", "app");
+  write_file(docs / "d", "docs");
+  fs::create_directories(server);
+  const fs::path link = server / "escape";
+  REQUIRE(make_junction(link, docs));
+
+  Config config = Config::defaults();
+  TurnRequest write = request_for(m, "claude", Access::write, "go", {"app/src", "server"});
+  write.folders = {{"app", canonical_utf8(m.work)}, {"server", canonical_utf8(server)}};
+
+  CHECK(check_permission(config, write, "Edit",
+                         json{{"file_path", utf8(link / "d")},
+                              {"old_string", "a"}, {"new_string", "b"}}.dump(), {})
+            .verdict == PermissionVerdict::deny);
+  CHECK(check_permission(config, write, "Edit",
+                         json{{"file_path", "src/a"},
+                              {"old_string", "a"}, {"new_string", "b"}}.dump(), {})
+            .verdict == PermissionVerdict::allow);
+  // The name of a folder is not part of a tool path: this is <app>/app/src/a.
+  CHECK(check_permission(config, write, "Edit",
+                         json{{"file_path", "app/src/a"},
+                              {"old_string", "a"}, {"new_string", "b"}}.dump(), {})
+            .verdict == PermissionVerdict::deny);
+  nexus_test::remove_folder_link(link);
+}
+
+TEST_CASE("multi-root R4 cli_arguments adds --add-dir for additional folders") {
+  Machine m;
+  const fs::path server = m.root / "server";
+  const fs::path docs = m.root / "docs";
+  fs::create_directories(server);
+  fs::create_directories(docs);
+  const std::string app_p = canonical_utf8(m.work);
+  const std::string server_p = canonical_utf8(server);
+  const std::string docs_p = canonical_utf8(docs);
+  Config config = Config::defaults();
+
+  // The arguments of the same request with one folder, and `extra` put in before `next`.
+  const auto with_extra = [&](TurnRequest r, const std::string& next,
+                              const std::vector<std::string>& extra, PermissionChannel channel) {
+    r.folders.clear();
+    auto args = cli_arguments(config, r, m.root / "schema.json", channel);
+    CHECK(std::count(args.begin(), args.end(), "--add-dir") == 0);
+    const auto at = std::find(args.begin(), args.end(), next);
+    REQUIRE(at != args.end());
+    args.insert(at, extra.begin(), extra.end());
+    return args;
+  };
+
+  for (const char* provider : {"claude", "deepseek"})
+    for (const Access access : {Access::read, Access::write})
+      for (const PermissionChannel channel : {PermissionChannel::host, PermissionChannel::refuse})
+        for (const char* session : {"", "saved"}) {
+          CAPTURE(provider);
+          CAPTURE(session);
+          TurnRequest r = request_for(m, provider, access, "go");
+          r.session = session;
+          r.folders = {{"app", app_p}, {"server", server_p}, {"docs", docs_p}};
+          CHECK(cli_arguments(config, r, m.root / "schema.json", channel) ==
+                with_extra(r, "--json-schema", {"--add-dir", server_p, docs_p}, channel));
+        }
+
+  {
+    // A resumed Codex turn: the option stands before `resume`.
+    TurnRequest r = request_for(m, "codex", Access::write, "go", {"server"});
+    r.session = "saved";
+    r.folders = {{"app", app_p}, {"server", server_p}, {"docs", docs_p}};
+    CHECK(cli_arguments(config, r, m.root / "schema.json", PermissionChannel::refuse) ==
+          with_extra(r, "--disable", {"--add-dir", server_p}, PermissionChannel::refuse));
+  }
+
+  {
+    TurnRequest r = request_for(m, "codex", Access::write, "go", {"server"});
+    r.folders = {{"app", app_p}, {"server", server_p}, {"docs", docs_p}};
+    const auto args = cli_arguments(config, r, m.root / "schema.json");
+    const auto c_flag = std::find(args.begin(), args.end(), "-C");
+    REQUIRE(c_flag != args.end());
+    REQUIRE(c_flag + 3 < args.end());
+    CHECK(*(c_flag + 2) == "--add-dir");
+    CHECK(*(c_flag + 3) == server_p);
+    CHECK(std::count(args.begin(), args.end(), "--add-dir") == 1);
+  }
+  {
+    TurnRequest r = request_for(m, "codex", Access::write, "go", {"app/x"});
+    r.folders = {{"app", app_p}, {"server", server_p}};
+    const auto args = cli_arguments(config, r, m.root / "schema.json");
+    CHECK(std::count(args.begin(), args.end(), "--add-dir") == 0);
+  }
+  {
+    TurnRequest r = request_for(m, "codex", Access::write, "go");
+    r.folders = {{"app", app_p}, {"server", server_p}, {"docs", docs_p}};
+    const auto args = cli_arguments(config, r, m.root / "schema.json");
+    CHECK(std::count(args.begin(), args.end(), "--add-dir") == 2);
+  }
+  {
+    TurnRequest r = request_for(m, "codex", Access::read, "go");
+    r.folders = {{"app", app_p}, {"server", server_p}};
+    const auto args = cli_arguments(config, r, m.root / "schema.json");
+    CHECK(std::count(args.begin(), args.end(), "--add-dir") == 0);
   }
 }

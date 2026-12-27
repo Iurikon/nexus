@@ -1,4 +1,5 @@
 #include <nexus/engine.h>
+#include <nexus/provider_order.h>
 #include <nexus/payload_filter.h>
 
 #include <algorithm>
@@ -14,6 +15,7 @@
 #include <utility>
 #include <vector>
 
+#include "platform.h"
 #include "text_util.h"
 #include "turn_schema.h"
 
@@ -261,7 +263,37 @@ std::string equal_providers_rule(const std::vector<const ProviderStatus*>& provi
          "which role from plan to plan.";
 }
 
+bool multi_folder(const Run& run) { return !run.request.folders.empty(); }
+
+std::string workspace_folders_section(const Run& run) {
+  if (!multi_folder(run)) return {};
+  const std::string main_path = forward_slashes(path_to_utf8(run.request.workspace));
+  std::size_t main_index = 0;
+  for (std::size_t i = 0; i < run.request.folders.size(); ++i) {
+    if (same_path_name(forward_slashes(run.request.folders[i].path), main_path)) {
+      main_index = i;
+      break;
+    }
+  }
+  std::vector<std::string> items;
+  items.reserve(run.request.folders.size());
+  for (std::size_t i = 0; i < run.request.folders.size(); ++i) {
+    const WorkspaceFolder& folder = run.request.folders[i];
+    std::string line = "`" + folder.name + "`: " + forward_slashes(folder.path);
+    if (i == main_index) line += " (working directory)";
+    items.push_back(std::move(line));
+  }
+  return section(
+      "Workspace folders",
+      "The workspace has " + std::to_string(run.request.folders.size()) +
+          " folders. In plans and reports, a path starts with the name of its folder, such as `" +
+          run.request.folders[main_index].name + "/<path>`.\n\n" + bullets(items) +
+          "\n\nUse absolute paths in your tools. Before you work in a folder, read the `AGENTS.md` "
+          "or `CLAUDE.md` at its top, if there is one.");
+}
+
 std::string plan_prompt(const Run& run, const std::vector<const ProviderStatus*>& providers) {
+  const bool several = multi_folder(run);
   std::vector<std::string> available, roles;
   for (const ProviderStatus* provider : providers) {
     available.push_back("`" + provider->id + "`: " + provider->label);
@@ -269,8 +301,10 @@ std::string plan_prompt(const Run& run, const std::vector<const ProviderStatus*>
   for (const std::string& role : plan_roles()) roles.push_back(role_line(role));
 
   std::string out =
-      "You lead a team of agents in the Nexus, a program that runs agents of several providers "
-      "on one workspace folder. Plan the request below. The Nexus then runs the tasks of your "
+      std::string(
+          "You lead a team of agents in the Nexus, a program that runs agents of several providers ") +
+      (several ? "on one workspace with several folders" : "on one workspace folder") +
+      ". Plan the request below. The Nexus then runs the tasks of your "
       "plan, carries messages between the agents, and asks you for the final answer when all "
       "have ended. In this turn you can only read files. Do not start agents yourself.\n\n";
   if (run.request.context.empty() && !run.request.lead_session.empty() &&
@@ -279,6 +313,7 @@ std::string plan_prompt(const Run& run, const std::vector<const ProviderStatus*>
         "The request continues a conversation that another provider had with the user. You cannot "
         "see it. If the request makes no sense without it, say so in `reply`.\n\n";
   }
+  out += workspace_folders_section(run);
   out += section("Request of the user", run.request.prompt);
   out += section("Providers", bullets(available));
   out += section("Roles", bullets(roles));
@@ -293,11 +328,15 @@ std::string plan_prompt(const Run& run, const std::vector<const ProviderStatus*>
   if (std::string equals = equal_providers_rule(providers); !equals.empty()) {
     rules.push_back(std::move(equals));
   }
-  rules.insert(rules.end(),
-               {"Writers that may run at the same time need separate `paths`. Paths are folders or "
-                "files relative to the workspace. An empty list means the whole workspace.",
-                "A task that needs reviewed work depends on the review, not on the work.",
-                "For software: design, then tests, then implementation, then review."});
+  rules.insert(
+      rules.end(),
+      {several ? "Writers that may run at the same time need separate `paths`. Paths are folders "
+                 "or files and start with the name of a workspace folder. The name alone means "
+                 "that whole folder. An empty list means all folders."
+               : "Writers that may run at the same time need separate `paths`. Paths are folders "
+                 "or files relative to the workspace. An empty list means the whole workspace.",
+       "A task that needs reviewed work depends on the review, not on the work.",
+       "For software: design, then tests, then implementation, then review."});
   out += section("Rules", bullets(rules));
   out += section(
       "Your answer",
@@ -314,23 +353,27 @@ std::string plan_prompt(const Run& run, const std::vector<const ProviderStatus*>
   return out;
 }
 
-const std::string& report_rules() {
-  static const std::string text =
-      "End your turn with one JSON object and nothing around it, with all of these fields:\n\n" +
-      bullets(
-          {"`status`: `done`; `waiting` if you cannot go on without an answer to a question; "
-           "`failed` if the task cannot be done.",
-           "`summary`: one or two sentences. If the task failed, the reason.",
-           "`report`: the full result, for agents that build on it and see nothing else of your "
-           "work. Say which checks you ran and which you did not.",
-           "`files_changed`: every file you created, changed or deleted, relative to the "
-           "workspace.",
-           "`messages`: a list of {`to`, `kind`, `body`}. `to` is the id of an agent or `lead`. "
-           "`kind` is `info`, `question` or `answer`.",
-           "`verdict`: `none`, unless you review: then `approved` or `changes_requested`.",
-           "`findings`: a list of {`task`, `severity`, `body`} for reviews, else empty. "
-           "`severity` is `blocker` or `note`."});
-  return text;
+const std::string& report_rules(bool several) {
+  static const auto make = [](bool multi) {
+    return "End your turn with one JSON object and nothing around it, with all of these fields:\n\n" +
+           bullets(
+               {"`status`: `done`; `waiting` if you cannot go on without an answer to a question; "
+                "`failed` if the task cannot be done.",
+                "`summary`: one or two sentences. If the task failed, the reason.",
+                "`report`: the full result, for agents that build on it and see nothing else of "
+                "your work. Say which checks you ran and which you did not.",
+                std::string("`files_changed`: every file you created, changed or deleted, ") +
+                    (multi ? "starting with the name of its workspace folder."
+                           : "relative to the workspace."),
+                "`messages`: a list of {`to`, `kind`, `body`}. `to` is the id of an agent or "
+                "`lead`. `kind` is `info`, `question` or `answer`.",
+                "`verdict`: `none`, unless you review: then `approved` or `changes_requested`.",
+                "`findings`: a list of {`task`, `severity`, `body`} for reviews, else empty. "
+                "`severity` is `blocker` or `note`."});
+  };
+  static const std::string single_text = make(false);
+  static const std::string multi_text = make(true);
+  return several ? multi_text : single_text;
 }
 
 // Summary, report and files of a task, for those who build on it.
@@ -354,12 +397,14 @@ std::string letters_section(const std::vector<Letter>& letters) {
 
 std::string task_prompt(const Run& run, const Agent& agent, const std::string& role_text,
                         const std::vector<Letter>& letters, bool cut_off) {
+  const bool several = multi_folder(run);
   const PlanTask& task = agent.task;
   std::string access;
   if (task.access == Access::read) {
     access = "Your access is read-only. Do not change any file.";
   } else if (task.paths.empty()) {
-    access = "Your access is write, in the whole workspace.";
+    access = several ? "Your access is write, in all folders of the workspace."
+                     : "Your access is write, in the whole workspace.";
   } else {
     access = "Your access is write. Change files only in these paths of the workspace: " +
              joined(task.paths) + ". Other agents may be working elsewhere at the same time.";
@@ -383,8 +428,9 @@ std::string task_prompt(const Run& run, const Agent& agent, const std::string& r
                    "A request for something you may not do goes to the user, who may be away. Ask only if you "
                    "need it. A refusal is final: do not work around it, and say in your report what you could not do.",
                    "Do only your own task. Tell others what they need to know with messages."}));
+  out += workspace_folders_section(run);
   out += section("Your report",
-                 report_rules() +
+                 report_rules(several) +
                      "\n\nTo ask another agent, end your turn with status `waiting` and a message "
                      "of kind `question`. The Nexus brings you the answer in your next turn. Ask "
                      "only what you cannot find out or decide yourself. With any other status a "
@@ -444,7 +490,7 @@ std::string reply_prompt(const Run& run, const Agent& agent, const Turn& turn) {
       "Answer each agent with a message of kind `answer` to its id. If one answer serves all, you "
       "can put it in `report` instead. Use status `done`. You cannot ask back in this turn.\n\n";
   // The lead has only made a plan so far.
-  if (agent.is_lead()) out += section("Your report", report_rules());
+  if (agent.is_lead()) out += section("Your report", report_rules(multi_folder(run)));
   return out;
 }
 
@@ -482,11 +528,12 @@ std::string summary_prompt(const Run& run) {
          "Write the final answer to the user in `report`: what was done, what was found, and "
          "every open point, such as failed or skipped tasks and checks that nobody ran. The user "
          "sees only this text. Use status `done`. You cannot ask questions in this turn.\n\n" +
-         section("Your report", report_rules());
+         section("Your report", report_rules(multi_folder(run)));
 }
 
 // What a lead has to know when it takes over in the middle of a run.
 std::string takeover_prompt(const Run& run) {
+  const bool several = multi_folder(run);
   std::string tasks;
   for (const Agent& agent : run.agents) {
     if (agent.is_lead()) continue;
@@ -494,9 +541,12 @@ std::string takeover_prompt(const Run& run) {
              std::string(to_string(agent.status));
     if (!agent.summary.empty()) tasks += ". " + agent.summary;
   }
-  return "You take over as the lead of a team of agents in the Nexus, a program that runs agents "
-         "of several providers on one workspace folder. You can only read files, and you must not "
-         "start agents yourself.\n\n" +
+  return std::string(
+             "You take over as the lead of a team of agents in the Nexus, a program that runs "
+             "agents of several providers ") +
+         (several ? "on one workspace with several folders" : "on one workspace folder") +
+         ". You can only read files, and you must not start agents yourself.\n\n" +
+         workspace_folders_section(run) +
          section("Request of the user", run.request.prompt) + section("Tasks so far", tasks);
 }
 
@@ -516,12 +566,11 @@ std::string local_summary(const Run& run) {
 
 // Models often report absolute paths, although they are asked for relative ones.
 std::string relative_to(const std::filesystem::path& workspace, std::string file) {
-  std::string folder = path_to_utf8(workspace);
-  std::replace(folder.begin(), folder.end(), '\\', '/');
-  std::replace(file.begin(), file.end(), '\\', '/');
+  std::string folder = forward_slashes(path_to_utf8(workspace));
+  file = forward_slashes(file);
   while (folder.ends_with('/')) folder.pop_back();
   if (!folder.empty() && file.size() > folder.size() && file[folder.size()] == '/' &&
-      equal_ignoring_case(std::string_view(file).substr(0, folder.size()), folder)) {
+      same_path_name(std::string_view(file).substr(0, folder.size()), folder)) {
     file.erase(0, folder.size() + 1);
   }
   return file;
@@ -961,21 +1010,10 @@ struct Engine::Impl {
                        [&](const ProviderStatus* provider) { return provider->id == id; });
   }
 
-  // Gives the agent the usable provider with the fewest tasks; ties by the order of the
-  // settings. False if there is none.
   bool assign_provider(Agent& agent) {
-    const ProviderStatus* best = nullptr;
-    std::ptrdiff_t fewest = 0;
-    for (const ProviderStatus* provider : usable_providers()) {
-      const auto tasks = std::count_if(
-          run.agents.begin(), run.agents.end(),
-          [&](const Agent& a) { return !a.is_lead() && a.provider == provider->id; });
-      if (best && tasks >= fewest) continue;
-      best = provider;
-      fewest = tasks;
-    }
-    if (!best) return false;
-    agent.provider = best->id;
+    auto candidates = fallback_providers(run.providers, run.out, agent.provider, agent.is_lead());
+    if (candidates.empty()) return false;
+    agent.provider = std::move(candidates.front());
     return true;
   }
 
@@ -1133,7 +1171,7 @@ struct Engine::Impl {
     if (agent.task.access == Access::read) return true;
     return std::none_of(run.agents.begin(), run.agents.end(), [&](const Agent& other) {
       return &other != &agent && other.holds_paths &&
-             paths_overlap(other.task.paths, agent.task.paths);
+             scopes_overlap(run.request.folders, other.task.paths, agent.task.paths);
     });
   }
 
@@ -1211,7 +1249,8 @@ struct Engine::Impl {
       return turn_failed(agent, turn, "The asking provider is unavailable");
     // Only the lead and tasks that have no session yet can move.
     if ((agent.is_lead() || turn.purpose == TurnPurpose::work) && !usable(agent.provider)) {
-      if (!move(agent, kNotAvailable)) return turn_failed(agent, turn, kNoProvider);
+      if (!move(agent, kNotAvailable))
+        return turn_failed(agent, turn, agent.is_lead() ? no_lead_text(run.providers, run.out) : kNoProvider);
       turn.purpose = turn.task;  // an answer in the old session cannot be repaired in the new one
       turn.errors.clear();
     }
@@ -1235,6 +1274,7 @@ struct Engine::Impl {
     request.session = agent.session;
     request.workspace = run.request.workspace;
     request.paths = agent.task.paths;
+    request.folders = run.request.folders;
     if (turn.purpose == TurnPurpose::work || turn.purpose == TurnPurpose::continue_ ||
         turn.purpose == TurnPurpose::fix) {
       request.access = agent.task.access;
@@ -1350,7 +1390,7 @@ struct Engine::Impl {
         prompt += "Handle the new user directions for the active run. Keep the published plan, "
                   "task ownership and reviews in place. Do no work on the workspace and do not "
                   "answer outstanding agent questions from this turn. Use status done.\n\n" +
-                  section("Your report", report_rules());
+                  section("Your report", report_rules(multi_folder(run)));
         break;
     }
     return prompt;
@@ -1477,7 +1517,13 @@ struct Engine::Impl {
     if (turn.pinned_to_asker) return turn_failed(agent, turn, "The asking provider is unavailable");
     const bool can_move = agent.is_lead() ? turn.purpose != TurnPurpose::repair
                                           : turn.purpose == TurnPurpose::work;
-    if (!can_move || !move(agent, reason)) return turn_failed(agent, turn, reason);
+    if (!can_move || !move(agent, reason)) {
+      if (can_move && agent.is_lead()) {
+        const auto text = no_lead_text(run.providers, run.out);
+        if (text != kNoProvider) return turn_failed(agent, turn, reason + ". " + text);
+      }
+      return turn_failed(agent, turn, reason);
+    }
     if (agent.is_lead()) turn.repairing_turn = 0;
     turn.cut_off = agent.task.access == Access::write;
     agent.again = std::move(turn);
@@ -1540,7 +1586,18 @@ struct Engine::Impl {
       PlanRules rules;
       for (const ProviderStatus& provider : run.providers) rules.providers.push_back(provider.id);
       rules.max_tasks = run.limits.max_tasks;
+      for (const WorkspaceFolder& folder : run.request.folders) rules.folders.push_back(folder.name);
       if (std::optional<Plan> plan = parse_plan(answer, rules, errors)) {
+        if (!run.request.folders.empty()) {
+          for (PlanTask& task : plan->tasks) {
+            std::vector<std::string> normalized;
+            for (const std::string& path : task.paths) {
+              const std::string named = name_path(run.request.folders, path);
+              if (!contains(normalized, named)) normalized.push_back(named);
+            }
+            task.paths = std::move(normalized);
+          }
+        }
         accept_steering(agent, turn, responses);
         if (!plan->user_question.empty())
           return ask_user(agent, std::move(turn), plan->user_question);
@@ -1664,12 +1721,21 @@ struct Engine::Impl {
   }
 
   void record_files(Agent& agent, const Report& report) {
+    const bool several = multi_folder(run);
     for (const std::string& reported : report.files_changed) {
-      const std::string file = relative_to(run.request.workspace, reported);
+      const std::string file = several ? name_path(run.request.folders, reported)
+                                       : relative_to(run.request.workspace, reported);
       if (!contains(agent.files, file)) agent.files.push_back(file);
       if (agent.task.access != Access::write) continue;
-      const std::optional<std::string> path = normalize_path(file);
-      if (path && paths_overlap({*path}, agent.task.paths)) continue;
+      if (several) {
+        if (folder_path(run.request.folders, file) &&
+            scopes_overlap(run.request.folders, {file}, agent.task.paths)) {
+          continue;
+        }
+      } else {
+        const std::optional<std::string> path = normalize_path(file);
+        if (path && paths_overlap({*path}, agent.task.paths)) continue;
+      }
       notice(agent, "Changed " + file + ", which is outside its paths: " +
                         (agent.task.paths.empty() ? "the workspace" : joined(agent.task.paths)));
     }
@@ -1749,11 +1815,16 @@ struct Engine::Impl {
       error = "The prompt is empty";
       return false;
     }
-    const auto available = std::find_if(providers.begin(), providers.end(),
-                                        [](const ProviderStatus& p) { return p.available; });
-    if (available == providers.end()) {
-      error = kNoProvider;
-      return false;
+    const auto picked = std::ranges::find(providers, request.lead_provider, &ProviderStatus::id);
+    const bool moved = picked == providers.end() || !picked->available;
+    std::string lead = request.lead_provider;
+    if (moved) {
+      auto candidates = fallback_providers(providers, {}, lead, true);
+      if (candidates.empty()) {
+        error = no_lead_text(providers, {});
+        return false;
+      }
+      lead = std::move(candidates.front());
     }
     error.clear();
 
@@ -1763,12 +1834,11 @@ struct Engine::Impl {
     run.request = request;
     run.providers = providers;
     run.limits = limits;
-    const bool moved = !usable(request.lead_provider);
     Agent& agent = run.agents.emplace_back();
     agent.task.id = "lead";
     agent.task.title = "Lead";
     agent.task.role = "lead";
-    agent.provider = moved ? available->id : request.lead_provider;
+    agent.provider = std::move(lead);
     if (!moved) agent.session = request.lead_session;
     agent.again.emplace();
     agent.again->purpose = agent.again->task = TurnPurpose::plan;
@@ -1779,6 +1849,8 @@ struct Engine::Impl {
     started.provider = agent.provider;
     started.parent = request.parent;
     started.models = request.models;
+    started.folders = request.folders;
+    started.workspace_file = request.workspace_file;
     if (deps.redact) {
       for (auto& [id, model] : started.models) {
         model.model = deps.redact(model.model);

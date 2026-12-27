@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=The Nexus
+Comment=Native desktop command centre for AI coding agents
+Exec=nexus
+Icon=nexus
+Terminal=false
+Categories=Development;

@@ -22,6 +22,7 @@ struct TurnRequest {
   std::filesystem::path workspace;
   bool live_lead = false;
   std::vector<std::string> paths;
+  std::vector<WorkspaceFolder> folders;
 };
 
 enum class TurnOutcome { ok, failed, cancelled, timed_out, unavailable, limited };
@@ -59,6 +60,7 @@ class TurnRunner {
   virtual bool respond_to_approval(std::uint64_t turn, std::string_view handle, ApprovalDecision);
   virtual SteerOffer steer(std::uint64_t turn, std::string_view id, std::string_view text);
   virtual void refresh_account(std::string_view provider);
+  virtual void refresh_account_now(std::string_view provider) { refresh_account(provider); }
   virtual std::vector<AccountTelemetry> poll_account();
 };
 

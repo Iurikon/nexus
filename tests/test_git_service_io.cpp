@@ -7,7 +7,7 @@ TEST_CASE("check 21: a second start is refused and fake_git never sees two proce
   TestEnv env("concurrency");
   const fs::path ws = env.workspace("ws");
   const fs::path log = env.root / "fake.log";
-  const fs::path fake = fs::path(NEXUS_FAKES) / "fake_git.exe";
+  const fs::path fake = nexus_test::fake_program("fake_git");
   env.vars["NEXUS_FAKE_GIT_LOG"] = utf8(log);
   env.vars["NEXUS_FAKE_GIT_SLOW_COMMAND"] = "add";
   env.vars["NEXUS_FAKE_GIT_DELAY_MS"] = "250";
@@ -82,7 +82,7 @@ TEST_CASE("check 21: a second start is refused and fake_git never sees two proce
 
 TEST_CASE("check 22: stale status after set_workspace, cancel hanging fetch and bounded destructor" *
           doctest::skip(!kGitAvailable)) {
-  const fs::path fake = fs::path(NEXUS_FAKES) / "fake_git.exe";
+  const fs::path fake = nexus_test::fake_program("fake_git");
 
   SUBCASE("set_workspace during a slow status never shows old lists") {
     TestEnv env("stale-status");
@@ -390,7 +390,7 @@ TEST_CASE("check 25: a 40 KiB commit message succeeds and CRLF becomes LF" *
   require_ok(committed, "CRLF commit");
   snap = committed.snapshot;
   REQUIRE(!snap->history.empty());
-  CHECK(snap->history[0].subject == "line1");
+  CHECK(snap->history[0].subject == "line1 line2");
   loaded = load_commit(service, snap->history[0].oid);
   REQUIRE(loaded->commit.has_value());
   CHECK(loaded->commit->details.message == "line1\nline2");

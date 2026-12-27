@@ -16,9 +16,9 @@ extracted layout intact. Run nexus.exe.
 
 Assets
 ------
-Keep the bundled assets/floor folder next to nexus.exe. The app looks for
-assets/floor in the executable's folder and up to five parent folders. Without
-the assets the floor is empty, but the app still starts.
+Keep assets/floor and assets/themes beside nexus.exe. The app looks for the
+assets folder there and up to five parent folders. A theme without its art
+shows simple shapes in its own colours.
 
 Provider CLIs and keys
 ----------------------

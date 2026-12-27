@@ -360,8 +360,29 @@ static std::vector<ScriptStep> demo_steps(const TurnRequest& request) {
   return lead(request);
 }
 
+static void replace_all(std::string& text, std::string_view from, std::string_view to) {
+  for (std::size_t pos = text.find(from); pos != std::string::npos;
+       pos = text.find(from, pos + to.size())) {
+    text.replace(pos, from.size(), to);
+  }
+}
+
+static void rewrite_demo_text(std::string& text) {
+  replace_all(text, "assets/icons", "aurora-assets/icons");
+  replace_all(text, "src/data", "forecast-service/src");
+  replace_all(text, "src/ui", "aurora/src/ui");
+  replace_all(text, "\"tests\"", "\"aurora/tests\"");
+  replace_all(text, "tests/", "aurora/tests/");
+}
+
 std::vector<ScriptStep> demo_script(const TurnRequest& request) {
   auto steps = demo_steps(request);
+  if (!request.folders.empty()) {
+    for (ScriptStep& step : steps) {
+      rewrite_demo_text(step.event.text);
+      rewrite_demo_text(step.event.result);
+    }
+  }
   TurnEvent model;
   model.kind = TurnEventKind::model;
   model.model = {"demo-" + request.provider, "medium"};

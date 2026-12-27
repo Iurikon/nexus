@@ -24,6 +24,7 @@ struct Plan {
 struct PlanRules {
   std::vector<std::string> providers;      // known ids, available or not
   int max_tasks = 8;
+  std::vector<std::string> folders;        // names, or empty
 };
 
 struct OutMessage { std::string to; MessageKind kind = MessageKind::info; std::string body; };

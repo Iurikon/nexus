@@ -17,7 +17,9 @@
 // Otherwise the turn ends with the message {"ok":true}.
 //
 // $NEXUS_FAKE_AGY: "signed-out", "lost" (session/resume finds nothing) or "stubborn" (keeps the
-// default effort). $NEXUS_FAKE_AGY_USAGE is what `usage` prints, "close" for nothing.
+// default effort), "folders" (announces additionalDirectories), or "folders-refused"
+// (announces it but rejects calls that include it). $NEXUS_FAKE_AGY_USAGE is what
+// `usage` prints, "close" for nothing.
 // Everything is logged to $NEXUS_FAKE_LOG/agy-<pid>.jsonl.
 #include "fake_util.h"
 
@@ -39,7 +41,7 @@ void log(const char* dir, const json& msg) {
 }
 
 struct Agent {
-  std::string mode = fake::env(L"NEXUS_FAKE_AGY"), session;
+  std::string mode = fake::env("NEXUS_FAKE_AGY"), session;
   json options = json::array({{{"id", "mode"}, {"currentValue", "default"}},
                               {{"id", "model"}, {"currentValue", "gemini-4-hydrogen"}},
                               {{"id", "thought_level"}, {"currentValue", "high"}}});
@@ -166,8 +168,15 @@ struct Agent {
       const std::string method = message["method"];
       const json params = message.value("params", json::object());
       if (method == "initialize") {
-        result(id, {{"protocolVersion", 1}});
+        json reply{{"protocolVersion", 1}};
+        if (mode == "folders" || mode == "folders-refused")
+          reply["agentCapabilities"]["sessionCapabilities"]["additionalDirectories"] = json::object();
+        result(id, std::move(reply));
       } else if (method == "session/new" || method == "session/resume") {
+        if (mode == "folders-refused" && params.contains("additionalDirectories")) {
+          error(id, -32602, "additionalDirectories is not supported");
+          continue;
+        }
         if (mode == "signed-out") {
           error(id, -32000, "Authentication required");
           continue;
@@ -200,18 +209,18 @@ struct Agent {
 
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
   fake::binary_streams();
-  const auto args = fake::arguments();
-  if (const auto folder = fake::env(L"NEXUS_FAKE_LOG"); !folder.empty())
-    g_log.open(fake::widen(folder + "/agy-" + std::to_string(GetCurrentProcessId()) + ".jsonl"),
+  const auto args = fake::arguments(argc, argv);
+  if (const auto folder = fake::env("NEXUS_FAKE_LOG"); !folder.empty())
+    g_log.open(fake::path_from_utf8(folder + "/agy-" + std::to_string(fake::pid()) + ".jsonl"),
                std::ios::binary);
   json names = json::array();
   for (const auto& [name, value] : fake::environment()) names.push_back(name);
   log("start", {{"args", args}, {"cwd", fake::current_directory()}, {"env", names}});
   if (args.empty()) return 2;
   if (args[0] == "usage") {
-    const auto text = fake::env(L"NEXUS_FAKE_AGY_USAGE");
+    const auto text = fake::env("NEXUS_FAKE_AGY_USAGE");
     if (text != "close") std::cout << text << "\n";
     return 0;
   }

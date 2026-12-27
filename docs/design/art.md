@@ -20,6 +20,8 @@ violet accents.
 buildings, crystals, emblems or glyphs, and do not use their names in object
 names or text. In particular: no nerve cords, no wrist blades, no pyramid-shaped
 centrepiece, no single diamond crystal circled by gold bands as the light.
+One exception: the theme names Nerazim and Tal'darim may be used as ids and in the UI. Their art
+(`docs/design/themes.md`) follows this rule like the rest.
 
 **Form language**
 - Swept crescents that taper to a point: pauldrons, desk ends, core arms.

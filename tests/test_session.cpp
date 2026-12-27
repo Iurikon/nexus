@@ -6,7 +6,10 @@
 // with "#fake " tell it what to answer. Everything is written below a temporary folder.
 #include <doctest/doctest.h>
 
+#include "platform_support.h"
+#ifdef _WIN32
 #include <share.h>
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -102,7 +105,7 @@ struct Machine {
       providers.push_back(
           json{{"id", id},
                {"enabled", std::find(enabled.begin(), enabled.end(), id) != enabled.end()},
-               {"exe", std::string(NEXUS_FAKES) + "/fake_cli.exe"}});
+               {"exe", nexus_test::fake_program("fake_cli").string()}});
     write(data() / "config.json", json{{"schema", 1}, {"providers", providers}}.dump());
   }
 
@@ -301,11 +304,13 @@ TEST_CASE("S1, S2, S3: the session gives and saves the settings") {
   }
 }
 
+#ifdef _WIN32
+// Windows-only: mandatory deny-rw lock via _SH_DENYRW (POSIX has no mandatory lock, and CI runs as root).
 TEST_CASE("S1c: settings that were locked at the start are not replaced by a run") {
   Machine machine;
   // The defaults have no `exe`, so this Claude is found in PATH.
   fs::create_directories(machine.root / "bin");
-  fs::copy_file(fs::path(NEXUS_FAKES) / "fake_cli.exe", machine.root / "bin" / "claude.exe");
+  fs::copy_file(nexus_test::fake_program("fake_cli"), machine.root / "bin" / "claude.exe");
   machine.vars["PATH"] = utf8(machine.root / "bin");
   const fs::path file = machine.data() / "config.json";
   const std::string good = R"({"schema":1,"lead":"codex","last_workspace":"C:/mine"})";
@@ -333,6 +338,7 @@ TEST_CASE("S1c: settings that were locked at the start are not replaced by a run
   CHECK(read(machine.data() / "config.json.bad") == good);
 }
 
+// Windows-only: mandatory deny-rw lock via _SH_DENYRW.
 TEST_CASE("S1d: a manual save backs up settings that the session could not open") {
   Machine machine;
   const fs::path file = machine.data() / "config.json";
@@ -351,6 +357,7 @@ TEST_CASE("S1d: a manual save backs up settings that the session could not open"
   CHECK(error.empty());
   CHECK(read(machine.data() / "config.json.bad") == good);
 }
+#endif
 
 // --- submit ---------------------------------------------------------------------------------------
 

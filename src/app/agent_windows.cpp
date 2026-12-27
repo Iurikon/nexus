@@ -7,6 +7,7 @@
 #include <tuple>
 
 #include <nexus/cli_runner.h>
+#include <nexus/session.h>
 
 namespace nexus::app {
 namespace {
@@ -140,12 +141,36 @@ std::string provider_work_text(const RunState& run, std::string_view provider) {
   }) ? "Working" : "";
 }
 
-std::string local_time(std::int64_t ms) {
+std::string local_time(std::int64_t ms, const char* format) {
   const auto seconds = static_cast<std::time_t>(ms / 1000);
   std::tm local{};
+#ifdef _WIN32
   if (localtime_s(&local, &seconds) != 0) return "";
+#else
+  if (!localtime_r(&seconds, &local)) return "";
+#endif
   char text[32];
-  if (!std::strftime(text, sizeof text, "%Y-%m-%d %H:%M", &local)) return "";
+  if (!std::strftime(text, sizeof text, format, &local)) return "";
+  return text;
+}
+
+std::string refresh_text(const ProviderRefresh& refresh, const Config& config, std::string_view clock) {
+  if (refresh.running) return "Refreshing...";
+  if (!refresh.finished_ms) return {};
+  const auto labels = [&](const std::vector<std::string>& providers) {
+    std::string text;
+    for (const auto& id : providers) {
+      if (!text.empty()) text += ", ";
+      text += provider_identity(config, id).label;
+    }
+    return text;
+  };
+  std::string text = "Checked " + std::string(clock) + ".";
+  if (!refresh.ready.empty())
+    text += " " + labels(refresh.ready) + (refresh.ready.size() == 1 ? " is" : " are") + " ready now.";
+  if (!refresh.lost.empty())
+    text += " " + labels(refresh.lost) + (refresh.lost.size() == 1 ? " is" : " are") + " not available any more.";
+  if (!refresh.failed.empty()) text += " Could not read the usage of " + labels(refresh.failed) + ".";
   return text;
 }
 
