@@ -17,6 +17,7 @@ CMAKE = REPO_ROOT / "CMakeLists.txt"
 GITIGNORE = REPO_ROOT / ".gitignore"
 PACKAGED_README = REPO_ROOT / "packaging" / "README.txt"
 RELEASING_DOC = REPO_ROOT / "docs" / "RELEASING.md"
+PIPELINE_DESIGN_DOC = REPO_ROOT / "docs" / "design" / "release-pipeline.md"
 TESTS_DIR = Path(__file__).resolve().parent
 
 EXPECTED_JOBS = {
@@ -48,9 +49,10 @@ README_TOKENS = [
 ]
 
 RELEASING_TOKENS = [
-    "git tag 0.0.1",
-    "git push origin 0.0.1",
-    "workflow_dispatch",
+    "vMAJOR.MINOR.PATCH",
+    "git push origin master",
+    "git tag v0.0.3",
+    "git push origin v0.0.3",
     "NEXUS_VERSION",
     "Visual Studio 17 2022",
     "Visual Studio 18 2026",
@@ -333,7 +335,7 @@ class WorkflowContractTests(unittest.TestCase):
         events = mapping_children(on_node[1])
         self.assertEqual(
             set(events),
-            {"push", "workflow_dispatch"},
+            {"push"},
             f"unexpected trigger set: {sorted(events)}",
         )
         push = mapping_children(events["push"][1])
@@ -344,10 +346,11 @@ class WorkflowContractTests(unittest.TestCase):
         )
         self.assertEqual(
             list_values(push["tags"]),
-            ["[0-9]+.[0-9]+.[0-9]+"],
-            "push tags must match MAJOR.MINOR.PATCH without v",
+            ["v[0-9]+.[0-9]+.[0-9]+"],
+            "push tags must match vMAJOR.MINOR.PATCH",
         )
         for forbidden in (
+            "workflow_dispatch",
             "branches:",
             "pull_request",
             "release delete",
@@ -380,18 +383,11 @@ class WorkflowContractTests(unittest.TestCase):
             EXPECTED_JOBS - {"publish"},
             "publish must wait for all six platform/version jobs",
         )
-        self.assertIn("if", children)
-        condition = clean_scalar(children["if"][2])
-        condition = re.sub(r"^\$\{\{\s*|\s*\}\}$", "", condition)
-        condition = condition.replace('"', "'")
-        compact = re.sub(r"\s+", " ", condition).strip()
-        compact = re.sub(r"\s*(&&|\|\||==|,|\(|\))\s*", r"\1", compact)
-        self.assertEqual(
-            compact,
-            "github.event_name=='push'&&github.ref_type=='tag'",
-            "publish must run only on push of a tag, never workflow_dispatch or always()",
+        self.assertNotIn(
+            "if",
+            children,
+            "publish must not have an if condition that could skip it",
         )
-        self.assertNotIn("always()", condition)
 
         # Publish downloads all platform artifacts, runs collect, and publishes once.
         steps = parse_steps(publish[1])
@@ -409,6 +405,7 @@ class WorkflowContractTests(unittest.TestCase):
             "package_release.py collect step in publish",
         )
         self.assertRegex(collect_step, r"--in\s+packages\b")
+        self.assertRegex(collect_step, r"--version\s+\"?\$VERSION\"?\b")
         self.assertRegex(collect_step, r"--out\s+dist\b")
 
         i_release, release_step = self.find_step(
@@ -417,11 +414,77 @@ class WorkflowContractTests(unittest.TestCase):
             "gh release create step in publish",
         )
         release_clean = flatten_continuations(strip_comments(release_step))
+        self.assertRegex(release_clean, r'gh\s+release\s+view\s+"\$GITHUB_REF_NAME"')
+        self.assertRegex(
+            release_clean,
+            r'gh\s+release\s+upload\s+"\$GITHUB_REF_NAME"\s+dist/\*\s+--clobber\b',
+        )
+        self.assertRegex(
+            release_clean, r'gh\s+release\s+create\s+"\$GITHUB_REF_NAME"\s'
+        )
+        self.assertNotRegex(
+            release_clean,
+            r'gh\s+release\s+(?:view|upload|create)\s+"?\$VERSION"?\b',
+            "gh release must use GITHUB_REF_NAME (tag with v), not plain VERSION",
+        )
         self.assertRegex(release_clean, r"--verify-tag\b")
         self.assertRegex(release_clean, r"--latest\b")
-        self.assertRegex(release_clean, r"gh\s+release\s+upload\b.*--clobber\b")
         self.assertLess(i_download, i_collect)
         self.assertLess(i_collect, i_release)
+
+    def test_version_job_checks_master_and_strips_v(self):
+        steps = self.job_steps("version")
+        i_checkout, checkout = self.find_step(
+            steps,
+            lambda s: re.search(r"uses\s*:\s*actions/checkout@v7\b", s),
+            "actions/checkout@v7 in version job",
+        )
+        self.assertRegex(
+            checkout,
+            r"fetch-depth\s*:\s*0\b",
+            "version job checkout must set fetch-depth: 0",
+        )
+        self.assertRegex(
+            checkout,
+            r"persist-credentials\s*:\s*false\b",
+            "version job checkout must keep persist-credentials: false",
+        )
+
+        version_text = "\n".join(strip_comments(s) for s in steps)
+        self.assertNotRegex(
+            version_text,
+            r"\bgit\s+fetch\b",
+            "version job must not run git fetch after persist-credentials: false",
+        )
+
+        i_master, master_step = self.find_step(
+            steps,
+            lambda s: re.search(
+                r"git\s+merge-base\s+--is-ancestor\s+HEAD\s+origin/master\b", s
+            ),
+            "master ancestry check in version job",
+        )
+        self.assertRegex(
+            strip_comments(master_step),
+            r"\bexit\s+[1-9]",
+            "master ancestry check must fail with a non-zero exit",
+        )
+
+        i_ver, ver_step = self.find_step(
+            steps,
+            lambda s: re.search(r"scripts/package_release\.py\s+check-version\b", s),
+            "check-version step in version job",
+        )
+        ver_body = step_run_body(strip_comments(ver_step))
+        self.assertIn("GITHUB_REF_NAME", ver_body)
+        self.assertRegex(
+            ver_body,
+            r"\$\{(?:tag|GITHUB_REF_NAME)#v\}",
+            "version job must strip the leading v before check-version",
+        )
+        self.assertNotIn("version=0.0.0", ver_body)
+        self.assertLess(i_checkout, i_master)
+        self.assertLess(i_master, i_ver)
 
     # -- B3: permissions and secrets ---------------------------------------
 
@@ -728,8 +791,16 @@ class WorkflowContractTests(unittest.TestCase):
         self.assertEqual(
             missing, [], f"docs/RELEASING.md is missing tokens: {missing}"
         )
-        self.assertNotIn("git tag v", text)
-        self.assertNotIn("git push origin master", text)
+        self.assertNotIn("workflow_dispatch", text)
+        self.assertNotRegex(text, r"git\s+tag\s+[0-9]")
+        self.assertNotRegex(text, r"git\s+push\s+origin\s+[0-9]")
+
+        design_text = self.require_file(PIPELINE_DESIGN_DOC).read_text(
+            encoding="utf-8"
+        )
+        self.assertNotIn("workflow_dispatch", design_text)
+        self.assertNotRegex(design_text, r"without\s+`?v`?")
+        self.assertNotRegex(design_text, r"git\s+tag\s+0\.0\.1")
 
     # -- Offline test guard ------------------------------------------------
 

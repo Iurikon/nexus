@@ -1,14 +1,28 @@
 # Releasing Nexus
 
 This guide explains how the multi-platform GitHub Actions release pipeline
-works, how to cut a release such as `0.0.1`, how to run a build without
-publishing, and how to reproduce the Windows build locally.
+works, how to cut a release, what to do if a job fails, and how to reproduce
+the Windows build locally.
 
-## 1. What is published
+## 1. Tag naming and triggers
 
-A release is created **only** when a version tag `MAJOR.MINOR.PATCH` (without a
-leading `v`, for example `0.0.1`) is pushed. There is no rolling `latest`
-release and no build on branch pushes or pull requests.
+A release run starts **only** when a tag matching `vMAJOR.MINOR.PATCH`
+(for example `v0.0.3`) is pushed. Nothing else starts the workflow: no branch
+pushes, no pull requests, and no manual runs.
+
+- **Why `v`:** GitHub enforces no tag naming policy. `vMAJOR.MINOR.PATCH` is
+  the usual semantic versioning convention, and this workflow requires a
+  lowercase `v` (`v[0-9]+.[0-9]+.[0-9]+`).
+- **On `master` only:** The `version` job checks that the tagged commit is an
+  ancestor of `origin/master` and fails otherwise. Always push `master` first.
+- **Version without `v` inside packages:** The `version` job strips the leading
+  `v` and validates the plain version (`0.0.3`). `NEXUS_VERSION`,
+  `nexus --version` (`nexus 0.0.3`), and Linux package filenames stay without
+  `v`. The GitHub Release and its download URLs use the tag with `v`.
+- **First published release:** Tags `v0.0.1` and `v0.0.2` already exist without
+  a GitHub Release, so the first published release is `v0.0.3`.
+
+## 2. What is published
 
 Every published release contains eight assets, created only after all platform
 jobs succeed:
@@ -24,9 +38,9 @@ jobs succeed:
 | Arch Linux (x86_64) | `nexus-<version>-1-x86_64.pkg.tar.zst` |
 | Checksums for all seven packages | `SHA256SUMS.txt` |
 
-Versioned download URLs have the form:
+Versioned download URLs use the tag with `v`:
 
-- `https://github.com/Iurikon/nexus/releases/download/0.0.1/<asset>`
+- `https://github.com/Iurikon/nexus/releases/download/v0.0.3/<asset>`
 
 Because the Windows and macOS filenames omit the version number, their stable
 latest-release URLs stay fixed across releases:
@@ -37,61 +51,52 @@ latest-release URLs stay fixed across releases:
 - `https://github.com/Iurikon/nexus/releases/latest/download/nexus-macos-x64.zip`
 - `https://github.com/Iurikon/nexus/releases/latest/download/SHA256SUMS.txt`
 
-Running the workflow manually via `workflow_dispatch` builds, tests and
-packages every platform (with `NEXUS_VERSION=0.0.0`), but **never** publishes a
-GitHub Release, even if started on a tag.
+The app must build and package on every platform. The C++ tests run too, but a
+failure there does not stop the release (`continue-on-error`): inspect the
+`Build the tests` and `Test` steps of each job in the run.
 
-The app must build and package on every platform. The C++ tests run too, but a failure
-there does not stop the release: look at the `Build the tests` and `Test` steps of each
-job before you push a tag.
-
-## 2. Repository visibility and permissions
+## 3. Repository visibility and permissions
 
 - **Visibility:** If the repository is private, release download URLs require
   GitHub authentication and macOS runner minutes cost more. Consider making the
-  repository public (Settings -> General -> Visibility) before the first
-  release.
+  repository public (Settings -> General -> Visibility) before publishing.
 - **Permissions:** The workflow sets `contents: read` at the top level and
   requests `contents: write` only in the `publish` job. It uses only
   `GITHUB_TOKEN` (no PAT or custom secret). Make sure Settings -> Actions ->
   General -> Workflow permissions allows job-level `contents: write`.
-- **Reruns:** Re-running a release workflow for the same tag updates the
-  existing release assets in place (`gh release upload --clobber`).
 
-## 3. How to release 0.0.1
+## 4. How to release (for example `v0.0.3`)
 
-1. **Commit and push `master`.** Make sure all required source, asset, theme,
-   packaging and test files are committed on `master` and pushed to `origin`.
-2. **Run the workflow by hand (`workflow_dispatch`). This must pass before the
-   first tag is pushed**, because the macOS and Linux builds have never run
-   anywhere else. Open the **Actions** tab on GitHub, select the **Release**
-   workflow, and click **Run workflow** on `master`. Confirm that `version`,
-   `windows`, `macos` (arm64 and x64), `debian`, `fedora` and `arch` all
-   succeed, and that `publish` is skipped. If a job fails, fix it, push
-   `master` and run the workflow again; do not push the tag yet.
-3. **Create and push the tag `0.0.1`.** You can do this either in The Nexus or
+1. **Commit and push `master` first.** Make sure all source, asset, theme,
+   packaging and test changes are on `master` and pushed to `origin`:
+   ```
+   git switch master
+   git pull --ff-only
+   git push origin master
+   ```
+2. **Create and push the tag `v0.0.3`.** You can do this either in The Nexus or
    with git:
-   - **From The Nexus:** open the **Source Control** panel, click the **Tags**
-     button, create `0.0.1` on the current commit, then click **Push** and
-     confirm the prompt.
+   - **From The Nexus:** open the **Source Control** panel, click **Tags**,
+     create `v0.0.3` on the pushed commit, then click **Push** and confirm.
    - **With git:**
      ```
-     git switch master
-     git pull --ff-only
-     git tag 0.0.1
-     git push origin 0.0.1
+     git tag v0.0.3
+     git push origin v0.0.3
      ```
-4. **Verify the release.** Wait for all jobs including `publish` to finish,
-   then check that `Nexus 0.0.1` has all eight assets and that
+3. **Verify the release.** Wait for every platform job and `publish` to finish,
+   then check that `Nexus 0.0.3` (tag `v0.0.3`) has all eight assets and that
    `sha256sum -c SHA256SUMS.txt` passes on the downloaded files.
-5. **Remove the old rolling `latest` release once.** The workflow never touches
-   the legacy `latest` release or tag. Delete them once by hand after `0.0.1`
-   is live:
-   ```
-   gh release delete latest --cleanup-tag
-   ```
 
-## 4. Unsigned builds (Windows and macOS)
+## 5. If a job fails
+
+- **Flaky or transient failure** (runner glitch, network hiccup): re-run the
+  failed job in the GitHub Actions UI. If `publish` runs again on the same tag,
+  `gh release upload --clobber` replaces the release assets in place.
+- **Code or packaging fix:** fix the problem on `master`, push `master`, and
+  tag the **next** version (for example `v0.0.4`). **Never delete, move, or
+  force-push a tag that has already been pushed.**
+
+## 6. Unsigned builds (Windows and macOS)
 
 Neither the Windows nor the macOS build is signed with a paid certificate:
 
@@ -107,7 +112,7 @@ Users can verify every download against `SHA256SUMS.txt`:
 - macOS: `shasum -a 256 nexus-macos-arm64.zip`
 - Linux: `sha256sum -c --ignore-missing SHA256SUMS.txt`
 
-## 5. Local reproduction (Windows)
+## 7. Local reproduction (Windows)
 
 Run the offline release contract tests and package a local build from the
 repository root:

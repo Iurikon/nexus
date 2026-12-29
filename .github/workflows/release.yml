@@ -2,8 +2,7 @@ name: Release
 
 on:
   push:
-    tags: ['[0-9]+.[0-9]+.[0-9]+']
-  workflow_dispatch:
+    tags: ['v[0-9]+.[0-9]+.[0-9]+']
 
 permissions:
   contents: read
@@ -26,18 +25,28 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
+          fetch-depth: 0
           persist-credentials: false
+      - name: Check that the tag is on master
+        run: |
+          set -euo pipefail
+          if ! git merge-base --is-ancestor HEAD origin/master; then
+            echo "error: tag $GITHUB_REF_NAME ($(git rev-parse --short HEAD)) is not on master; push master before tagging" >&2
+            exit 1
+          fi
       - name: Run offline release tests
         run: python3 -m unittest discover -s tests/release -v
       - name: Choose the version
         id: version
         run: |
           set -euo pipefail
-          version=0.0.0
-          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
-            version="$GITHUB_REF_NAME"
-            python3 scripts/package_release.py check-version "$version"
+          tag="$GITHUB_REF_NAME"
+          if [[ "$tag" != v* ]]; then
+            echo "error: tag must start with v: $tag" >&2
+            exit 1
           fi
+          version="${tag#v}"
+          python3 scripts/package_release.py check-version "$version"
           echo "version=$version" >> "$GITHUB_OUTPUT"
 
   windows:
@@ -236,7 +245,6 @@ jobs:
 
   publish:
     needs: [version, windows, macos, debian, fedora, arch]
-    if: ${{ github.event_name == 'push' && github.ref_type == 'tag' }}
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -261,9 +269,9 @@ jobs:
       - name: Publish the release
         run: |
           set -euo pipefail
-          if gh release view "$VERSION" >/dev/null 2>&1; then
-            gh release upload "$VERSION" dist/* --clobber
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" dist/* --clobber
           else
-            gh release create "$VERSION" dist/* --verify-tag --latest \
+            gh release create "$GITHUB_REF_NAME" dist/* --verify-tag --latest \
               --title "Nexus $VERSION" --notes "Nexus $VERSION, built from $GITHUB_SHA."
           fi

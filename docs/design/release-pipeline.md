@@ -10,8 +10,8 @@ differ, that file wins.
 
 | Decision | Choice |
 |---|---|
-| Release | only by pushing a tag `MAJOR.MINOR.PATCH` without `v`; first `0.0.1` |
-| Manual run | `workflow_dispatch` builds, tests and packages; it never publishes |
+| Release | only by pushing a tag `vMAJOR.MINOR.PATCH` (lowercase `v`) on `master`; `v0.0.1` and `v0.0.2` have no release, so the first published one is `v0.0.3` |
+| Triggers | push of tags `v[0-9]+.[0-9]+.[0-9]+` only; no manual run, no branch push, no pull request |
 | Platforms | Windows x64, macOS arm64 and x64, Debian, Fedora, Arch |
 | Windows runner | `windows-2022`, generator `Visual Studio 17 2022`, `-A x64` |
 | Local preset | `CMakePresets.json` is **not** used by CI: it names `Visual Studio 18 2026` |
@@ -21,8 +21,8 @@ differ, that file wins.
 | C++ tests | built and run on every platform, but only reported (`continue-on-error`); the build of `nexus` and the packaging are the gate |
 | Publishing | one job, after all platforms succeeded, `GITHUB_TOKEN` only |
 
-There is no rolling `latest` release any more, and no run for a push to `master` or a
-pull request.
+There is no rolling `latest` release any more, and no run for a push to `master`, a
+pull request, or a manual trigger.
 
 ## 2. Modules, interfaces and seams
 
@@ -259,18 +259,22 @@ add more detail; these tokens must remain.
 
 ## 7. `docs/RELEASING.md`
 
-A guide for maintainers. It covers: the eight assets of a release and their addresses;
-the tag procedure (`git tag 0.0.1`, `git push origin 0.0.1`, or the Source Control
-window); the manual run; the local build and packaging commands; the token permission;
-that a private repository needs a sign-in for downloads; deleting the old release and
-tag `latest` by hand (`gh release delete latest --cleanup-tag`); the warnings of
-SmartScreen and macOS.
+A short guide for maintainers. It covers: tag naming (`vMAJOR.MINOR.PATCH` with a
+required lowercase `v`, stripped for packages and kept for the GitHub Release;
+`v0.0.1` and `v0.0.2` have no release, so the first published one is `v0.0.3`); the
+eight assets of a release and their addresses; pushing `master` before creating and
+pushing the tag (`git push origin master`, `git tag v0.0.3`, `git push origin v0.0.3`,
+or the Source Control window); what to do if a job fails (re-run a flaky job; make the
+next tag for a code fix, never move a pushed tag); the local build and packaging
+commands; the token permission; that a private repository needs a sign-in for
+downloads; the warnings of SmartScreen and macOS.
 
-Static tests require these tokens: `git tag 0.0.1`, `git push origin 0.0.1`,
-`workflow_dispatch`, `NEXUS_VERSION`, `Visual Studio 17 2022`, `Visual Studio 18 2026`,
-`python -m unittest discover -s tests/release -v`,
+Static tests require these tokens: `vMAJOR.MINOR.PATCH`, `git push origin master`,
+`git tag v0.0.3`, `git push origin v0.0.3`, `NEXUS_VERSION`, `Visual Studio 17 2022`,
+`Visual Studio 18 2026`, `python -m unittest discover -s tests/release -v`,
 `python scripts/package_release.py windows`, `GITHUB_TOKEN`, `SHA256SUMS.txt`,
-`dumpbin /dependents`. It must not contain `git tag v` or `git push origin master`.
+`dumpbin /dependents`. They also verify that `docs/RELEASING.md` has no manual
+trigger instructions and no `git tag 0.` commands.
 
 ## 8. Offline test suite: `tests/release/`
 
