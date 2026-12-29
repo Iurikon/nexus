@@ -5,7 +5,7 @@ pkgrel=1
 pkgdesc="Native desktop command centre for AI coding agents"
 arch=('x86_64')
 url="https://github.com/Iurikon/nexus"
-license=('custom')
+license=('MIT')
 depends=(
   'curl'
   'gcc-libs'

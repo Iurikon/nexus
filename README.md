@@ -103,3 +103,7 @@ cmake --build build --parallel 4 --target nexus
 ```
 
 See [docs/RELEASING.md](docs/RELEASING.md) for how release builds and packages are produced, and [docs/design/](docs/design/) for the architecture and feature design documents.
+
+## Licence
+
+Nexus is released under the [MIT License](LICENSE).
