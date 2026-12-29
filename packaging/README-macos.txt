@@ -40,17 +40,26 @@ API keys in config.json.
 
 Provider CLIs and keys
 ----------------------
-The app drives external provider CLIs and does not bundle them. Install and
-sign in to the provider CLIs separately:
+The app drives external provider CLIs and does not bundle them. On first
+launch, the setup screen checks which providers are ready and shows the
+commands to run; one ready provider is enough. Run commands in Terminal:
 
-- Claude: install Claude Code so claude is on PATH (including ~/.local/bin,
-  /usr/local/bin or /opt/homebrew/bin), or configure "exe" in settings. Sign in
-  through the Claude CLI; the app uses your Claude login.
-- Codex: install Codex CLI so codex is on PATH, or configure "exe".
-- Gemini: install the Antigravity CLI so agy is on PATH, or configure "exe".
-  Run agy once and sign in with your Google account.
+- Claude: install with `curl -fsSL https://claude.ai/install.sh | bash`,
+  sign in with `claude auth login`, check with `claude auth status`. Found
+  on PATH (including ~/.local/bin, /usr/local/bin and /opt/homebrew/bin),
+  in the VS Code extension folder, or via "exe" in settings.
+- Codex: install with `curl -fsSL https://chatgpt.com/codex/install.sh | sh`,
+  sign in with `codex login`, check with `codex login status`. Found on PATH
+  or via "exe" in settings.
+- Gemini: install with
+  `curl -fsSL https://antigravity.google/cli/install.sh | bash`, sign in
+  with `agy login`, check with `agy login --status`. Found on PATH or via
+  "exe" in settings.
 - DeepSeek: uses the Claude CLI with the DeepSeek base URL and the model
   deepseek-flash. Set the DEEPSEEK_API_KEY environment variable.
+
+Provider keys are read from the environment and are never stored in
+config.json.
 
 Note: on macOS, an application started from Finder does not inherit shell
 environment variables such as DEEPSEEK_API_KEY. To use DeepSeek, either start
@@ -58,6 +67,7 @@ the app from a terminal:
 
     /Applications/Nexus.app/Contents/MacOS/nexus
 
-or set the variable for GUI apps before launching from Finder:
+or set the variable for GUI apps before launching from Finder (lasts until
+the next restart; replace the placeholder):
 
-    launchctl setenv DEEPSEEK_API_KEY your-key-here
+    launchctl setenv DEEPSEEK_API_KEY "paste-your-key-here"
