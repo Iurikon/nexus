@@ -26,6 +26,9 @@ install(DIRECTORY "${PROJECT_SOURCE_DIR}/assets/floor" "${PROJECT_SOURCE_DIR}/as
   DESTINATION share/nexus/assets)
 install(FILES "${PROJECT_SOURCE_DIR}/packaging/README-linux.txt"
   DESTINATION share/doc/nexus RENAME README.txt)
+# Arch and Fedora look for the licence in share/licenses, Debian in share/doc.
+install(FILES "${PROJECT_SOURCE_DIR}/LICENSE" DESTINATION share/licenses/nexus)
+install(FILES "${PROJECT_SOURCE_DIR}/LICENSE" DESTINATION share/doc/nexus RENAME copyright)
 install(FILES "${PROJECT_SOURCE_DIR}/packaging/linux/nexus.desktop"
   DESTINATION share/applications)
 install(FILES "${PROJECT_SOURCE_DIR}/src/app/nexus.png"
@@ -54,6 +57,7 @@ set(CPACK_DEBIAN_PACKAGE_RECOMMENDS "git, zenity | kdialog, xclip, wl-clipboard,
 
 set(CPACK_RPM_FILE_NAME "nexus-${NEXUS_VERSION}-1.fc44.x86_64.rpm")
 set(CPACK_RPM_PACKAGE_ARCHITECTURE x86_64)
+set(CPACK_RPM_PACKAGE_LICENSE MIT)
 set(CPACK_RPM_PACKAGE_RELEASE 1)
 set(CPACK_RPM_PACKAGE_RELEASE_DIST ON)
 set(CPACK_RPM_PACKAGE_REQUIRES
@@ -62,6 +66,7 @@ set(CPACK_RPM_PACKAGE_RECOMMENDS "git, zenity, xclip, wl-clipboard, xdg-utils")
 # These folders belong to other packages.
 set(CPACK_RPM_EXCLUDE_FROM_AUTO_FILELIST_ADDITION
   /usr/share/applications /usr/share/icons /usr/share/icons/hicolor
-  /usr/share/icons/hicolor/256x256 /usr/share/icons/hicolor/256x256/apps /usr/share/doc)
+  /usr/share/icons/hicolor/256x256 /usr/share/icons/hicolor/256x256/apps /usr/share/doc
+  /usr/share/licenses)
 
 include(CPack)

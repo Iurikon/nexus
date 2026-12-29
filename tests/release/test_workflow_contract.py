@@ -628,6 +628,24 @@ class WorkflowContractTests(unittest.TestCase):
         self.assertIn("fonts-dejavu-core", names)
         self.assertIn("fonts-dejavu-mono", names)
 
+    def test_license_is_in_the_macos_and_linux_packages(self):
+        _, mac_step = self.find_step(
+            self.job_steps("macos"),
+            lambda s: re.search(r"scripts/package_release\.py\s+macos\b", s),
+            "macos package step",
+        )
+        self.assertRegex(mac_step, r"--license\s+LICENSE\b")
+        text = (REPO_ROOT / "cmake" / "packaging.cmake").read_text(encoding="utf-8")
+        for destination in (
+            r"share/licenses/nexus\)",
+            r"share/doc/nexus RENAME copyright\)",
+        ):
+            self.assertRegex(
+                text,
+                r'install\(FILES "\$\{PROJECT_SOURCE_DIR\}/LICENSE"\s+DESTINATION '
+                + destination,
+            )
+
     # -- Windows static MSVC runtime & package step ------------------------
 
     def test_windows_static_msvc_runtime_and_steps(self):
@@ -706,6 +724,7 @@ class WorkflowContractTests(unittest.TestCase):
         self.assertRegex(pkg_step, r"--assets\s+assets/floor\b")
         self.assertRegex(pkg_step, r"--themes\s+assets/themes\b")
         self.assertRegex(pkg_step, r"--readme\s+packaging/README\.txt\b")
+        self.assertRegex(pkg_step, r"--license\s+LICENSE\b")
         self.assertRegex(pkg_step, r"--out\s+dist\b")
 
         i_upload, upload = self.find_step(

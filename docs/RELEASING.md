@@ -30,13 +30,16 @@ jobs succeed:
 | Platform | Asset |
 |---|---|
 | Windows x64 (standalone exe) | `nexus.exe` |
-| Windows x64 (zip with assets and README) | `nexus-windows-x64.zip` |
+| Windows x64 (zip with assets, README and licence) | `nexus-windows-x64.zip` |
 | macOS Apple silicon | `nexus-macos-arm64.zip` |
 | macOS Intel | `nexus-macos-x64.zip` |
 | Debian 13 (amd64) | `nexus_<version>-1_amd64.deb` |
 | Fedora 44 (x86_64) | `nexus-<version>-1.fc44.x86_64.rpm` |
 | Arch Linux (x86_64) | `nexus-<version>-1-x86_64.pkg.tar.zst` |
 | Checksums for all seven packages | `SHA256SUMS.txt` |
+
+The zips contain the licence as `LICENSE.txt`. The Linux packages install it as
+`/usr/share/licenses/nexus/LICENSE` and `/usr/share/doc/nexus/copyright`.
 
 Versioned download URLs use the tag with `v`:
 
@@ -122,7 +125,7 @@ python -m unittest discover -s tests/release -v
 cmake -S . -B build -G "Visual Studio 17 2022" -A x64 -DNEXUS_VERSION=0.0.0
 cmake --build build --config Release --parallel
 ctest --test-dir build -C Release --output-on-failure --no-tests=error
-python scripts/package_release.py windows --exe build/Release/nexus.exe --assets assets/floor --themes assets/themes --readme packaging/README.txt --out dist
+python scripts/package_release.py windows --exe build/Release/nexus.exe --assets assets/floor --themes assets/themes --readme packaging/README.txt --license LICENSE --out dist
 ```
 
 CI uses `Visual Studio 17 2022` on `windows-2022`. Local development on this

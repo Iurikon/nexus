@@ -213,7 +213,7 @@ jobs:
       - name: Test
         run: ctest --test-dir build -C Release --output-on-failure --no-tests=error
       - name: Package
-        run: python scripts/package_release.py windows --exe build/Release/nexus.exe --assets assets/floor --themes assets/themes --readme packaging/README.txt --out dist
+        run: python scripts/package_release.py windows --exe build/Release/nexus.exe --assets assets/floor --themes assets/themes --readme packaging/README.txt --license LICENSE --out dist
       - uses: actions/upload-artifact@v7
         with:
           name: nexus-windows
@@ -250,7 +250,7 @@ jobs:
           codesign --verify --deep --strict stage/Nexus.app
           test "$(stage/Nexus.app/Contents/MacOS/nexus --version)" = "nexus $VERSION"
       - name: Package
-        run: python3 scripts/package_release.py macos --app stage/Nexus.app --arch "$ARCH" --readme packaging/README-macos.txt --out dist
+        run: python3 scripts/package_release.py macos --app stage/Nexus.app --arch "$ARCH" --readme packaging/README-macos.txt --license LICENSE --out dist
       - uses: actions/upload-artifact@v7
         with:
           name: nexus-macos-${{ matrix.arch }}
@@ -373,14 +373,14 @@ line goes away. `python scripts/package_release.py <command> ...`:
 | Command | Flags, all required | Writes into `--out` |
 |---|---|---|
 | `check-version <text>` | | nothing |
-| `windows` | `--exe --assets --themes --readme --out` | `nexus.exe`, `nexus-windows-x64.zip` |
-| `macos` | `--app --arch {arm64,x64} --readme --out` | `nexus-macos-<arch>.zip` |
+| `windows` | `--exe --assets --themes --readme --license --out` | `nexus.exe`, `nexus-windows-x64.zip` |
+| `macos` | `--app --arch {arm64,x64} --readme --license --out` | `nexus-macos-<arch>.zip` |
 | `collect` | `--in --version --out` | the seven packages, `SHA256SUMS.txt` |
 
 ```python
 def check_version(text: str) -> str                        # returns it, or raises PackageError
-def package_windows(exe, assets_dir, themes_dir, readme, out_dir) -> None
-def package_macos(app, arch, readme, out_dir) -> None
+def package_windows(exe, assets_dir, themes_dir, readme, license_file, out_dir) -> None
+def package_macos(app, arch, readme, license_file, out_dir) -> None
 def collect(in_dir, version, out_dir) -> None
 def expected_assets(version: str) -> list[str]             # the seven names of 2.3, sorted
 def main(argv: list[str] | None = None) -> int             # 0; 1 with "error: ..."; argparse 2
@@ -388,7 +388,7 @@ def main(argv: list[str] | None = None) -> int             # 0; 1 with "error: .
 
 - `windows` keeps the validation, texts, zip layout and determinism of `release-pipeline.md`
   section 5. Only the checksum file is gone.
-- `macos`: the zip has `README.txt` and `Nexus.app/...`, sorted by name, dates 1980-01-01,
+- `macos`: the zip has `LICENSE.txt`, `README.txt` and `Nexus.app/...`, sorted by name, dates 1980-01-01,
   `create_system = 3`. Mode is `0o100755` for files in `Contents/MacOS/`, else `0o100644`.
 - `collect` looks at the files directly in `--in`.
 - `SHA256SUMS.txt`: one line `<64 lowercase hex>  <name>\n` per package, sorted by name, LF.
@@ -415,6 +415,7 @@ New `cmake/packaging.cmake`, included at the end of `CMakeLists.txt` by one line
 | program | `bin/nexus` | `MacOS/nexus` |
 | `assets/floor`, `assets/themes` | `share/nexus/assets/{floor,themes}` | `Resources/assets/{floor,themes}` |
 | readme | `share/doc/nexus/README.txt` | (in the zip) |
+| licence | `share/licenses/nexus/LICENSE`, `share/doc/nexus/copyright` | (in the zip) |
 | start menu | `share/applications/nexus.desktop`, `share/icons/hicolor/256x256/apps/nexus.png` | `Info.plist` |
 
 - Package name `nexus`, release `1`, x86-64. Maintainer text: `The Nexus project`, no email of a

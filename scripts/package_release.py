@@ -118,6 +118,7 @@ def package_windows(
     assets_dir: Path | str,
     themes_dir: Path | str,
     readme: Path | str,
+    license_file: Path | str,
     out_dir: Path | str,
 ) -> None:
     """Validate inputs, clean out_dir, and write nexus.exe and nexus-windows-x64.zip."""
@@ -125,6 +126,7 @@ def package_windows(
     assets_path = Path(assets_dir)
     themes_path = Path(themes_dir)
     readme_path = Path(readme)
+    license_path = Path(license_file)
     out_path = Path(out_dir)
 
     if not exe_path.is_file():
@@ -145,10 +147,17 @@ def package_windows(
         raise PackageError(f"readme not found: {readme_path}")
     if readme_path.stat().st_size == 0:
         raise PackageError(f"readme is empty: {readme_path}")
-    _validate_out_dir(out_path, [exe_path, assets_path, themes_path, readme_path])
+    if not license_path.is_file():
+        raise PackageError(f"license not found: {license_path}")
+    if license_path.stat().st_size == 0:
+        raise PackageError(f"license is empty: {license_path}")
+    _validate_out_dir(
+        out_path, [exe_path, assets_path, themes_path, readme_path, license_path]
+    )
 
     exe_bytes = exe_path.read_bytes()
     entries: list[tuple[str, bytes, int]] = [
+        ("LICENSE.txt", license_path.read_bytes(), WIN_ZIP_ATTR),
         ("README.txt", readme_path.read_bytes(), WIN_ZIP_ATTR),
         *((name, path.read_bytes(), WIN_ZIP_ATTR) for name, path in floor_files),
         *((name, path.read_bytes(), WIN_ZIP_ATTR) for name, path in theme_files),
@@ -165,6 +174,7 @@ def package_macos(
     app: Path | str,
     arch: str,
     readme: Path | str,
+    license_file: Path | str,
     out_dir: Path | str,
 ) -> None:
     """Validate a macOS .app bundle, clean out_dir, and write nexus-macos-<arch>.zip."""
@@ -172,6 +182,7 @@ def package_macos(
         raise PackageError(f"unsupported macOS architecture: {arch}")
     app_path = Path(app)
     readme_path = Path(readme)
+    license_path = Path(license_file)
     out_path = Path(out_dir)
 
     if app_path.is_symlink():
@@ -195,9 +206,14 @@ def package_macos(
         raise PackageError(f"readme not found: {readme_path}")
     if readme_path.stat().st_size == 0:
         raise PackageError(f"readme is empty: {readme_path}")
-    _validate_out_dir(out_path, [app_path, readme_path])
+    if not license_path.is_file():
+        raise PackageError(f"license not found: {license_path}")
+    if license_path.stat().st_size == 0:
+        raise PackageError(f"license is empty: {license_path}")
+    _validate_out_dir(out_path, [app_path, readme_path, license_path])
 
     entries: list[tuple[str, bytes, int]] = [
+        ("LICENSE.txt", license_path.read_bytes(), MAC_FILE_ATTR),
         ("README.txt", readme_path.read_bytes(), MAC_FILE_ATTR),
     ]
     for archive_name, src in bundle_files:
@@ -279,6 +295,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_win.add_argument(
         "--readme", required=True, help="path to the packaged README source"
     )
+    p_win.add_argument("--license", required=True, help="path to the LICENSE file")
     p_win.add_argument("--out", required=True, help="output directory")
 
     p_mac = sub.add_parser("macos", help="package a macOS Nexus.app bundle")
@@ -292,6 +309,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_mac.add_argument(
         "--readme", required=True, help="path to the packaged README source"
     )
+    p_mac.add_argument("--license", required=True, help="path to the LICENSE file")
     p_mac.add_argument("--out", required=True, help="output directory")
 
     p_col = sub.add_parser(
@@ -316,12 +334,19 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         if args.command == "windows":
             package_windows(
-                args.exe, args.assets, args.themes, args.readme, args.out
+                args.exe,
+                args.assets,
+                args.themes,
+                args.readme,
+                args.license,
+                args.out,
             )
             print(f"packaged {args.out}/{WIN_ZIP_NAME}")
             return 0
         if args.command == "macos":
-            package_macos(args.app, args.arch, args.readme, args.out)
+            package_macos(
+                args.app, args.arch, args.readme, args.license, args.out
+            )
             print(f"packaged {args.out}/nexus-macos-{args.arch}.zip")
             return 0
         if args.command == "collect":

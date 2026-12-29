@@ -100,7 +100,7 @@ an importable `main`.
 ### 5.1 CLI
 
 ```
-python scripts/package_release.py windows --exe <path> --assets <dir> --themes <dir> --readme <path> --out <dir>
+python scripts/package_release.py windows --exe <path> --assets <dir> --themes <dir> --readme <path> --license <path> --out <dir>
 ```
 
 - `--exe`: required path to the built `nexus.exe`.
@@ -110,6 +110,7 @@ python scripts/package_release.py windows --exe <path> --assets <dir> --themes <
   `assets/themes`).
 - `--readme`: required path to the packaged README source
   (the repo uses `packaging/README.txt`).
+- `--license`: required path to the licence text (the repo uses `LICENSE`).
 - `--out`: required output directory (the workflow uses `dist`).
 - `windows` is one of four commands; `check-version`, `macos` and `collect`
   are in `releases-ports-scores.md` section 2.4.
@@ -121,7 +122,7 @@ python scripts/package_release.py windows --exe <path> --assets <dir> --themes <
 ### 5.2 Python interface (test seam)
 
 The functions are listed in `releases-ports-scores.md` section 2.4. The one for
-Windows is `package_windows(exe, assets_dir, themes_dir, readme, out_dir)`.
+Windows is `package_windows(exe, assets_dir, themes_dir, readme, license_file, out_dir)`.
 
 `if __name__ == "__main__": raise SystemExit(main())`. Tests use the CLI via
 `subprocess.run([sys.executable, "scripts/package_release.py", ...])`; they
@@ -142,8 +143,10 @@ failed run never deletes existing files:
 | themes empty | no regular files under the folder, recursively | `error: themes folder has no files: <path>` |
 | readme missing | path does not exist or is not a regular file | `error: readme not found: <path>` |
 | readme empty | file size is 0 | `error: readme is empty: <path>` |
+| license missing | path does not exist or is not a regular file | `error: license not found: <path>` |
+| license empty | file size is 0 | `error: license is empty: <path>` |
 | out is a file | `--out` exists and is not a directory | `error: output path is not a directory: <path>` |
-| out contains input | a resolved input path (exe, assets, themes, readme) is equal to or inside resolved `--out` | `error: output directory contains an input: <path>` |
+| out contains input | a resolved input path (exe, assets, themes, readme, license) is equal to or inside resolved `--out` | `error: output directory contains an input: <path>` |
 
 `<path>` is the path as the user passed it (for errors about inputs) or the
 resolved output path (for the output errors). Asset files of zero bytes are
@@ -184,6 +187,7 @@ files, not that line.
 The archive root has no wrapping directory. Entries are files only (no
 explicit directory entries), with forward-slash paths:
 
+- `LICENSE.txt` — exact bytes of `--license`
 - `README.txt` — exact bytes of `--readme`
 - `assets/floor/<relative path>` — every regular file under `--assets`,
   preserving the folder's relative hierarchy, with `/` separators
@@ -194,6 +198,7 @@ Entries are written in ascending lexicographic order of their archive path
 (ASCII/Unicode code-point order). For the normal layout this is:
 
 ```
+LICENSE.txt
 README.txt
 assets/floor/... (recursively sorted)
 assets/themes/... (recursively sorted)

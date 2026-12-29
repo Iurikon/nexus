@@ -1,2 +1,3 @@
-# The packaged readme is checked byte for byte, so keep LF on every platform.
+# These go into the packages byte for byte, so keep LF on every platform.
+LICENSE text eol=lf
 packaging/README.txt text eol=lf
