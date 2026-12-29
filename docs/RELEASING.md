@@ -41,6 +41,10 @@ Running the workflow manually via `workflow_dispatch` builds, tests and
 packages every platform (with `NEXUS_VERSION=0.0.0`), but **never** publishes a
 GitHub Release, even if started on a tag.
 
+The app must build and package on every platform. The C++ tests run too, but a failure
+there does not stop the release: look at the `Build the tests` and `Test` steps of each
+job before you push a tag.
+
 ## 2. Repository visibility and permissions
 
 - **Visibility:** If the repository is private, release download URLs require

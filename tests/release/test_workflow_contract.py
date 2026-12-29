@@ -657,6 +657,20 @@ class WorkflowContractTests(unittest.TestCase):
         self.assertLess(i_ctest, i_pkg)
         self.assertLess(i_pkg, i_upload)
 
+    def test_cpp_tests_report_but_never_gate(self):
+        for job in ("windows", "macos", "debian", "fedora", "arch"):
+            with self.subTest(job=job):
+                steps = self.job_steps(job)
+                i_app, app = self.find_step(
+                    steps, lambda s: re.search(r"--target\s+nexus\b", s), f"{job} app build"
+                )
+                self.assertNotIn("continue-on-error", app)
+                soft = [i for i, s in enumerate(steps) if "continue-on-error: true" in s]
+                self.assertEqual(len(soft), 2, "only the two test steps may fail")
+                self.assertRegex(steps[soft[0]], r"cmake\s+--build\s+build\b")
+                self.assertRegex(steps[soft[1]], r"ctest\s+--test-dir\s+build\b")
+                self.assertLess(i_app, soft[0])
+
     # -- B10: CMakeLists.txt version block ---------------------------------
 
     def test_b10_cmake_version_block(self):

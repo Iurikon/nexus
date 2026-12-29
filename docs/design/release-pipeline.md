@@ -18,6 +18,7 @@ differ, that file wins.
 | MSVC runtime | Static (`/MT` Release, `/MTd` Debug) for every target, section 4 |
 | Packaging | `scripts/package_release.py`, Python 3 standard library only |
 | Offline tests | `tests/release/`, stdlib `unittest`, run before any build |
+| C++ tests | built and run on every platform, but only reported (`continue-on-error`); the build of `nexus` and the packaging are the gate |
 | Publishing | one job, after all platforms succeeded, `GITHUB_TOKEN` only |
 
 There is no rolling `latest` release any more, and no run for a push to `master` or a
