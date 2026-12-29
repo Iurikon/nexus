@@ -111,7 +111,7 @@ TEST_CASE("check 22: stale status after set_workspace, cancel hanging fetch and 
     record();
     const std::string started_text = trim_ascii(read_bytes(started));
     REQUIRE_FALSE(started_text.empty());
-    const DWORD old_pid = static_cast<DWORD>(std::stoul(started_text));
+    const unsigned long old_pid = std::stoul(started_text);
 
     const std::size_t switch_index = observed.size();
     service.set_workspace(new_ws);
@@ -169,7 +169,7 @@ TEST_CASE("check 22: stale status after set_workspace, cancel hanging fetch and 
     CHECK(immediate->running_action->op == GitOp::fetch);
     CHECK(immediate->cancellable);
     REQUIRE(wait_until([&] { return !trim_ascii(read_bytes(started)).empty(); }, 5s));
-    const DWORD pid = static_cast<DWORD>(std::stoul(trim_ascii(read_bytes(started))));
+    const unsigned long pid = std::stoul(trim_ascii(read_bytes(started)));
     service.cancel();
     REQUIRE(wait_until(
         [&] {
@@ -200,7 +200,7 @@ TEST_CASE("check 22: stale status after set_workspace, cancel hanging fetch and 
     REQUIRE(service->start(make_action(GitOp::fetch), error) != 0);
     REQUIRE(error.empty());
     REQUIRE(wait_until([&] { return !trim_ascii(read_bytes(started)).empty(); }, 5s));
-    const DWORD pid = static_cast<DWORD>(std::stoul(trim_ascii(read_bytes(started))));
+    const unsigned long pid = std::stoul(trim_ascii(read_bytes(started)));
     const auto began = std::chrono::steady_clock::now();
     service.reset();
     const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -224,7 +224,7 @@ TEST_CASE("check 22: stale status after set_workspace, cancel hanging fetch and 
     REQUIRE(service->start(commit_action("main", "message"), error) != 0);
     REQUIRE(error.empty());
     REQUIRE(wait_until([&] { return !trim_ascii(read_bytes(started)).empty(); }, 5s));
-    const DWORD pid = static_cast<DWORD>(std::stoul(trim_ascii(read_bytes(started))));
+    const unsigned long pid = std::stoul(trim_ascii(read_bytes(started)));
     const auto began = std::chrono::steady_clock::now();
     service.reset();
     const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(

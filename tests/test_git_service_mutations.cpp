@@ -216,7 +216,7 @@ TEST_CASE("check 19: index.lock gives locked, stays in place, and a removed lock
     const std::uint64_t id = service.start(stage, error);
     REQUIRE(id != 0);
     REQUIRE(error.empty());
-    std::set<DWORD> seen, finished;
+    std::set<unsigned long> seen, finished;
     bool removed = false;
     const auto deadline = std::chrono::steady_clock::now() + 8s;
     while (std::chrono::steady_clock::now() < deadline) {
@@ -224,9 +224,9 @@ TEST_CASE("check 19: index.lock gives locked, stays in place, and a removed lock
       if (now->running == 0 && now->last.has_value() && now->last->id == id &&
           !now->refreshing)
         break;
-      const std::set<DWORD> current = child_git_pids();
-      for (const DWORD pid : current) seen.insert(pid);
-      for (const DWORD pid : seen)
+      const std::set<unsigned long> current = child_git_pids();
+      for (const unsigned long pid : current) seen.insert(pid);
+      for (const unsigned long pid : seen)
         if (!current.count(pid)) finished.insert(pid);
       if (!removed && finished.size() >= 2 && fs::exists(lock)) {
         std::error_code ignored;

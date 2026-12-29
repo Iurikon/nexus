@@ -1025,8 +1025,7 @@ TEST_CASE("a long label is cut between characters") {
   CHECK(label.ends_with("..."));
   CHECK(label.size() <= 160);            // the dots included
   CHECK(label.size() >= 156);
-  CHECK(MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, label.data(),
-                            static_cast<int>(label.size()), nullptr, 0) > 0);
+  CHECK_NOTHROW(json(label).dump());     // throws on invalid UTF-8
 }
 
 // ---- whole turns with a fake program ----
