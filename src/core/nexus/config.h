@@ -60,8 +60,11 @@ struct Config {
   std::string theme = "nexus";
   std::vector<std::string> recent_workspaces;   // newest first, up to 10
   bool winner_leads = true;
+  bool setup_done = false;
   static Config defaults();
 };
+
+enum class ProviderProblem { none, off, settings, program_missing, key_missing };
 
 struct ProviderStatus {
   std::string id, label;
@@ -69,6 +72,7 @@ struct ProviderStatus {
   std::string reason;                      // empty when available
   std::filesystem::path exe;
   std::string key_source;                  // "", "process", "user" or "machine"
+  ProviderProblem problem = ProviderProblem::none;
 };
 
 std::filesystem::path data_dir(const HostEnv&);              // <local_app_data>/Nexus

@@ -161,6 +161,7 @@ std::string to_text(const Config& config) {
                       {"last_workspace", config.last_workspace},
                       {"allow_shell", config.allow_shell},
                       {"winner_leads", config.winner_leads},
+                      {"setup_done", config.setup_done},
                       {"limits", std::move(limits)},
                       {"providers", std::move(providers)},
                       {"theme", config.theme}};
@@ -184,6 +185,10 @@ SettingsFile read_settings(const fs::path& path) {
   std::error_code error;
   const fs::file_status status = fs::status(path, error);
   if (status.type() == fs::file_type::not_found) return file;
+  if (!fs::is_regular_file(status)) {
+    file.reason = "the file cannot be opened";
+    return file;
+  }
   std::ifstream in(path, std::ios::binary);
   std::string text{std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
   if (!in.is_open() || in.bad()) {
@@ -267,10 +272,15 @@ Config load_config(const HostEnv& host, std::string& error, bool* migrated) {
   Config config = Config::defaults();
   if (host.local_app_data.empty()) return config;
   const SettingsFile file = read_settings(settings_path(host));
+  // Only a missing file or an explicit false asks for the welcome screen.
+  config.setup_done = !file.reason.empty() || file.doc.is_object();
   if (!file.reason.empty()) error = "Settings could not be read: " + file.reason;
   if (!file.doc.is_object()) return config;
 
   const json& doc = file.doc;
+  if (const auto it = doc.find("setup_done"); it != doc.end() && it->is_boolean()) {
+    config.setup_done = it->get<bool>();
+  }
   int revision = 0;
   if (const auto it = doc.find("revision"); it != doc.end() && it->is_number_integer()) {
     if (*it > std::numeric_limits<int>::max()) revision = std::numeric_limits<int>::max();

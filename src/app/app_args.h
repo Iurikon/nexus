@@ -9,6 +9,7 @@ namespace nexus::app {
 
 struct AppArgs {
   bool demo = false;
+  bool setup = false;
   std::string screenshot;                  // empty: normal window
   int frames = 1;                          // 1 to 100000
   int width = 1600, height = 900;          // 640x360 to 7680x4320

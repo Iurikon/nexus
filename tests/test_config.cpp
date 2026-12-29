@@ -262,6 +262,7 @@ TEST_CASE("S1 the file has the documented form, and no temporary file stays") {
   CHECK(doc.value("lead", "") == "claude");
   CHECK(doc.value("last_workspace", "none") == "");
   CHECK(doc.value("allow_shell", json()) == json(false));
+  CHECK(doc.value("setup_done", json()) == json(false));
   CHECK(doc.value("limits", json()) == json{{"max_parallel", 4},
                                             {"max_tasks", 8},
                                             {"max_reviews", 3},
@@ -995,5 +996,95 @@ TEST_CASE("multi-root S2 settings keep ten text recents and omit an empty list")
       save_clean(machine, config);
       CHECK_FALSE(json::parse(read(machine.file())).contains("recent_workspaces"));
     }
+  }
+}
+
+// ---- First-time setup: setup_done (docs/design/first-run-setup.md, section 1) --------
+
+TEST_CASE("setup_done load rules: defaults, missing file, missing/wrong key, true, false, broken") {
+  CHECK_FALSE(Config{}.setup_done);
+  CHECK_FALSE(Config::defaults().setup_done);
+
+  SUBCASE("no settings file loads false without error") {
+    Machine machine;
+    std::string error;
+    bool migrated = true;
+    const Config config = load_config(machine.host, error, &migrated);
+    CHECK(error.empty());
+    CHECK_FALSE(migrated);
+    CHECK_FALSE(config.setup_done);
+    CHECK(config.revision == kConfigRevision);
+  }
+
+  SUBCASE("missing key loads true without changing revision") {
+    Machine machine;
+    machine.write(R"({"schema":1,"revision":2,"lead":"codex"})");
+    std::string error;
+    bool migrated = true;
+    const Config config = load_config(machine.host, error, &migrated);
+    CHECK(error.empty());
+    CHECK_FALSE(migrated);
+    CHECK(config.setup_done);
+    CHECK(config.lead == "codex");
+    CHECK(config.revision == kConfigRevision);
+  }
+
+  SUBCASE("non-boolean values load true without error") {
+    for (const std::string value : {"\"false\"", "\"true\"", "0", "1", "null", "[]", "{}"}) {
+      CAPTURE(value);
+      Machine machine;
+      machine.write(R"({"schema":1,"revision":2,"setup_done":)" + value + "}");
+      const Config config = load_clean(machine);
+      CHECK(config.setup_done);
+    }
+  }
+
+  SUBCASE("explicit true and false are respected") {
+    Machine machine;
+    machine.write(R"({"schema":1,"revision":2,"setup_done":true})");
+    CHECK(load_clean(machine).setup_done);
+
+    machine.write(R"({"schema":1,"revision":2,"setup_done":false})");
+    CHECK_FALSE(load_clean(machine).setup_done);
+  }
+
+  SUBCASE("unreadable or broken files load true alongside the error") {
+    for (const std::string broken : {"{", "[]", R"({"schema":2,"setup_done":false})"}) {
+      CAPTURE(broken);
+      Machine machine;
+      machine.write(broken);
+      std::string error;
+      const Config config = load_config(machine.host, error);
+      CHECK_FALSE(error.empty());
+      CHECK(config.setup_done);
+    }
+
+    Machine dir_machine;
+    fs::create_directories(dir_machine.file());
+    std::string error;
+    const Config config = load_config(dir_machine.host, error);
+    CHECK_FALSE(error.empty());
+    CHECK(config.setup_done);
+  }
+}
+
+TEST_CASE("setup_done always writes the key and round-trips both false and true") {
+  for (const bool value : {false, true}) {
+    CAPTURE(value);
+    Machine machine;
+    Config config = Config::defaults();
+    config.setup_done = value;
+    save_clean(machine, config);
+
+    const json doc = json::parse(read(machine.file()), nullptr, false);
+    REQUIRE(doc.is_object());
+    REQUIRE(doc.contains("setup_done"));
+    CHECK(doc.at("setup_done").is_boolean());
+    CHECK(doc.at("setup_done").get<bool>() == value);
+    CHECK(doc.value("revision", 0) == kConfigRevision);
+
+    const Config loaded = load_clean(machine);
+    CHECK(loaded.setup_done == value);
+    CHECK(loaded.revision == kConfigRevision);
   }
 }

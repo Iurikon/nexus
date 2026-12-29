@@ -262,7 +262,7 @@ int main(int argc, char** argv) {
   }
 
   FloorView floor(find_assets(program_folder()), initial_theme);
-  Panels panels(options, floor, GetWindowHandle(), args.select, args.demo);
+  Panels panels(options, floor, GetWindowHandle(), args);
   if (screenshot) return take_screenshot(args, panels, floor, clock_ms);
   run_window(args, panels, floor);
   return 0;

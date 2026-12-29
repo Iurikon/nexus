@@ -402,11 +402,13 @@ void draw_report(const RunState& run, const Report& report) {
 
 }  // namespace
 
-Panels::Panels(SessionOptions options, FloorView& floor, void* window, std::string selected, bool demo)
-    : options_(std::move(options)), floor_(floor), window_(window), demo_(demo) {
+Panels::Panels(SessionOptions options, FloorView& floor, void* window, const AppArgs& args)
+    : options_(std::move(options)), floor_(floor), window_(window), demo_(args.demo) {
   options_.hub = std::make_shared<SessionHub>();
   office_ = &add_office({options_.workspace, {}, {}}, std::nullopt);
-  office_->selected = std::move(selected);
+  office_->selected = args.select;
+  if (args.setup || (!demo_ && args.screenshot.empty() && !session().config().setup_done))
+    setup_.emplace(session().config(), options_);
   const auto add_hook = [](ImGuiContextHookType type, ImGuiContextHookCallback callback) {
     ImGuiContextHook hook;
     hook.Type = type;
@@ -474,6 +476,7 @@ void Panels::open_demo_office(std::int64_t opened_ms) {
 }
 
 void Panels::update() {
+  if (setup_) setup_->update();
   for (const auto& office : offices_) office->session->update();
   for (LeavingOffice& office : leaving_) {
     if (!office.session) continue;
@@ -708,9 +711,11 @@ void Panels::draw(std::int64_t now_ms) {
   ImGui::EndDisabled();
   workspace_question();
   opening_question();
+  if (setup_ && !closing_ && !opening_ && !office_->pending_change &&
+      setup_->draw(session(), draft_loaded_ ? &draft_ : nullptr, now_ms_)) setup_.reset();
   closing_question();
 
-  if (focus_in_ > 0 && --focus_in_ == 0) {   // when all panels are in their place
+  if (!setup_ && focus_in_ > 0 && --focus_in_ == 0) {   // when all panels are in their place
     if (new_layout_) {
       for (const char* name : {"Tasks", "Agent"}) ImGui::SetWindowFocus(name);
     }
@@ -1812,8 +1817,8 @@ void Panels::command_panel() {
 }
 
 bool Panels::command_modal_active() const {
-  return closing_ || opening_ || workspace_check_ || office_->pending_change || office_->folder_dialog.active() ||
-         new_office_dialog_.active() ||
+  return setup_ || closing_ || opening_ || workspace_check_ || office_->pending_change ||
+         office_->folder_dialog.active() || new_office_dialog_.active() ||
          ImGui::GetTopMostPopupModal() != nullptr;
 }
 
@@ -2553,6 +2558,10 @@ void Panels::providers() {
     ImGui::SetTooltip("%s", "Looks for the programs and keys again and reads the usage. "
                            "Claude reports its usage only while it works.");
   if (clicked) session().refresh_providers();
+  if (std::ranges::none_of(session().providers(), &ProviderStatus::available)) {
+    if (ImGui::GetContentRegionAvail().x > px(250)) ImGui::SameLine();
+    setup_button();
+  }
   const auto status = refresh_text(refresh, session().config(), local_time(refresh.finished_ms, "%H:%M:%S"));
   if (!status.empty()) {
     if (ImGui::GetContentRegionAvail().x > ImGui::GetItemRectSize().x + px(100)) ImGui::SameLine();
@@ -3031,6 +3040,12 @@ std::optional<ThemeId> Panels::take_theme_request() {
   return std::exchange(theme_request_, std::nullopt);
 }
 
+void Panels::setup_button() {
+  ImGui::BeginDisabled(command_modal_active());
+  if (cut_button("Setup guide", ButtonKind::normal)) setup_.emplace(session().config(), options_);
+  ImGui::EndDisabled();
+}
+
 void Panels::settings() {
   if (!draft_loaded_) {
     draft_ = session().config();
@@ -3039,6 +3054,7 @@ void Panels::settings() {
   const float footer = px(34) + ImGui::GetTextLineHeightWithSpacing() * 1.3f;
   ImGui::BeginChild("fields", {0, ImGui::GetContentRegionAvail().y - footer});
   if (!session().config_error().empty()) wrapped(palette::error, session().config_error());
+  setup_button();
 
   section("THEME");
   const float available = ImGui::GetContentRegionAvail().x;
@@ -3155,6 +3171,7 @@ void Panels::settings() {
     draft_.last_workspace = session().config().last_workspace;
     draft_.theme = session().config().theme;
     draft_.winner_leads = session().config().winner_leads;
+    draft_.setup_done = session().config().setup_done;
     settings_error_.clear();
     if (session().save_config(draft_, settings_error_)) {
       settings_error_.clear();
@@ -3351,22 +3368,6 @@ void Panels::history_row(const RunInfo& run, bool busy) {
 // --- Closing -----------------------------------------------------------------------
 
 namespace {
-
-// A question in the middle of the window. End it with end_question() if it returns true.
-bool begin_question(const char* title) {
-  if (!ImGui::IsPopupOpen(title)) ImGui::OpenPopup(title);
-  ImGui::SetNextWindowPos(ImGui::GetMainViewport()->GetCenter(), ImGuiCond_Always, {0.5f, 0.5f});
-  ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(px(22), px(18)));
-  const bool visible = ImGui::BeginPopupModal(title, nullptr,
-                                              ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoTitleBar |
-                                                  ImGuiWindowFlags_NoSavedSettings);
-  ImGui::PopStyleVar();
-  if (!visible) return false;
-  ImGui::PushFont(fonts().strong, kTitleSize);
-  ImGui::TextColored(rgba(gold), "%s", title);
-  ImGui::PopFont();
-  return true;
-}
 
 // Null until a button is pressed.
 std::optional<DirtyChoice> files_popup(const std::string& question, const std::string& problem) {

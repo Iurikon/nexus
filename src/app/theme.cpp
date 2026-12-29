@@ -496,6 +496,26 @@ bool cut_button(const char* label, ButtonKind kind, ImVec2 size) {
   return pressed;
 }
 
+bool begin_question(const char* title, ImVec2 size) {
+  if (!ImGui::IsPopupOpen(title)) ImGui::OpenPopup(title);
+  ImGui::SetNextWindowPos(ImGui::GetMainViewport()->GetCenter(), ImGuiCond_Always, {0.5f, 0.5f});
+  ImGuiWindowFlags flags = ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoSavedSettings;
+  if (size.x > 0) {
+    ImGui::SetNextWindowSize(size);
+    flags |= ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove;
+  } else {
+    flags |= ImGuiWindowFlags_AlwaysAutoResize;
+  }
+  ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(px(22), px(18)));
+  const bool visible = ImGui::BeginPopupModal(title, nullptr, flags);
+  ImGui::PopStyleVar();
+  if (!visible) return false;
+  ImGui::PushFont(fonts().strong, kTitleSize);
+  ImGui::TextColored(rgba(palette::gold), "%s", title);
+  ImGui::PopFont();
+  return true;
+}
+
 bool begin_tabs(const char* id, ImGuiTabBarFlags flags) {
   const ImVec2 at = ImGui::GetCursorScreenPos();
   ImGui::GetWindowDrawList()->AddRectFilled(
@@ -582,9 +602,9 @@ void small_text(std::uint32_t colour, std::string_view text, bool wrap) {
   ImGui::PopFont();
 }
 
-void provider_tag(const Config& config, std::string_view id) {
+void provider_tag(const Config& config, std::string_view id, float line_height) {
   const ProviderIdentity provider = provider_identity(config, id);
-  const float line = ImGui::GetTextLineHeight(), width = px(15);
+  const float line = line_height > 0 ? line_height : ImGui::GetTextLineHeight(), width = px(15);
   const ImVec2 at = ImGui::GetCursorScreenPos();
   ImGui::Dummy({width, line});
   if (ImGui::IsItemVisible()) {

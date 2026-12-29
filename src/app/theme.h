@@ -57,6 +57,7 @@ void draw_cut_rect(ImDrawList*, ImVec2 min, ImVec2 max, float cut, ImU32 fill, I
 // Widgets
 enum class ButtonKind { main, normal, danger };
 bool cut_button(const char* label, ButtonKind, ImVec2 size = {0, 0});
+bool begin_question(const char* title, ImVec2 size = {0, 0});  // EndPopup if true
 // Folder tabs with cut upper corners. end_tabs only if begin_tabs returned true.
 bool begin_tabs(const char* id, ImGuiTabBarFlags flags = 0);
 void end_tabs();
@@ -67,6 +68,6 @@ std::string display_label(std::string name);      // a name from the disk; "##" 
 // It is disabled while a popup is open, which belongs to the folder that shows.
 bool folder_list(const std::vector<std::string>& names, int& chosen);
 void small_text(std::uint32_t colour, std::string_view text, bool wrap = false);
-void provider_tag(const Config&, std::string_view id);
+void provider_tag(const Config&, std::string_view id, float line_height = 0);
 void decorate_panel();                            // cut corners and gold line round the window
 }

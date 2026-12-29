@@ -9,10 +9,12 @@
 #include <vector>
 
 #include <app/editor_tab.h>
+#include <app/app_args.h>
 #include <app/chat_view.h>
 #include <app/floor_view.h>
 #include <app/office.h>
 #include <app/retire.h>
+#include <app/setup_view.h>
 #include <nexus/session.h>
 
 namespace nexus::app {
@@ -22,7 +24,7 @@ namespace nexus::app {
 class Panels {
  public:
   // window: the native handle, owner of the folder dialog
-  Panels(SessionOptions, FloorView&, void* window, std::string selected, bool demo);
+  Panels(SessionOptions, FloorView&, void* window, const AppArgs&);
   ~Panels();                                // no child is alive when it returns
   Panels(const Panels&) = delete;
   Panels& operator=(const Panels&) = delete;
@@ -106,6 +108,7 @@ class Panels {
   void tasks();
   void providers();
   void settings();
+  void setup_button();
   void history();
   void history_row(const RunInfo&, bool busy);
   void workspace_question();
@@ -211,6 +214,7 @@ class Panels {
   float shown_scale_ = 0;
 
   // Settings
+  std::optional<SetupView> setup_;
   Config draft_;
   bool draft_loaded_ = false;
   std::string score_settings_error_;

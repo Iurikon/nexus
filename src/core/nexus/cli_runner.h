@@ -13,6 +13,7 @@ std::optional<Secret> find_secret(const HostEnv&, std::string_view name);
 std::string redact(std::string text, const std::vector<std::string>& secrets);
 
 std::vector<ProviderStatus> discover_providers(const Config&, const HostEnv&);
+bool program_on_path(const HostEnv&, std::string_view name, const std::filesystem::path& exe);
 std::map<std::string, std::string> child_environment(const Config&, std::string_view provider,
                                                      const HostEnv&);
 enum class PermissionChannel { host, refuse };

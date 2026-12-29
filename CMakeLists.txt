@@ -132,6 +132,8 @@ add_executable(nexus WIN32
   src/app/provider_marks_font.h
   src/app/row_heights.cpp
   src/app/row_heights.h
+  src/app/setup_view.cpp
+  src/app/setup_view.h
   src/app/source_control_view.cpp
   src/app/source_control_view.h
   src/app/sprite_store.cpp

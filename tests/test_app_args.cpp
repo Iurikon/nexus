@@ -202,3 +202,38 @@ TEST_CASE("multi-root A21 demo screenshots accept a valueless flag") {
   CHECK(parse_args({"--demo", "--screenshot", "a.png", "--multi-root", "3"}).error ==
         "Unknown option: 3");
 }
+
+// docs/design/first-run-setup.md, section 1.
+TEST_CASE("first-run setup: --setup defaults false and works alone or with --demo and --screenshot") {
+  CHECK_FALSE(parse_args({}).setup);
+
+  const AppArgs alone = parse_args({"--setup"});
+  CHECK(alone.error.empty());
+  CHECK(alone.setup);
+  CHECK_FALSE(alone.demo);
+  CHECK(alone.screenshot.empty());
+
+  const AppArgs with_demo = parse_args({"--demo", "--setup"});
+  CHECK(with_demo.error.empty());
+  CHECK(with_demo.setup);
+  CHECK(with_demo.demo);
+
+  const AppArgs demo_after = parse_args({"--setup", "--demo"});
+  CHECK(demo_after.error.empty());
+  CHECK(demo_after.setup);
+  CHECK(demo_after.demo);
+
+  const AppArgs with_shot = parse_args({"--setup", "--screenshot", "out.png"});
+  CHECK(with_shot.error.empty());
+  CHECK(with_shot.setup);
+  CHECK_FALSE(with_shot.demo);
+  CHECK(with_shot.screenshot == "out.png");
+
+  const AppArgs all = parse_args({"--demo", "--setup", "--screenshot", "out.png"});
+  CHECK(all.error.empty());
+  CHECK(all.setup);
+  CHECK(all.demo);
+  CHECK(all.screenshot == "out.png");
+
+  CHECK(parse_args({"--setup", "extra"}).error == "Unknown option: extra");
+}

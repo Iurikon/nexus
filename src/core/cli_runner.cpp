@@ -201,6 +201,7 @@ ResolvedProvider resolve_provider(const ProviderConfig& config, const HostEnv& h
   status.id = config.id;
   status.label = config.label;
   if (!config.enabled) {
+    status.problem = ProviderProblem::off;
     status.reason = "Disabled in settings";
     return resolved;
   }
@@ -218,8 +219,12 @@ ResolvedProvider resolve_provider(const ProviderConfig& config, const HostEnv& h
   } else if (!claude && (!config.base_url.empty() || !config.api_key_env.empty())) {
     status.reason = "Codex providers cannot use base_url or api_key_env";
   }
-  if (!status.reason.empty()) return resolved;
+  if (!status.reason.empty()) {
+    status.problem = ProviderProblem::settings;
+    return resolved;
+  }
 
+  status.problem = ProviderProblem::program_missing;
   if (!config.exe.empty()) {
     auto candidate = path_from_utf8(config.exe);
 #ifdef _WIN32
@@ -253,6 +258,15 @@ ResolvedProvider resolve_provider(const ProviderConfig& config, const HostEnv& h
     status.exe = find_in_path(host, claude ? "claude" : "codex");
     if (status.exe.empty()) status.exe = find_extension(host, config.kind);
     if (!claude && status.exe.empty()) status.exe = find_local_codex(host);
+#ifdef _WIN32
+    if (status.exe.empty()) {
+      fs::path candidate;
+      if (claude && !host.home.empty()) candidate = host.home / ".local/bin/claude.exe";
+      if (!claude && !host.local_app_data.empty())
+        candidate = host.local_app_data / "Programs/OpenAI/Codex/bin/codex.exe";
+      if (!candidate.empty() && is_program(candidate)) status.exe = std::move(candidate);
+    }
+#endif
     if (status.exe.empty()) {
       status.reason = claude ? "Claude CLI not found" : "Codex CLI not found";
       return resolved;
@@ -261,12 +275,14 @@ ResolvedProvider resolve_provider(const ProviderConfig& config, const HostEnv& h
   if (!config.api_key_env.empty()) {
     resolved.key = find_secret(host, config.api_key_env);
     if (!resolved.key) {
+      status.problem = ProviderProblem::key_missing;
       status.reason = "No API key: set " + config.api_key_env;
       return resolved;
     }
     status.key_source = resolved.key->source;
   }
   status.available = true;
+  status.problem = ProviderProblem::none;
   return resolved;
 }
 
@@ -401,6 +417,11 @@ AccountMeter account_meter(const ProviderConfig& provider) {
 bool reads_usage(AccountMeter meter) {
   return meter == AccountMeter::codex_limits || meter == AccountMeter::antigravity_limits ||
          meter == AccountMeter::deepseek_balance;
+}
+
+bool program_on_path(const HostEnv& host, std::string_view name, const fs::path& exe) {
+  std::error_code error;
+  return fs::equivalent(find_in_path(host, name), exe, error);
 }
 
 std::vector<ProviderStatus> discover_providers(const Config& config, const HostEnv& host) {

@@ -62,6 +62,10 @@ AppArgs parse_args(const std::vector<std::string>& args) {
       result.demo = true;
       continue;
     }
+    if (option == "--setup") {
+      result.setup = true;
+      continue;
+    }
     if (option == "--version") {
       result.version = true;
       continue;
