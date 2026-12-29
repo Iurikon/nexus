@@ -106,4 +106,4 @@ See [docs/RELEASING.md](docs/RELEASING.md) for how release builds and packages a
 
 ## Licence
 
-Nexus is released under the [MIT License](LICENSE).
+Nexus is released under the [MIT License](LICENSE). The libraries and fonts it contains are listed in [THIRD-PARTY-LICENSES.txt](THIRD-PARTY-LICENSES.txt).

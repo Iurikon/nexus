@@ -634,10 +634,9 @@ class WorkflowContractTests(unittest.TestCase):
             lambda s: re.search(r"scripts/package_release\.py\s+macos\b", s),
             "macos package step",
         )
-        self.assertRegex(mac_step, r"--license\s+LICENSE\b")
+        self.assertRegex(mac_step, r"--license\s+LICENSE\s+--notices\s+THIRD-PARTY-LICENSES\.txt\b")
         text = (REPO_ROOT / "cmake" / "packaging.cmake").read_text(encoding="utf-8")
         for destination in (
-            r"share/licenses/nexus\)",
             r"share/doc/nexus RENAME copyright\)",
         ):
             self.assertRegex(
@@ -645,6 +644,33 @@ class WorkflowContractTests(unittest.TestCase):
                 r'install\(FILES "\$\{PROJECT_SOURCE_DIR\}/LICENSE"\s+DESTINATION '
                 + destination,
             )
+        self.assertRegex(
+            text,
+            r'install\(FILES "\$\{PROJECT_SOURCE_DIR\}/LICENSE"\s+'
+            r'"\$\{PROJECT_SOURCE_DIR\}/THIRD-PARTY-LICENSES\.txt"\s+'
+            r"DESTINATION share/licenses/nexus\)",
+        )
+
+    def test_third_party_licenses_match_the_pinned_libraries(self):
+        cmake = (REPO_ROOT / "cmake" / "dependencies.cmake").read_text(encoding="utf-8")
+        notices = (REPO_ROOT / "THIRD-PARTY-LICENSES.txt").read_text(encoding="utf-8")
+        titles = {
+            "raylib": "raylib",
+            "imgui": "Dear ImGui",
+            "rlimgui": "rlImGui",
+            "json": "JSON for Modern C++",
+        }
+        pinned = dict(re.findall(r'nexus_declare\((\w+)\s+"([^"]+)"', cmake))
+        # doctest is only in the tests, which are not shipped.
+        self.assertEqual(set(pinned), set(titles) | {"doctest"})
+        for name, title in titles.items():
+            with self.subTest(library=name):
+                version = re.search(r"[0-9a-f]{40}|\d+(?:\.\d+)+", pinned[name])
+                self.assertIsNotNone(version)
+                self.assertRegex(
+                    notices,
+                    rf"(?m)^{re.escape(title)} {re.escape(version.group(0))}(?: |$)",
+                )
 
     # -- Windows static MSVC runtime & package step ------------------------
 
@@ -724,7 +750,7 @@ class WorkflowContractTests(unittest.TestCase):
         self.assertRegex(pkg_step, r"--assets\s+assets/floor\b")
         self.assertRegex(pkg_step, r"--themes\s+assets/themes\b")
         self.assertRegex(pkg_step, r"--readme\s+packaging/README\.txt\b")
-        self.assertRegex(pkg_step, r"--license\s+LICENSE\b")
+        self.assertRegex(pkg_step, r"--license\s+LICENSE\s+--notices\s+THIRD-PARTY-LICENSES\.txt\b")
         self.assertRegex(pkg_step, r"--out\s+dist\b")
 
         i_upload, upload = self.find_step(

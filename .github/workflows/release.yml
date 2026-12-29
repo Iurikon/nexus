@@ -84,7 +84,7 @@ jobs:
         continue-on-error: true
         run: ctest --test-dir build -C Release --output-on-failure --no-tests=error
       - name: Package
-        run: python scripts/package_release.py windows --exe build/Release/nexus.exe --assets assets/floor --themes assets/themes --readme packaging/README.txt --license LICENSE --out dist
+        run: python scripts/package_release.py windows --exe build/Release/nexus.exe --assets assets/floor --themes assets/themes --readme packaging/README.txt --license LICENSE --notices THIRD-PARTY-LICENSES.txt --out dist
       - uses: actions/upload-artifact@v7
         with:
           name: nexus-windows
@@ -125,7 +125,7 @@ jobs:
           codesign --verify --deep --strict stage/Nexus.app
           test "$(stage/Nexus.app/Contents/MacOS/nexus --version)" = "nexus $VERSION"
       - name: Package
-        run: python3 scripts/package_release.py macos --app stage/Nexus.app --arch "$ARCH" --readme packaging/README-macos.txt --license LICENSE --out dist
+        run: python3 scripts/package_release.py macos --app stage/Nexus.app --arch "$ARCH" --readme packaging/README-macos.txt --license LICENSE --notices THIRD-PARTY-LICENSES.txt --out dist
       - uses: actions/upload-artifact@v7
         with:
           name: nexus-macos-${{ matrix.arch }}

@@ -27,7 +27,8 @@ install(DIRECTORY "${PROJECT_SOURCE_DIR}/assets/floor" "${PROJECT_SOURCE_DIR}/as
 install(FILES "${PROJECT_SOURCE_DIR}/packaging/README-linux.txt"
   DESTINATION share/doc/nexus RENAME README.txt)
 # Arch and Fedora look for the licence in share/licenses, Debian in share/doc.
-install(FILES "${PROJECT_SOURCE_DIR}/LICENSE" DESTINATION share/licenses/nexus)
+install(FILES "${PROJECT_SOURCE_DIR}/LICENSE"
+  "${PROJECT_SOURCE_DIR}/THIRD-PARTY-LICENSES.txt" DESTINATION share/licenses/nexus)
 install(FILES "${PROJECT_SOURCE_DIR}/LICENSE" DESTINATION share/doc/nexus RENAME copyright)
 install(FILES "${PROJECT_SOURCE_DIR}/packaging/linux/nexus.desktop"
   DESTINATION share/applications)

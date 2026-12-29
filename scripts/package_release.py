@@ -17,6 +17,7 @@ from pathlib import Path
 
 WIN_ZIP_NAME = "nexus-windows-x64.zip"
 EXE_NAME = "nexus.exe"
+NOTICES_NAME = "THIRD-PARTY-LICENSES.txt"
 SUMS_NAME = "SHA256SUMS.txt"
 ZIP_EPOCH = (1980, 1, 1, 0, 0, 0)
 WIN_ZIP_ATTR = 0o644 << 16
@@ -119,6 +120,7 @@ def package_windows(
     themes_dir: Path | str,
     readme: Path | str,
     license_file: Path | str,
+    notices: Path | str,
     out_dir: Path | str,
 ) -> None:
     """Validate inputs, clean out_dir, and write nexus.exe and nexus-windows-x64.zip."""
@@ -127,6 +129,7 @@ def package_windows(
     themes_path = Path(themes_dir)
     readme_path = Path(readme)
     license_path = Path(license_file)
+    notices_path = Path(notices)
     out_path = Path(out_dir)
 
     if not exe_path.is_file():
@@ -151,14 +154,27 @@ def package_windows(
         raise PackageError(f"license not found: {license_path}")
     if license_path.stat().st_size == 0:
         raise PackageError(f"license is empty: {license_path}")
+    if not notices_path.is_file():
+        raise PackageError(f"notices not found: {notices_path}")
+    if notices_path.stat().st_size == 0:
+        raise PackageError(f"notices is empty: {notices_path}")
     _validate_out_dir(
-        out_path, [exe_path, assets_path, themes_path, readme_path, license_path]
+        out_path,
+        [
+            exe_path,
+            assets_path,
+            themes_path,
+            readme_path,
+            license_path,
+            notices_path,
+        ],
     )
 
     exe_bytes = exe_path.read_bytes()
     entries: list[tuple[str, bytes, int]] = [
         ("LICENSE.txt", license_path.read_bytes(), WIN_ZIP_ATTR),
         ("README.txt", readme_path.read_bytes(), WIN_ZIP_ATTR),
+        (NOTICES_NAME, notices_path.read_bytes(), WIN_ZIP_ATTR),
         *((name, path.read_bytes(), WIN_ZIP_ATTR) for name, path in floor_files),
         *((name, path.read_bytes(), WIN_ZIP_ATTR) for name, path in theme_files),
         (EXE_NAME, exe_bytes, WIN_ZIP_ATTR),
@@ -175,6 +191,7 @@ def package_macos(
     arch: str,
     readme: Path | str,
     license_file: Path | str,
+    notices: Path | str,
     out_dir: Path | str,
 ) -> None:
     """Validate a macOS .app bundle, clean out_dir, and write nexus-macos-<arch>.zip."""
@@ -183,6 +200,7 @@ def package_macos(
     app_path = Path(app)
     readme_path = Path(readme)
     license_path = Path(license_file)
+    notices_path = Path(notices)
     out_path = Path(out_dir)
 
     if app_path.is_symlink():
@@ -210,11 +228,16 @@ def package_macos(
         raise PackageError(f"license not found: {license_path}")
     if license_path.stat().st_size == 0:
         raise PackageError(f"license is empty: {license_path}")
-    _validate_out_dir(out_path, [app_path, readme_path, license_path])
+    if not notices_path.is_file():
+        raise PackageError(f"notices not found: {notices_path}")
+    if notices_path.stat().st_size == 0:
+        raise PackageError(f"notices is empty: {notices_path}")
+    _validate_out_dir(out_path, [app_path, readme_path, license_path, notices_path])
 
     entries: list[tuple[str, bytes, int]] = [
         ("LICENSE.txt", license_path.read_bytes(), MAC_FILE_ATTR),
         ("README.txt", readme_path.read_bytes(), MAC_FILE_ATTR),
+        (NOTICES_NAME, notices_path.read_bytes(), MAC_FILE_ATTR),
     ]
     for archive_name, src in bundle_files:
         attr = (
@@ -296,6 +319,9 @@ def _build_parser() -> argparse.ArgumentParser:
         "--readme", required=True, help="path to the packaged README source"
     )
     p_win.add_argument("--license", required=True, help="path to the LICENSE file")
+    p_win.add_argument(
+        "--notices", required=True, help="path to THIRD-PARTY-LICENSES.txt"
+    )
     p_win.add_argument("--out", required=True, help="output directory")
 
     p_mac = sub.add_parser("macos", help="package a macOS Nexus.app bundle")
@@ -310,6 +336,9 @@ def _build_parser() -> argparse.ArgumentParser:
         "--readme", required=True, help="path to the packaged README source"
     )
     p_mac.add_argument("--license", required=True, help="path to the LICENSE file")
+    p_mac.add_argument(
+        "--notices", required=True, help="path to THIRD-PARTY-LICENSES.txt"
+    )
     p_mac.add_argument("--out", required=True, help="output directory")
 
     p_col = sub.add_parser(
@@ -339,13 +368,19 @@ def main(argv: list[str] | None = None) -> int:
                 args.themes,
                 args.readme,
                 args.license,
+                args.notices,
                 args.out,
             )
             print(f"packaged {args.out}/{WIN_ZIP_NAME}")
             return 0
         if args.command == "macos":
             package_macos(
-                args.app, args.arch, args.readme, args.license, args.out
+                args.app,
+                args.arch,
+                args.readme,
+                args.license,
+                args.notices,
+                args.out,
             )
             print(f"packaged {args.out}/nexus-macos-{args.arch}.zip")
             return 0

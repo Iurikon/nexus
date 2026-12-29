@@ -20,6 +20,7 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = REPO_ROOT / "scripts" / "package_release.py"
 LICENSE = REPO_ROOT / "LICENSE"
+NOTICES = REPO_ROOT / "THIRD-PARTY-LICENSES.txt"
 ZIP_EPOCH = (1980, 1, 1, 0, 0, 0)
 EXPECTED_WIN_ZIP_ATTR = 0o644 << 16
 EXPECTED_MAC_FILE_ATTR = 0o100644 << 16
@@ -32,7 +33,15 @@ def write_bytes(path: Path, data: bytes) -> Path:
     return path
 
 
-def win_args(exe=None, assets=None, themes=None, readme=None, out=None, license=LICENSE):
+def win_args(
+    exe=None,
+    assets=None,
+    themes=None,
+    readme=None,
+    out=None,
+    license=LICENSE,
+    notices=NOTICES,
+):
     args = ["windows"]
     for flag, value in (
         ("--exe", exe),
@@ -40,6 +49,7 @@ def win_args(exe=None, assets=None, themes=None, readme=None, out=None, license=
         ("--themes", themes),
         ("--readme", readme),
         ("--license", license),
+        ("--notices", notices),
         ("--out", out),
     ):
         if value is not None:
@@ -309,6 +319,8 @@ class PackageReleaseTests(unittest.TestCase):
                 "arm64",
                 "--license",
                 LICENSE,
+                "--notices",
+                NOTICES,
                 "--readme",
                 readme_a,
                 "--out",
@@ -322,6 +334,8 @@ class PackageReleaseTests(unittest.TestCase):
                 "arm64",
                 "--license",
                 LICENSE,
+                "--notices",
+                NOTICES,
                 "--readme",
                 readme_b,
                 "--out",
@@ -344,9 +358,11 @@ class PackageReleaseTests(unittest.TestCase):
                         "Nexus.app/Contents/MacOS/nexus",
                         "Nexus.app/Contents/Resources/assets/floor/manifest.json",
                         "README.txt",
+                        "THIRD-PARTY-LICENSES.txt",
                     ],
                 )
                 self.assertEqual(zf.read("LICENSE.txt"), LICENSE.read_bytes())
+                self.assertEqual(zf.read(NOTICES.name), NOTICES.read_bytes())
                 for info in zf.infolist():
                     self.assertEqual(info.date_time, ZIP_EPOCH)
                     self.assertEqual(info.create_system, 3)
@@ -371,6 +387,8 @@ class PackageReleaseTests(unittest.TestCase):
                 "x64",
                 "--license",
                 LICENSE,
+                "--notices",
+                NOTICES,
                 "--readme",
                 readme_a,
                 "--out",
@@ -396,6 +414,8 @@ class PackageReleaseTests(unittest.TestCase):
                 "arm64",
                 "--license",
                 LICENSE,
+                "--notices",
+                NOTICES,
                 "--readme",
                 readme,
                 "--out",
@@ -418,6 +438,8 @@ class PackageReleaseTests(unittest.TestCase):
                 "arm64",
                 "--license",
                 LICENSE,
+                "--notices",
+                NOTICES,
                 "--readme",
                 readme,
                 "--out",
@@ -443,6 +465,8 @@ class PackageReleaseTests(unittest.TestCase):
                 "arm64",
                 "--license",
                 LICENSE,
+                "--notices",
+                NOTICES,
                 "--readme",
                 readme,
                 "--out",
@@ -477,6 +501,7 @@ class PackageReleaseTests(unittest.TestCase):
                     [
                         "LICENSE.txt",
                         "README.txt",
+                        "THIRD-PARTY-LICENSES.txt",
                         "assets/floor/manifest.json",
                         "assets/floor/sub/tile.png",
                         "assets/themes/nerazim/a.png",
@@ -484,6 +509,7 @@ class PackageReleaseTests(unittest.TestCase):
                     ],
                 )
                 self.assertEqual(zf.read("LICENSE.txt"), LICENSE.read_bytes())
+                self.assertEqual(zf.read(NOTICES.name), NOTICES.read_bytes())
                 self.assertEqual(zf.read("README.txt"), b"The Nexus\n")
                 self.assertEqual(zf.read("assets/floor/manifest.json"), b"{}")
                 self.assertEqual(zf.read("assets/floor/sub/tile.png"), b"PNG")
@@ -621,26 +647,30 @@ class PackageReleaseTests(unittest.TestCase):
             )
             self.assertFalse(out_r.exists())
 
-    def test_missing_or_empty_license_is_rejected(self):
+    def test_missing_or_empty_license_or_notices_is_rejected(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             exe, assets, themes, readme, out = self.make_valid_win_inputs(
                 root, create_out=False
             )
             app = self.make_valid_mac_bundle(root)
-            for license_path, problem in (
-                (root / "no-license", "not found"),
-                (write_bytes(root / "empty-license", b""), "is empty"),
+            missing = root / "missing.txt"
+            empty = write_bytes(root / "empty.txt", b"")
+            for what, license_path, notices, problem in (
+                ("license", missing, NOTICES, f"not found: {missing}"),
+                ("license", empty, NOTICES, f"is empty: {empty}"),
+                ("notices", LICENSE, missing, f"not found: {missing}"),
+                ("notices", LICENSE, empty, f"is empty: {empty}"),
             ):
                 for args in (
-                    win_args(exe, assets, themes, readme, out, license_path),
+                    win_args(exe, assets, themes, readme, out, license_path, notices),
                     ["macos", "--app", app, "--arch", "arm64", "--readme", readme,
-                     "--license", license_path, "--out", out],
+                     "--license", license_path, "--notices", notices, "--out", out],
                 ):
-                    with self.subTest(command=args[0], problem=problem):
+                    with self.subTest(command=args[0], what=what, problem=problem):
                         proc = self.run_packager(*args)
                         self.assert_validation_failure(
-                            proc, f"error: license {problem}: {license_path}"
+                            proc, f"error: {what} {problem}"
                         )
                         self.assertFalse(out.exists())
 
@@ -806,6 +836,10 @@ class PackageReleaseTests(unittest.TestCase):
                 (
                     "missing --license",
                     win_args(exe, assets, themes, readme, out, None),
+                ),
+                (
+                    "missing --notices",
+                    win_args(exe, assets, themes, readme, out, notices=None),
                 ),
             ):
                 with self.subTest(case=label):
