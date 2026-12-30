@@ -5,11 +5,13 @@
 #include <algorithm>
 #include <memory>
 #include <string>
+#include <utility>
 
 namespace nexus {
 namespace {
 
 struct Body {
+  std::size_t limit;
   std::string text;
   bool too_long = false;
 };
@@ -17,26 +19,31 @@ struct Body {
 std::size_t receive(char* bytes, std::size_t size, std::size_t count, void* target) {
   auto& body = *static_cast<Body*>(target);
   const std::size_t length = size * count;
-  if (length > balance_limit - body.text.size()) {
+  if (length > body.limit - body.text.size()) {
     body.too_long = true;
     return 0;   // ends the transfer
   }
-  body.text.append(bytes, length);
+  try {
+    body.text.append(bytes, length);
+  } catch (...) {
+    return 0;
+  }
   return length;
 }
 
-}  // namespace
+enum class Endpoint { balance, latest_release };
 
-HttpReply deepseek_http_get(std::string_view url, std::string_view bearer, std::stop_token stop) {
-  if (url != balance_url || bearer.empty() ||
-      std::ranges::any_of(bearer, [](unsigned char ch) { return ch <= 32 || ch >= 127; }))
-    return {};
+HttpReply https_get(Endpoint endpoint, std::string_view bearer, std::stop_token stop) {
   static const bool ready = curl_global_init(CURL_GLOBAL_DEFAULT) == CURLE_OK;
   if (!ready || stop.stop_requested()) return {};
-  Body body;
+  const bool balance = endpoint == Endpoint::balance;
+  Body body{balance ? balance_limit : release_limit, {}};
+  const char* const address = balance ? balance_url.data()
+                                     : "https://api.github.com/repos/Iurikon/nexus/releases/latest";
+  const std::string header = balance ? "Authorization: Bearer " + std::string(bearer)
+                                     : "Accept: application/vnd.github+json";
   const std::unique_ptr<curl_slist, void (*)(curl_slist*)> headers(
-      curl_slist_append(nullptr, ("Authorization: Bearer " + std::string(bearer)).c_str()),
-      curl_slist_free_all);
+      curl_slist_append(nullptr, header.c_str()), curl_slist_free_all);
   const std::unique_ptr<CURL, void (*)(CURL*)> request(curl_easy_init(), curl_easy_cleanup);
   const std::unique_ptr<CURLM, void (*)(CURLM*)> multi(curl_multi_init(),
                                                        [](CURLM* all) { curl_multi_cleanup(all); });
@@ -44,9 +51,8 @@ HttpReply deepseek_http_get(std::string_view url, std::string_view bearer, std::
   const auto set = [&](CURLoption option, auto value) {
     return curl_easy_setopt(request.get(), option, value) == CURLE_OK;
   };
-  const std::string address(balance_url);
   // Every one of them must be accepted: a missing one could show the key to others.
-  if (!set(CURLOPT_URL, address.c_str()) ||
+  if (!set(CURLOPT_URL, address) ||
 #if LIBCURL_VERSION_NUM >= 0x075500
       !set(CURLOPT_PROTOCOLS_STR, "https") ||
 #else
@@ -84,6 +90,19 @@ HttpReply deepseek_http_get(std::string_view url, std::string_view bearer, std::
   if (status != 200) return {static_cast<int>(status), {}};
   if (done->data.result != CURLE_OK || body.too_long) return {};
   return {200, std::move(body.text)};
+}
+
+}  // namespace
+
+HttpReply deepseek_http_get(std::string_view url, std::string_view bearer, std::stop_token stop) {
+  if (url != balance_url || bearer.empty() ||
+      std::ranges::any_of(bearer, [](unsigned char ch) { return ch <= 32 || ch >= 127; }))
+    return {};
+  return https_get(Endpoint::balance, bearer, stop);
+}
+
+HttpReply fetch_latest_release(std::stop_token stop) {
+  return https_get(Endpoint::latest_release, {}, stop);
 }
 
 }  // namespace nexus

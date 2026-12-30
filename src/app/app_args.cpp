@@ -66,6 +66,10 @@ AppArgs parse_args(const std::vector<std::string>& args) {
       result.setup = true;
       continue;
     }
+    if (option == "--update") {
+      result.update = true;
+      continue;
+    }
     if (option == "--version") {
       result.version = true;
       continue;

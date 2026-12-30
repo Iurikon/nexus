@@ -237,3 +237,19 @@ TEST_CASE("first-run setup: --setup defaults false and works alone or with --dem
 
   CHECK(parse_args({"--setup", "extra"}).error == "Unknown option: extra");
 }
+
+// docs/design/update-check.md, section 3.
+TEST_CASE("update: --update is a valueless demo helper") {
+  CHECK_FALSE(parse_args({}).update);
+  for (const auto& args : {parse_args({"--demo", "--update"}),
+                           parse_args({"--update", "--demo", "--screenshot", "out.png"})}) {
+    CHECK(args.error.empty());
+    CHECK(args.demo);
+    CHECK(args.update);
+  }
+  const AppArgs alone = parse_args({"--update"});
+  CHECK(alone.error.empty());
+  CHECK_FALSE(alone.demo);
+  CHECK(alone.update);  // the app only uses the fixture in demo mode
+  CHECK(parse_args({"--update", "extra"}).error == "Unknown option: extra");
+}

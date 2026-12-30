@@ -12,6 +12,7 @@
 #include <imgui.h>
 #include <imgui_internal.h>
 #include <misc/cpp/imgui_stdlib.h>
+#include <raylib.h>
 
 #include <app/agent_windows.h>
 #include <app/chrome.h>
@@ -403,7 +404,10 @@ void draw_report(const RunState& run, const Report& report) {
 }  // namespace
 
 Panels::Panels(SessionOptions options, FloorView& floor, void* window, const AppArgs& args)
-    : options_(std::move(options)), floor_(floor), window_(window), demo_(args.demo) {
+    : options_(std::move(options)), floor_(floor), window_(window), demo_(args.demo),
+      update_demo_(demo_ && args.update), can_check_updates_(!demo_ && args.screenshot.empty()),
+      version_(update_demo_ ? "0.0.4" : app_version()), update_check_(version_),
+      launch_check_(can_check_updates_ && version_ != "0.0.0") {
   options_.hub = std::make_shared<SessionHub>();
   office_ = &add_office({options_.workspace, {}, {}}, std::nullopt);
   office_->selected = args.select;
@@ -476,6 +480,8 @@ void Panels::open_demo_office(std::int64_t opened_ms) {
 }
 
 void Panels::update() {
+  if (std::exchange(launch_check_, false)) update_check_.start();
+  update_check_.poll();
   if (setup_) setup_->update();
   for (const auto& office : offices_) office->session->update();
   for (LeavingOffice& office : leaving_) {
@@ -988,7 +994,7 @@ static float menu_item_width(const char* label) {
 }
 
 // The menu bar is shared, so it is outside the ids of the office.
-void Panels::office_menu() {
+void Panels::office_menu(float right) {
   const bool modal = command_modal_active();
   if (!several()) {
     office_tab_scroll_ = 0;
@@ -1000,7 +1006,8 @@ void Panels::office_menu() {
   const float count = static_cast<float>(ordered.size());
   const float min_tab = px(60);
   const float min_total = count * min_tab + (count - 1) * gap;
-  const float avail = ImGui::GetContentRegionAvail().x - px(12);
+  const float avail = std::min(ImGui::GetContentRegionAvail().x,
+                               right - ImGui::GetCursorScreenPos().x) - px(12);
   ImGui::SetCursorPosX(ImGui::GetCursorPosX() + px(8));
   ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(gap, ImGui::GetStyle().ItemSpacing.y));
 
@@ -1025,7 +1032,7 @@ void Panels::office_menu() {
   if (avail < min_scroll_w) {
     ImGui::PopStyleVar();
     ImGui::BeginDisabled(modal);
-    const float menu_avail = ImGui::GetCurrentWindow()->ClipRect.Max.x - ImGui::GetCursorScreenPos().x;
+    const float menu_avail = right - ImGui::GetCursorScreenPos().x;
     const char* const label = menu_avail >= menu_item_width("Offices")
                                   ? "Offices###offices"
                                   : ICON_FA_ELLIPSIS "###offices";
@@ -1168,6 +1175,53 @@ bool Panels::office_tab(const Office& office, float width) {
   return acted;
 }
 
+const UpdateStatus& Panels::update_status() const {
+  if (update_demo_) {
+    static const UpdateStatus sample = read_update("0.0.4", {200, R"({"tag_name":"v0.0.5"})"});
+    return sample;
+  }
+  return update_check_.status();
+}
+
+void Panels::version_item(const std::string& label, float x, float y, float width, bool available) {
+  const float height = ImGui::GetFrameHeight();
+  ImGui::SetCursorScreenPos({x, y});
+  ImGui::BeginDisabled(command_modal_active());
+  const bool clicked = ImGui::InvisibleButton("##version", {width, height}, ImGuiButtonFlags_EnableNav);
+  const bool hot = ImGui::IsItemHovered() || (ImGui::IsItemFocused() && ImGui::GetIO().NavVisible);
+  const ImVec2 min = ImGui::GetItemRectMin(), max = ImGui::GetItemRectMax();
+  const auto tint = available ? (hot ? cyan_core : cyan) : (hot ? ivory : ivory_shade);
+  ImGui::GetWindowDrawList()->AddText(fonts().text, px(kSmallSize),
+                                     {min.x + px(6), min.y + (height - px(kSmallSize)) / 2},
+                                     ImGui::GetColorU32(rgba(tint)), label.c_str());
+  if (!available) {
+    ImGui::SetItemTooltip("%s", version_ == "0.0.0" ? "Local development build"
+                                                    : ("Nexus " + version_).c_str());
+    if (clicked) focus_settings_ = true;
+  } else if (clicked) {
+    ImGui::OpenPopup("##update");
+  }
+  ImGui::EndDisabled();
+  if (!available) return;
+
+  ImGui::SetNextWindowPos(max, ImGuiCond_Appearing, {1, 0});
+  if (ImGui::BeginPopup("##update")) {
+    const UpdateStatus& status = update_status();
+    small_text(cyan, "Nexus " + status.latest + " is available");
+    small_text(ivory_shade, "You have " + version_ + ".");
+    if (cut_button("Open download page", ButtonKind::normal)) {
+      OpenURL(status.url.c_str());
+      ImGui::CloseCurrentPopup();
+    }
+    ImGui::SameLine();
+    if (cut_button("Later", ButtonKind::normal)) {
+      update_dismissed_ = true;
+      ImGui::CloseCurrentPopup();
+    }
+    ImGui::EndPopup();
+  }
+}
+
 void Panels::floor_panel() {
   ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
   ImGui::PushStyleColor(ImGuiCol_WindowBg, rgba(void_blue));
@@ -1193,13 +1247,25 @@ void Panels::floor_panel() {
         workspace_menu();
         new_office_item();
       };
-      const float menu_avail = ImGui::GetCurrentWindow()->ClipRect.Max.x - ImGui::GetCursorScreenPos().x;
+      const float right = ImGui::GetCurrentWindow()->ClipRect.Max.x;
+      const ImVec2 start = ImGui::GetCursorScreenPos();
+      const float menu_avail = right - start.x;
       const float fixed_width = menu_item_width("Windows") + menu_item_width("View") +
                                 menu_item_width("Workspace") + menu_item_width("New office");
       const float offices_width = several() ? px(8) + menu_item_width(ICON_FA_ELLIPSIS) : 0;
+      const bool available = update_status().state == UpdateState::available && !update_dismissed_;
+      const std::string label = available ? "Update " + update_status().latest :
+                                version_ == "0.0.0" ? "dev" : "v" + version_;
+      ImGui::PushFont(fonts().text, kSmallSize);
+      const float version_width = std::ceil(ImGui::CalcTextSize(label.c_str()).x) + px(12);
+      ImGui::PopFont();
+      const float version_x = std::floor(right - version_width);
+      const float version_left = version_x - px(4);
+      bool show_version;
       if (menu_avail >= fixed_width + offices_width) {
         fixed_items();
-        office_menu();
+        show_version = version_left - ImGui::GetCursorScreenPos().x >= offices_width;
+        office_menu(show_version ? version_left : right);
       } else {
         const bool icon_only = menu_avail < menu_item_width("Menu");
         if (icon_only) ImGui::PushStyleVarX(ImGuiStyleVar_ItemSpacing, 0);
@@ -1217,7 +1283,9 @@ void Panels::floor_panel() {
         } else if (ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip)) {
           ImGui::SetTooltip("Floor menu");
         }
+        show_version = ImGui::GetCursorScreenPos().x <= version_left;
       }
+      if (show_version) version_item(label, version_x, start.y, version_width, available);
       ImGui::EndMenuBar();
     }
     ImGui::PopStyleColor(2);
@@ -3028,6 +3096,7 @@ void Panels::entry(const AgentState& agent, const TranscriptEntry& item, std::si
 // --- Settings ----------------------------------------------------------------------
 
 void Panels::settings_panel() {
+  if (std::exchange(focus_settings_, false)) ImGui::SetNextWindowFocus();
   if (begin_panel("Settings")) {
     const OfficeIds ids(office_->slot);
     settings();
@@ -3044,6 +3113,37 @@ void Panels::setup_button() {
   ImGui::BeginDisabled(command_modal_active());
   if (cut_button("Setup guide", ButtonKind::normal)) setup_.emplace(session().config(), options_);
   ImGui::EndDisabled();
+}
+
+void Panels::about() {
+  section("ABOUT");
+  small_text(ivory_shade, version_ == "0.0.0" ? "Development build" : "Version " + version_);
+  const UpdateStatus& status = update_status();
+  const bool checking = status.state == UpdateState::checking;
+  ImGui::BeginDisabled(checking || !can_check_updates_);
+  const bool check = cut_button(checking ? "Checking..." : "Check for updates", ButtonKind::normal);
+  ImGui::EndDisabled();
+  if (check) {
+    manual_update_ = true;
+    update_dismissed_ = false;
+    update_check_.start();
+  }
+  switch (status.state) {
+    case UpdateState::idle:
+    case UpdateState::checking: break;
+    case UpdateState::current: small_text(ivory_shade, "You have the latest version."); break;
+    case UpdateState::available:
+    case UpdateState::local_build:
+      small_text(ivory_shade, status.state == UpdateState::available
+                                ? "Nexus " + status.latest + " is available."
+                                : "The latest release is " + status.latest + ". This is a development build.",
+                 true);
+      if (cut_button("Open download page", ButtonKind::normal)) OpenURL(status.url.c_str());
+      break;
+    case UpdateState::failed:
+      if (manual_update_) small_text(palette::error, status.error, true);
+      break;
+  }
 }
 
 void Panels::settings() {
@@ -3153,8 +3253,7 @@ void Panels::settings() {
 
   section("WINDOW");
   if (cut_button("Reset panel layout", ButtonKind::normal)) reset_layout_ = true;
-  const std::string version = app_version();
-  small_text(ivory_shade, version == "0.0.0" ? "Development build" : "Version " + version);
+  about();
   ImGui::EndChild();
 
   const bool changed = !same_settings(draft_, session().config());

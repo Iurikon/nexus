@@ -4,6 +4,8 @@ The Nexus runs external coding CLIs that you already have an account for. You on
 
 The setup screen shows what is ready and gives you each command to copy. This page has the same steps with more detail.
 
+A release build asks GitHub at launch whether a newer version exists.
+
 ![The setup screen listing each provider, its state and the commands to run](images/setup.png)
 
 On Windows, paste the commands below into PowerShell (open the Start menu and type `PowerShell`). On macOS and Linux, paste them into Terminal.

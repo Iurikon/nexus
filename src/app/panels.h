@@ -16,6 +16,7 @@
 #include <app/retire.h>
 #include <app/setup_view.h>
 #include <nexus/session.h>
+#include <nexus/update.h>
 
 namespace nexus::app {
 
@@ -76,9 +77,12 @@ class Panels {
   void recent_menu(const std::string& blocked);
   bool begin_office_menu(const char* label) const;
   void office_popup_tabs();
-  void office_menu();
+  void office_menu(float right);
   bool office_tab(const Office&, float width);
   void office_notice(unsigned dockspace);
+  void version_item(const std::string& label, float x, float y, float width, bool available);
+  const UpdateStatus& update_status() const;
+  void about();
 
 
   void dock_layout(unsigned dockspace);
@@ -199,6 +203,14 @@ class Panels {
   EditorTabState editor_state_;
   EditorTabState source_control_state_;
   bool demo_ = false;
+  bool update_demo_;
+  bool can_check_updates_;
+  std::string version_;
+  UpdateCheck update_check_;
+  bool launch_check_;
+  bool manual_update_ = false;
+  bool update_dismissed_ = false;
+  bool focus_settings_ = false;
   bool reset_layout_ = false;
   int focus_in_ = 2;                        // frames until the prompt takes the keyboard
   bool show_providers_first_ = false;
