@@ -4,6 +4,7 @@
 // Every run uses an injected ManualRunner and moved clock; persistence uses temporary folders.
 #include <doctest/doctest.h>
 
+#include "multi_root_fixture.h"
 #include "platform_support.h"
 #ifdef _WIN32
 #include <share.h>
@@ -1474,6 +1475,7 @@ TEST_CASE("Workspace selection: open, alias, restart and a missing stored folder
     std::string alias = a;
     for (char& c : alias)
       if (c >= 'a' && c <= 'z') c = static_cast<char>(c - 'a' + 'A');
+    alias = multi_root_test::case_alias({}, a, alias);
     error.clear();
     REQUIRE(session.select_workspace(alias, error));
     CHECK(same_path_text(session.workspace(), a));

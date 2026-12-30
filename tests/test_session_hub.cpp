@@ -971,7 +971,8 @@ TEST_CASE("multi-root S8 a workspace file is exclusive across offices even in ot
   m.saved(m.tree.file);
   Session a(m.offices.options(m.tree.file)), b(m.offices.options(m.tree.app));
   std::string error;
-  CHECK_FALSE(b.select_workspace(utf8(m.tree.ws / "A.CODE-WORKSPACE"), error));
+  CHECK_FALSE(b.select_workspace(
+      multi_root_test::case_alias({}, utf8(m.tree.file), utf8(m.tree.ws / "A.CODE-WORKSPACE")), error));
   CHECK(error == "This workspace is open in another office");
   CHECK(a.workspace_info().file == utf8(m.tree.file));
   CHECK(b.workspace_info().file.empty());
@@ -1397,8 +1398,9 @@ TEST_CASE("multi-root S19 prepare and apply for add, remove, and save_as") {
 
     // Same file is a no-op.
     error.clear();
-    auto same = prepare_workspace_save_as(m.offices.host, saved,
-                                          utf8(m.tree.ws / "A.CODE-WORKSPACE"), {}, error);
+    auto same = prepare_workspace_save_as(
+        m.offices.host, saved,
+        multi_root_test::case_alias({}, utf8(m.tree.file), utf8(m.tree.ws / "A.CODE-WORKSPACE")), {}, error);
     REQUIRE_MESSAGE(same.has_value(), error);
     CHECK(same->kind == WorkspaceChangeKind::save_as);
     CHECK(same->no_op);
@@ -1410,9 +1412,14 @@ TEST_CASE("multi-root S19 prepare and apply for add, remove, and save_as") {
 
     // Refuses a target open in another office before writing or creating it.
     const auto elsewhere_new = m.tree.ws / "elsewhere_new.code-workspace";
+#ifdef _WIN32
+    const auto elsewhere_new_open = utf8(m.tree.ws / "ELSEWHERE_NEW.CODE-WORKSPACE");
+#else
+    const auto elsewhere_new_open = utf8(elsewhere_new);
+#endif
     error.clear();
     CHECK_FALSE(prepare_workspace_save_as(m.offices.host, saved, utf8(elsewhere_new),
-                                          {utf8(m.tree.ws / "ELSEWHERE_NEW.CODE-WORKSPACE")}, error)
+                                          {elsewhere_new_open}, error)
                     .has_value());
     CHECK(error == "This workspace is open in another office");
     CHECK_FALSE(fs::exists(elsewhere_new));

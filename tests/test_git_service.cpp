@@ -244,7 +244,9 @@ TEST_CASE("check 20: a commit without name or email fails as missing_identity" *
               "[init]\n"
               "\tdefaultBranch = main\n"
               "[core]\n"
-              "\tautocrlf = false\n");
+              "\tautocrlf = false\n"
+              "[user]\n"
+              "\tuseConfigOnly = true\n");
   const fs::path empty_home = env.root / "empty-home";
   fs::create_directories(empty_home);
   env.vars["GIT_CONFIG_GLOBAL"] = utf8(empty_config);

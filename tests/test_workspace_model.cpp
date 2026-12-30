@@ -56,8 +56,14 @@ TEST_CASE("M3 workspace actions give the exact reason they are unavailable") {
 }
 
 TEST_CASE("M4 recent file confirmation ignores letter case and slash style") {
+#ifdef _WIN32
   CHECK_FALSE(must_confirm({R"(c:\W\PROJECT.code-workspace)"}, "C:/w/project.code-workspace"));
   CHECK(must_confirm({"C:/other/project.code-workspace"}, "C:/w/project.code-workspace"));
+#else
+  CHECK_FALSE(must_confirm({"/w/project.code-workspace"}, "/w/project.code-workspace"));
+  CHECK(must_confirm({"/W/PROJECT.code-workspace"}, "/w/project.code-workspace"));
+  CHECK(must_confirm({"/other/project.code-workspace"}, "/w/project.code-workspace"));
+#endif
 }
 
 TEST_CASE("M5 Save As suggestions use the folder title or existing filename") {

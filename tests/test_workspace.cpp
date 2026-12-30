@@ -48,7 +48,11 @@ TEST_CASE("F2 JSONC scanner respects strings, BOM, CRLF and trailing commas") {
   Scratch t;
   write(t.file, "\xEF\xBB\xBF{\r\n"
                 "  \"folders\": [],\r\n"
+#ifdef _WIN32
                 "  \"folders\": [/* before */ {\"path\":\".\\\\app\",\"name\":\"A//B/*C,]\\\"\",},],\r\n"
+#else
+                "  \"folders\": [/* before */ {\"path\":\"./app\",\"name\":\"A//B/*C,]\\\"\",},],\r\n"
+#endif
                 "  \"settings\": {\"literal\":\"// /* ,] \\\"\",}, // after\r\n"
                 "}\r\n");
   CHECK((load(t.file).folders == std::vector<WorkspaceFolder>{{"A--B--C,]-", utf8(t.app)}}));

@@ -35,11 +35,12 @@ TEST_CASE("D1 a plain folder retains the editor's relative paths and file guards
   SUBCASE("UTF-8 BOM, CRLF and aliases survive editing") {
     const auto file = e.tree.app / "src/a.txt";
     write(file, "\xEF\xBB\xBFone\r\n");
+    const std::string alias = case_alias(e.tree.app, "src/a.txt", "SRC/A.TXT");
     e.open("src/a.txt");
-    e.open("SRC/A.TXT");
+    e.open(alias);
     REQUIRE(e.files.documents().size() == 1);
     CHECK(e.files.documents().front().path == "src/a.txt");
-    REQUIRE(e.files.edit_file("SRC/A.TXT", "two\n"));
+    REQUIRE(e.files.edit_file(alias, "two\n"));
     CHECK(e.files.has_dirty());
     CHECK(e.files.save_file("src/a.txt", e.error) == ToolResult::ok);
     CHECK_FALSE(e.files.has_dirty());

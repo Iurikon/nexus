@@ -29,8 +29,17 @@ std::string normalize_path(std::string text) {
   return text;
 }
 
+std::string resolve_path(const std::string& text) {
+  std::error_code error;
+  const std::filesystem::path raw = fake::path_from_utf8(text);
+  const std::filesystem::path resolved = std::filesystem::weakly_canonical(raw, error);
+  if (error) return normalize_path(text);
+  const auto u8 = resolved.u8string();
+  return normalize_path(std::string(u8.begin(), u8.end()));
+}
+
 bool same_path(const std::string& a, const std::string& b) {
-  return !a.empty() && !b.empty() && normalize_path(a) == normalize_path(b);
+  return !a.empty() && !b.empty() && resolve_path(a) == resolve_path(b);
 }
 
 void append_log(const std::string& path, const std::string& line) {

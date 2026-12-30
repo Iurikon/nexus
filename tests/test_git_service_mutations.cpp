@@ -205,6 +205,18 @@ TEST_CASE("check 19: index.lock gives locked, stays in place, and a removed lock
     write_bytes(repo / "f.txt", "v2\n");
     const fs::path lock = repo / ".git" / "index.lock";
     write_bytes(lock, "held\n");
+    const fs::path trace = env.root / "trace2.jsonl";
+    std::string trace_path = utf8(trace);
+    for (char& c : trace_path)
+      if (c == '\\') c = '/';
+    std::string escaped_trace;
+    for (const char c : trace_path) {
+      if (c == '"' || c == '\\') escaped_trace.push_back('\\');
+      escaped_trace.push_back(c);
+    }
+    const std::string existing_config = read_bytes(env.config);
+    write_bytes(env.config,
+                existing_config + "[trace2]\n\teventTarget = \"" + escaped_trace + "\"\n");
     GitService service(env.service_options({}, [](GitLimits& limits) {
       limits.lock_retries = {500ms, 500ms, 500ms};
     }));
@@ -216,24 +228,48 @@ TEST_CASE("check 19: index.lock gives locked, stays in place, and a removed lock
     const std::uint64_t id = service.start(stage, error);
     REQUIRE(id != 0);
     REQUIRE(error.empty());
-    std::set<unsigned long> seen, finished;
     bool removed = false;
+    const auto trace_sid = [](std::string_view line) -> std::string_view {
+      constexpr std::string_view key = "\"sid\":\"";
+      const std::size_t start = line.find(key);
+      if (start == std::string_view::npos) return {};
+      const std::size_t from = start + key.size();
+      const std::size_t end = line.find('"', from);
+      return end == std::string_view::npos ? std::string_view{} : line.substr(from, end - from);
+    };
+    const auto failed_add_seen = [&] {
+      const std::string text = read_bytes(trace);
+      std::set<std::string> add_sids;
+      std::size_t pos = 0;
+      while (pos < text.size()) {
+        const std::size_t end = text.find('\n', pos);
+        const std::string_view line = std::string_view(text).substr(
+            pos, end == std::string::npos ? std::string::npos : end - pos);
+        if (line.find("\"event\":\"cmd_name\"") != std::string_view::npos &&
+            line.find("\"name\":\"add\"") != std::string_view::npos) {
+          const std::string_view sid = trace_sid(line);
+          if (!sid.empty()) add_sids.emplace(sid);
+        } else if (line.find("\"event\":\"exit\"") != std::string_view::npos) {
+          const std::string_view sid = trace_sid(line);
+          if (!sid.empty() && add_sids.count(std::string(sid)) != 0) return true;
+        }
+        if (end == std::string::npos) break;
+        pos = end + 1;
+      }
+      return false;
+    };
     const auto deadline = std::chrono::steady_clock::now() + 8s;
     while (std::chrono::steady_clock::now() < deadline) {
       const Snap now = service.snapshot();
       if (now->running == 0 && now->last.has_value() && now->last->id == id &&
           !now->refreshing)
         break;
-      const std::set<unsigned long> current = child_git_pids();
-      for (const unsigned long pid : current) seen.insert(pid);
-      for (const unsigned long pid : seen)
-        if (!current.count(pid)) finished.insert(pid);
-      if (!removed && finished.size() >= 2 && fs::exists(lock)) {
+      if (!removed && failed_add_seen() && fs::exists(lock)) {
         std::error_code ignored;
         fs::remove(lock, ignored);
         removed = true;
       }
-      std::this_thread::sleep_for(2ms);
+      std::this_thread::sleep_for(5ms);
     }
     if (!removed) {
       std::error_code ignored;

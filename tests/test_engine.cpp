@@ -2667,7 +2667,11 @@ TEST_CASE("multi-root P5 changed-file summary uses named paths and warns on both
   rig.request.folders = {{"app", "C:/w/app"}, {"server", "C:/w/server"}};
   rig.on_plan({writer("t1", {"server/src"})});
   rig.on("t1", P::work, ok(report({{"files_changed", list({
+#ifdef _WIN32
       R"(C:\w\server\src\a)", "server/b", "src/c"})}})));
+#else
+      "C:/w/server/src/a", "server/b", "src/c"})}})));
+#endif
   REQUIRE(rig.run());
   const auto summaries = rig.turns("lead", P::summary);
   REQUIRE(summaries.size() == 1);

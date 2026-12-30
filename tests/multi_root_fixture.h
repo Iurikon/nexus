@@ -18,6 +18,20 @@ inline std::string utf8(const fs::path& path, bool generic = false) {
   return {bytes.begin(), bytes.end()};
 }
 
+inline fs::path path_from_utf8(std::string_view text) {
+  std::u8string out;
+  out.reserve(text.size());
+  for (const char c : text) out.push_back(static_cast<char8_t>(c));
+  return fs::path(out);
+}
+
+inline std::string case_alias(const fs::path& root, std::string_view original,
+                              std::string_view alt) {
+  std::error_code error;
+  const fs::path probe = root.empty() ? path_from_utf8(alt) : root / path_from_utf8(alt);
+  return fs::exists(probe, error) && !error ? std::string(alt) : std::string(original);
+}
+
 inline std::string read(const fs::path& path) {
   std::ifstream input(path, std::ios::binary);
   REQUIRE(input.good());

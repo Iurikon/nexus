@@ -827,6 +827,16 @@ TEST_CASE("Codex app server token usage diffs a resumed thread and keeps unknown
 
 // ---- Codex App Server steering and requests ------------------------------------------
 
+// The server's log shows a reply before the runner has read it, so the first offers can be early.
+static SteerOffer steer_when_ready(CliTurnRunner& runner) {
+  SteerOffer offer = SteerOffer::not_ready;
+  wait_until([&] {
+    offer = runner.steer(41, "s1", "[Nexus steering s1]\nhello");
+    return offer != SteerOffer::not_ready;
+  });
+  return offer;
+}
+
 TEST_CASE("Fake v2 server: matching steer is accepted before finished, without interrupt or exec") {
   Machine m;
   Config config = with({codex_provider()});
@@ -846,8 +856,7 @@ TEST_CASE("Fake v2 server: matching steer is accepted before finished, without i
     return false;
   }));
 
-  const SteerOffer offer = runner.steer(41, "s1", "[Nexus steering s1]\nhello");
-  CHECK(offer == SteerOffer::submitted);
+  CHECK(steer_when_ready(runner) == SteerOffer::submitted);
 
   const auto turns = collect(runner, 1);
   REQUIRE(turns.count(41) == 1);
@@ -911,7 +920,7 @@ TEST_CASE("Fake v2 server: stale steer is retry and a disconnect after write is 
       }
       return false;
     }));
-    CHECK(runner.steer(41, "s1", "[Nexus steering s1]\nhello") == SteerOffer::submitted);
+    CHECK(steer_when_ready(runner) == SteerOffer::submitted);
     const auto turns = collect(runner, 1);
     REQUIRE(turns.count(41) == 1);
     const auto& events = turns.at(41);
@@ -1383,9 +1392,12 @@ TEST_CASE("A6 consent withdrawal and cancel close without an accept") {
     CHECK_FALSE(runner.respond_to_approval(opened[0].turn, opened[0].handle,
                                            ApprovalDecision::approve_once));
     CHECK(response_messages(m, 17).empty());
-    events = pump_until(runner, [](const std::vector<TurnEvent>& es) {
-      return count_kind(es, TurnEventKind::finished) == 1;
-    });
+    if (count_kind(events, TurnEventKind::finished) == 0) {
+      auto more = pump_until(runner, [](const std::vector<TurnEvent>& es) {
+        return count_kind(es, TurnEventKind::finished) == 1;
+      });
+      events.insert(events.end(), more.begin(), more.end());
+    }
     CHECK(count_kind(events, TurnEventKind::finished) == 1);
   }
 

@@ -251,7 +251,13 @@ TEST_CASE("G2 agy's tools follow the task's folders and access") {
   const auto command = check("run_command", {{"CommandLine", "git status"}, {"toolSummary", "x"}});
   CHECK(command.verdict == PermissionVerdict::ask);
   CHECK(command.operation.text == "git status");
-  CHECK(check("run_command", {{"CommandLine", "dir"}, {"Cwd", "C:\\Windows"}}).operation.cwd == "C:\\Windows");
+  const std::string cwd =
+#ifdef _WIN32
+      "C:\\Windows";
+#else
+      "/tmp";
+#endif
+  CHECK(check("run_command", {{"CommandLine", "dir"}, {"Cwd", cwd}}).operation.cwd == cwd);
   CHECK(check("run_command", {{"CommandLine", ""}}).verdict == deny);
   for (const char* tool : {"run_workflow", "call_mcp_tool", "read_url", "Write", ""})
     CHECK(check(tool, {{"Path", inside}}).verdict == deny);
